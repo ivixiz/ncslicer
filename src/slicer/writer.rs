@@ -56,6 +56,7 @@ pub(crate) fn write_pwsz_with_previews(
     pcb_mode: bool,
 ) -> Result<()> {
     let mut timings = super::timing::Timings::new("PWSZ");
+    super::live::check_cancelled()?;
     let mut archive = ZipWriter::new(BufWriter::with_capacity(256 * 1024, File::create(output)?));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     write_json(
@@ -109,12 +110,15 @@ pub(crate) fn write_pwsz_with_previews(
     // compressed ZIP entries in layer order, without a second deflate pass.
     // The layer codec, compression method and level are unchanged.
     for batch in layers.chunks(128) {
+        super::live::check_cancelled()?;
+        let cancelled = super::live::cancellation_probe();
         let chunks = super::parallel::install(|| {
             batch
                 .par_chunks(16)
                 .map(|chunk| -> Result<_> {
                     let mut compressed = ZipWriter::new(Cursor::new(Vec::new()));
                     for layer in chunk {
+                        cancelled()?;
                         write_member(
                             &mut compressed,
                             &format!("layer_images/layer_{}.pwszImg", layer.index),
@@ -130,6 +134,7 @@ pub(crate) fn write_pwsz_with_previews(
             archive.merge_archive(compressed?)?;
         }
     }
+    super::live::check_cancelled()?;
     timings.lap("encode and compress layers");
     write_member(
         &mut archive,
@@ -148,7 +153,7 @@ pub(crate) fn write_pwsz_with_previews(
     Ok(())
 }
 
-fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<Value> {
+pub(super) fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<Value> {
     let machine = &config.machine;
     let print = &config.print;
     // Cloud's slicing engine rejects a syntactically valid but abbreviated

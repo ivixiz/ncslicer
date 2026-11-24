@@ -16,8 +16,12 @@ qt_add_executable(anycubic-viewer
     print_view.hpp
     scene.cpp
     scene.hpp
+    live_slicer.cpp
+    live_slicer.hpp
+    support_engine.hpp
     support_preview.cpp
     support_preview.hpp
+    support_preview_raster.hpp
     icons.qrc)
 target_link_libraries(anycubic-viewer PRIVATE
     Qt6::Widgets

@@ -19,6 +19,7 @@ struct CameraPreset {
 }
 
 pub(crate) fn render_previews(model: &Mesh, supports: &Mesh) -> crate::Result<Vec<RenderedImage>> {
+    let cancelled = super::live::cancellation_probe();
     super::parallel::install(|| {
         [
             CameraPreset {
@@ -62,12 +63,17 @@ pub(crate) fn render_previews(model: &Mesh, supports: &Mesh) -> crate::Result<Ve
             },
         ]
         .into_par_iter()
-        .map(|camera| render(model, supports, camera))
+        .map(|camera| render(model, supports, camera, &cancelled))
         .collect()
-    })
+    })?
 }
 
-fn render(model: &Mesh, supports: &Mesh, camera: CameraPreset) -> RenderedImage {
+fn render(
+    model: &Mesh,
+    supports: &Mesh,
+    camera: CameraPreset,
+    cancelled: &impl Fn() -> crate::Result<()>,
+) -> crate::Result<RenderedImage> {
     let view = normalize(camera.view);
     let right = normalize(cross(
         Vec3 {
@@ -114,7 +120,10 @@ fn render(model: &Mesh, supports: &Mesh, camera: CameraPreset) -> RenderedImage 
         scale,
         centre,
     };
-    for triangle in &supports.triangles {
+    for (i, triangle) in supports.triangles.iter().enumerate() {
+        if i % 8192 == 0 {
+            cancelled()?;
+        }
         rasterize(
             *triangle,
             camera.support,
@@ -123,14 +132,17 @@ fn render(model: &Mesh, supports: &Mesh, camera: CameraPreset) -> RenderedImage 
             &mut depth,
         );
     }
-    for triangle in &model.triangles {
+    for (i, triangle) in model.triangles.iter().enumerate() {
+        if i % 8192 == 0 {
+            cancelled()?;
+        }
         rasterize(*triangle, camera.model, &projection, &mut rgba, &mut depth);
     }
-    RenderedImage {
+    Ok(RenderedImage {
         width: camera.width,
         height: camera.height,
         rgba,
-    }
+    })
 }
 
 struct Projection {

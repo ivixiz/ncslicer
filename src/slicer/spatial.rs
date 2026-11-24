@@ -1,6 +1,7 @@
 //! Conservative 3D broad phase. Exact triangle tests remain authoritative.
 
 use super::mesh::{Mesh, Triangle, Vec3};
+use std::{cell::RefCell, sync::Arc};
 
 #[derive(Clone, Copy)]
 struct Bounds {
@@ -43,27 +44,83 @@ struct Node {
 
 pub(super) struct TriangleIndex<'a> {
     triangles: &'a [Triangle],
+    data: Arc<IndexData>,
+}
+
+pub(super) struct IndexData {
     indices: Vec<usize>,
     nodes: Vec<Node>,
+}
+impl IndexData {
+    pub fn bytes(&self) -> usize {
+        self.indices.capacity() * size_of::<usize>() + self.nodes.capacity() * size_of::<Node>()
+    }
+}
+
+type ActiveIndex = Option<(usize, usize, Arc<IndexData>)>;
+thread_local! { static ACTIVE: RefCell<ActiveIndex> = const { RefCell::new(None) }; }
+
+/// Reuse an immutable BVH within a production support call. Pointer/length
+/// identify the borrowed mesh only for this scope; no global pointer cache or
+/// retained reference can outlive that mesh. The owner resets `cache` whenever
+/// its mesh changes. Unrelated meshes inside the scope build their own index.
+pub(super) fn with_cached_index<T>(
+    mesh: &Mesh,
+    cache: &mut Option<Arc<IndexData>>,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Reset(ActiveIndex);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let data = cache
+        .get_or_insert_with(|| TriangleIndex::build_data(mesh))
+        .clone();
+    let _guard = Reset(ACTIVE.with(|s| {
+        s.replace(Some((
+            mesh.triangles.as_ptr() as usize,
+            mesh.triangles.len(),
+            data,
+        )))
+    }));
+    work()
 }
 
 impl<'a> TriangleIndex<'a> {
     pub(super) fn new(mesh: &'a Mesh) -> Self {
+        let data = ACTIVE
+            .with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .filter(|(ptr, len, _)| {
+                        *ptr == mesh.triangles.as_ptr() as usize && *len == mesh.triangles.len()
+                    })
+                    .map(|(_, _, data)| data.clone())
+            })
+            .unwrap_or_else(|| Self::build_data(mesh));
+        Self {
+            triangles: &mesh.triangles,
+            data,
+        }
+    }
+
+    fn build_data(mesh: &Mesh) -> Arc<IndexData> {
         let bounds = mesh
             .triangles
             .iter()
             .copied()
             .map(Bounds::triangle)
             .collect::<Vec<_>>();
-        let mut index = Self {
-            triangles: &mesh.triangles,
+        let mut index = IndexData {
             indices: (0..mesh.triangles.len()).collect(),
             nodes: Vec::with_capacity(mesh.triangles.len() / 4),
         };
         if !bounds.is_empty() {
             Self::build(&mut index.nodes, &mut index.indices, 0, &bounds);
         }
-        index
+        Arc::new(index)
     }
 
     fn build(
@@ -115,7 +172,7 @@ impl<'a> TriangleIndex<'a> {
         radius: f64,
         mut exact_hit: impl FnMut(Triangle) -> bool,
     ) -> bool {
-        if self.nodes.is_empty() {
+        if self.data.nodes.is_empty() {
             return false;
         }
         let query = SegmentQuery::new(start, end, radius);
@@ -128,12 +185,12 @@ impl<'a> TriangleIndex<'a> {
         query: &SegmentQuery,
         exact_hit: &mut impl FnMut(Triangle) -> bool,
     ) -> bool {
-        let node = &self.nodes[id];
+        let node = &self.data.nodes[id];
         if !query.intersects(node.bounds) {
             return false;
         }
         if node.leaf {
-            self.indices[node.first..node.first + node.second]
+            self.data.indices[node.first..node.first + node.second]
                 .iter()
                 .any(|i| exact_hit(self.triangles[*i]))
         } else {

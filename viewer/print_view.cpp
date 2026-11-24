@@ -1,10 +1,16 @@
 #include "print_view.hpp"
 
+#include <QCoreApplication>
 #include <QMatrix4x4>
+#include <QDebug>
+#include <QElapsedTimer>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
 #include <QPainter>
 #include <QLineF>
+#include <QThread>
 #include <QtMath>
 #include <QVector4D>
 #include <QWheelEvent>
@@ -12,19 +18,189 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+namespace {
+constexpr int detail_vertex_budget = 6'000'000;
+constexpr int vertex_stride = 6 * sizeof(float);
+constexpr float camera_distance_scale = 3.5f;
+constexpr float minimum_zoom_distance_mm = 0.2f;
+constexpr int wheel_settle_ms = 280;
+
+float planeSpan(const QVector3D &normal, const QVector3D &half_size) {
+    return std::abs(normal.x()) * half_size.x() + std::abs(normal.y()) * half_size.y()
+           + std::abs(normal.z()) * half_size.z();
+}
+
+// Homogeneous side planes work even for a box that crosses the eye plane,
+// where dividing the eight projected corners by w is not reliable.
+bool inViewCone(const QMatrix4x4 &clip, const QVector3D &minimum, const QVector3D &maximum) {
+    const QVector3D midpoint = (minimum + maximum) * 0.5f;
+    const QVector3D half_size = (maximum - minimum) * 0.5f;
+    for (int axis = 0; axis < 2; ++axis) {
+        for (float side : {-1.0f, 1.0f}) {
+            const QVector3D normal(clip(3, 0) + side * clip(axis, 0),
+                                   clip(3, 1) + side * clip(axis, 1),
+                                   clip(3, 2) + side * clip(axis, 2));
+            const float distance = QVector3D::dotProduct(normal, midpoint)
+                                   + clip(3, 3) + side * clip(axis, 3);
+            if (distance + planeSpan(normal, half_size) < -0.001f)
+                return false;
+        }
+    }
+    return true;
+}
+}
+
+// The widget's context stays on the GUI thread. A second context in its
+// share group uploads one mesh at a time and publishes only finished buffers.
+class PrintView::DetailUploader final : public QThread {
+public:
+    enum class Status { Starting, Idle, Busy, Unavailable };
+
+    struct Job {
+        int index;
+        quint64 generation;
+        QVector<float> vertices;
+    };
+    struct Result {
+        int index;
+        quint64 generation;
+        GLuint buffer;
+        int count;
+    };
+
+    DetailUploader(PrintView *view, QOpenGLContext *share)
+        : m_view(view), m_share(share), m_surface(share->screen()) {
+        m_surface.setFormat(share->format());
+        if (QOpenGLContext::supportsThreadedOpenGL()) {
+            m_surface.create();
+            if (m_surface.isValid()) {
+                m_format = m_surface.format();
+                start();
+                return;
+            }
+        }
+        m_status = Status::Unavailable;
+    }
+
+    ~DetailUploader() override {
+        {
+            std::lock_guard lock(m_mutex);
+            m_stopping = true;
+        }
+        m_changed.notify_one();
+        wait();
+    }
+
+    Status status() {
+        std::lock_guard lock(m_mutex);
+        return m_status;
+    }
+
+    void submit(Job job) {
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_status != Status::Idle || m_stopping)
+                return;
+            m_status = Status::Busy;
+            m_job.emplace(std::move(job));
+        }
+        m_changed.notify_one();
+    }
+
+    std::optional<Result> takeResult() {
+        std::lock_guard lock(m_mutex);
+        if (!m_result)
+            return std::nullopt;
+        m_status = Status::Idle;
+        return std::exchange(m_result, std::nullopt);
+    }
+
+protected:
+    void run() override {
+        QOpenGLContext context;
+        context.setFormat(m_format);
+        context.setShareContext(m_share);
+        if (!context.create() || !QOpenGLContext::areSharing(&context, m_share) ||
+            !context.makeCurrent(&m_surface)) {
+            std::lock_guard lock(m_mutex);
+            m_status = Status::Unavailable;
+            QMetaObject::invokeMethod(m_view, "update", Qt::QueuedConnection);
+            return;
+        }
+        auto *gl = context.functions();
+        std::unique_lock lock(m_mutex);
+        m_status = Status::Idle;
+        QMetaObject::invokeMethod(m_view, "update", Qt::QueuedConnection);
+        while (true) {
+            m_changed.wait(lock, [this] { return m_stopping || m_job.has_value(); });
+            if (m_stopping)
+                break;
+            Job job = std::move(*m_job);
+            m_job.reset();
+            lock.unlock();
+            GLuint buffer = 0;
+            gl->glGenBuffers(1, &buffer);
+            gl->glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            gl->glBufferData(GL_ARRAY_BUFFER, job.vertices.size() * sizeof(float),
+                             job.vertices.constData(), GL_STATIC_DRAW);
+            gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+            if (gl->glGetError() != GL_NO_ERROR) {
+                gl->glDeleteBuffers(1, &buffer);
+                buffer = 0;
+            }
+            // Completion is waited for here, so the widget never waits for an
+            // upload fence and the first draw can safely use the shared buffer.
+            gl->glFinish();
+            lock.lock();
+            m_result = Result{job.index, job.generation, buffer, int(job.vertices.size() / 6)};
+            QMetaObject::invokeMethod(m_view, "update", Qt::QueuedConnection);
+        }
+        if (m_result && m_result->buffer)
+            gl->glDeleteBuffers(1, &m_result->buffer);
+        context.doneCurrent();
+    }
+
+private:
+    PrintView *m_view;
+    QOpenGLContext *m_share;
+    QOffscreenSurface m_surface;
+    QSurfaceFormat m_format;
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    std::optional<Job> m_job;
+    std::optional<Result> m_result;
+    Status m_status = Status::Starting;
+    bool m_stopping = false;
+};
 
 PrintView::PrintView(QWidget *parent) : QOpenGLWidget(parent) {
     setMinimumSize(640, 520);
     setFocusPolicy(Qt::StrongFocus);
+    m_camera_idle.setSingleShot(true);
+    m_camera_idle.setInterval(camera_settle_ms);
+    connect(&m_camera_idle, &QTimer::timeout, this, &PrintView::cameraSettled);
+    m_detail_upload_timer.setSingleShot(true);
+    m_detail_upload_timer.setInterval(16);
+    connect(&m_detail_upload_timer, &QTimer::timeout, this, [this] { update(); });
     resetCamera();
 }
 
 PrintView::~PrintView() {
     if (!context())
         return;
+    disconnect(context(), &QOpenGLContext::aboutToBeDestroyed,
+               this, &PrintView::releaseDetailContext);
     makeCurrent();
+    m_detail_uploader.reset();
+    clearDetailModels();
     m_model_vbo.destroy();
+    m_motion_model_vbo.destroy();
     m_support_vbo.destroy();
     m_artwork_vbo.destroy();
     m_platform_vbo.destroy();
@@ -54,6 +230,7 @@ void PrintView::setLayer(int index) {
 }
 
 void PrintView::setBuildVolume(const QVector3D &volume) {
+    m_zoom_pivot.reset();
     m_build_volume = volume;
     makePlatform();
     makeGizmo();
@@ -87,7 +264,31 @@ void PrintView::setLayers(const QVector<LayerData> &layers) {
     update();
 }
 
+void PrintView::setSlicedModel(const QVector<float> &vertices) {
+    if (vertices.isEmpty() && m_sliced_model_cpu.isEmpty()) return;
+    // The prepared ACV model has the exact Rust-side transform, healing and
+    // automatic platform lift used by both the layer stream and the PWSZ.
+    // Store it as a replaceable tail without rebuilding editable object data.
+    const bool prepared_model_selected =
+        std::any_of(m_model_ranges.begin(), m_model_ranges.end(), [](const Range &range) {
+            return range.object_index >= 0 && range.selected;
+        });
+    while (!m_model_ranges.empty() && m_model_ranges.back().object_index < 0) {
+        m_model_cpu.resize(m_model_ranges.back().first * 6);
+        m_model_ranges.pop_back();
+    }
+    m_sliced_model_cpu = vertices;
+    appendPreparedGeometry(m_model_ranges, m_model_cpu, m_sliced_model_cpu, prepared_model_selected);
+    if (isValid()) {
+        makeCurrent();
+        uploadBuffer(m_model_vbo, m_model_cpu);
+        doneCurrent();
+    }
+    update();
+}
+
 void PrintView::setSlicedSupports(const QVector<float> &vertices) {
+    if (vertices.isEmpty() && m_sliced_support_cpu.isEmpty()) return;
     // The post-slice support mesh is a separate tail span. Remove/replace only
     // that span instead of forcing setObjects() to recopy and re-upload a very
     // large model whenever a support setting invalidates the prepared job.
@@ -96,12 +297,7 @@ void PrintView::setSlicedSupports(const QVector<float> &vertices) {
         m_support_ranges.pop_back();
     }
     m_sliced_support_cpu = vertices;
-    if (!m_sliced_support_cpu.isEmpty()) {
-        m_support_ranges.push_back(
-            {int(m_support_cpu.size() / 6), int(m_sliced_support_cpu.size() / 6), -1,
-             false, QMatrix4x4()});
-        m_support_cpu += m_sliced_support_cpu;
-    }
+    appendPreparedGeometry(m_support_ranges, m_support_cpu, m_sliced_support_cpu);
     if (isValid()) {
         makeCurrent();
         uploadBuffer(m_support_vbo, m_support_cpu);
@@ -113,6 +309,28 @@ void PrintView::setSlicedSupports(const QVector<float> &vertices) {
 void PrintView::setGizmoMode(GizmoMode mode) {
     m_gizmo_mode = mode;
     update();
+}
+
+void PrintView::setLiveSupports(const std::vector<std::unique_ptr<SceneObject>> &objects) {
+    m_support_cpu.clear();
+    m_support_ranges.clear();
+    for (int i = 0; i < int(objects.size()); ++i) {
+        const auto &object = *objects[i];
+        if (!object.visible) continue;
+        const auto &vertices = object.isModel() ? object.live_supports : object.visual.support_vertices;
+        m_support_ranges.push_back({int(m_support_cpu.size()/6), int(vertices.size()/6), i,
+            object.selected, object.isModel() ? object.liveSupportTransform() : object.display_transform,
+            !object.isModel() || object.live_valid, object.isModel()});
+        setRangeBounds(m_support_ranges.back(), vertices.constData());
+        m_support_cpu += vertices;
+    }
+    appendPreparedGeometry(m_support_ranges, m_support_cpu, m_sliced_support_cpu);
+    if (isValid()) {
+        makeCurrent();
+        uploadBuffer(m_support_vbo, m_support_cpu);
+        doneCurrent();
+    }
+    updateObjectTransforms(objects);
 }
 
 void PrintView::setRotationZOnly(bool enabled) { m_rotation_z_only = enabled; }
@@ -148,7 +366,11 @@ void PrintView::appendLine(QVector<float> &target, const QVector3D &first,
 }
 
 void PrintView::setObjects(const std::vector<std::unique_ptr<SceneObject>> &objects) {
+    m_zoom_pivot.reset();
     m_model_cpu.clear();
+    m_motion_model_cpu.clear();
+    m_exact_models.assign(objects.size(), {});
+    ++m_model_generation;
     m_support_cpu.clear();
     m_artwork_cpu.clear();
     m_model_ranges.clear();
@@ -157,6 +379,7 @@ void PrintView::setObjects(const std::vector<std::unique_ptr<SceneObject>> &obje
     m_model_pick_blocks.clear();
     m_pick_bounds.assign(objects.size(), {});
     bool has_bounds = false;
+    bool prepared_model_selected = false;
     QVector3D selected_minimum;
     QVector3D selected_maximum;
     bool has_selected_bounds = false;
@@ -164,47 +387,38 @@ void PrintView::setObjects(const std::vector<std::unique_ptr<SceneObject>> &obje
         const SceneObject &object = *objects[index];
         if (!object.visible)
             continue;
-        const SceneData &scene = object.visual;
-        Range model_range{int(m_model_cpu.size() / 6), int(scene.model_vertices.size() / 6),
-                          index, object.selected, object.display_transform};
-        m_model_cpu += scene.model_vertices;
+        prepared_model_selected =
+            prepared_model_selected || (object.isModel() && object.selected);
+        SceneData scene = object.visual; // QVector storage is implicitly shared.
+        scene.minimum = object.displayedMinimum();
+        scene.maximum = object.displayedMaximum();
+        const auto &preview = scene.model_preview_vertices.isEmpty() ? scene.model_vertices
+                                                                      : scene.model_preview_vertices;
+        Range model_range{int(m_model_cpu.size() / 6), int(preview.size() / 6),
+                          index, object.selected, object.modelDisplayTransform()};
+        m_model_cpu += preview;
+        if (!scene.model_motion_vertices.isEmpty()) {
+            model_range.motion_first = m_motion_model_cpu.size() / 6;
+            model_range.motion_count = scene.model_motion_vertices.size() / 6;
+            m_motion_model_cpu += scene.model_motion_vertices;
+        }
+        m_exact_models[index] = scene.model_vertices;
         m_model_ranges.push_back(model_range);
         // Keep a small, immutable broad-phase index for selection. A single
         // imported STL may contain millions of triangles; projecting every one
         // on each box-selection release made the GUI appear frozen. Contiguous
         // blocks retain exact final triangle tests while cheaply rejecting the
         // overwhelming majority of the mesh.
-        constexpr int vertices_per_pick_block = 256 * 3;
-        const int model_end = model_range.first + model_range.count;
-        for (int first = model_range.first; first < model_end;
-             first += vertices_per_pick_block) {
-            const int count = std::min(vertices_per_pick_block, model_end - first);
-            QVector3D minimum;
-            QVector3D maximum;
-            bool initialized = false;
-            for (int vertex = first; vertex < first + count; ++vertex) {
-                const int offset = vertex * 6;
-                const QVector3D point(m_model_cpu[offset], m_model_cpu[offset + 1],
-                                      m_model_cpu[offset + 2]);
-                if (!initialized) {
-                    minimum = maximum = point;
-                    initialized = true;
-                } else {
-                    minimum.setX(std::min(minimum.x(), point.x()));
-                    minimum.setY(std::min(minimum.y(), point.y()));
-                    minimum.setZ(std::min(minimum.z(), point.z()));
-                    maximum.setX(std::max(maximum.x(), point.x()));
-                    maximum.setY(std::max(maximum.y(), point.y()));
-                    maximum.setZ(std::max(maximum.z(), point.z()));
-                }
-            }
-            if (initialized)
-                m_model_pick_blocks.push_back({first, count, index, minimum, maximum,
-                                               object.display_transform});
-        }
-        Range support_range{int(m_support_cpu.size() / 6), int(scene.support_vertices.size() / 6),
-                            index, object.selected, object.display_transform};
-        m_support_cpu += scene.support_vertices;
+        for (const ModelBoundsBlock &block : scene.model_bounds_blocks)
+            m_model_pick_blocks.push_back({block.first, block.count,
+                                           index, block.minimum, block.maximum,
+                                           object.modelDisplayTransform()});
+        const auto &support_vertices = object.isModel() ? object.live_supports : scene.support_vertices;
+        Range support_range{int(m_support_cpu.size() / 6), int(support_vertices.size() / 6),
+                            index, object.selected, object.isModel() ? object.liveSupportTransform() : object.display_transform,
+                            !object.isModel() || object.live_valid, object.isModel()};
+        setRangeBounds(support_range, support_vertices.constData());
+        m_support_cpu += support_vertices;
         m_support_ranges.push_back(support_range);
 
         const int artwork_first = m_artwork_cpu.size() / 6;
@@ -259,12 +473,8 @@ void PrintView::setObjects(const std::vector<std::unique_ptr<SceneObject>> &obje
             }
         }
     }
-    if (!m_sliced_support_cpu.isEmpty()) {
-        m_support_ranges.push_back(
-            {int(m_support_cpu.size() / 6), int(m_sliced_support_cpu.size() / 6), -1,
-             false, QMatrix4x4()});
-        m_support_cpu += m_sliced_support_cpu;
-    }
+    appendPreparedGeometry(m_model_ranges, m_model_cpu, m_sliced_model_cpu, prepared_model_selected);
+    appendPreparedGeometry(m_support_ranges, m_support_cpu, m_sliced_support_cpu);
     if (!has_bounds) {
         m_minimum = QVector3D(-1.0f, -1.0f, 0.0f);
         m_maximum = QVector3D(1.0f, 1.0f, 1.0f);
@@ -278,22 +488,32 @@ void PrintView::setObjects(const std::vector<std::unique_ptr<SceneObject>> &obje
 
 void PrintView::updateObjectTransforms(
     const std::vector<std::unique_ptr<SceneObject>> &objects) {
+    m_zoom_pivot.reset();
     const auto update_ranges = [&](std::vector<Range> &ranges) {
         for (Range &range : ranges) {
             if (range.object_index < 0 || range.object_index >= static_cast<int>(objects.size()))
                 continue;
             const SceneObject &object = *objects[range.object_index];
             range.selected = object.selected;
-            range.transform = object.display_transform;
+            range.transform = range.live ? object.liveSupportTransform() :
+                (&ranges == &m_model_ranges ? object.modelDisplayTransform() : object.display_transform);
+            range.visible = object.visible && (!range.live || object.live_valid);
         }
     };
     update_ranges(m_model_ranges);
     update_ranges(m_support_ranges);
     update_ranges(m_artwork_ranges);
+    const bool prepared_model_selected =
+        std::any_of(objects.begin(), objects.end(), [](const auto &object) {
+            return object->visible && object->isModel() && object->selected;
+        });
+    for (Range &range : m_model_ranges)
+        if (range.object_index < 0)
+            range.selected = prepared_model_selected;
     for (TriangleBlock &block : m_model_pick_blocks) {
         if (block.object_index >= 0 &&
             block.object_index < static_cast<int>(objects.size()))
-            block.transform = objects[block.object_index]->display_transform;
+            block.transform = objects[block.object_index]->modelDisplayTransform();
     }
 
     m_pick_bounds.assign(objects.size(), {});
@@ -305,7 +525,9 @@ void PrintView::updateObjectTransforms(
         const SceneObject &object = *objects[index];
         if (!object.visible)
             continue;
-        const SceneData &scene = object.visual;
+        SceneData scene = object.visual;
+        scene.minimum = object.displayedMinimum();
+        scene.maximum = object.displayedMaximum();
         const bool object_has_bounds = !scene.model_vertices.isEmpty() ||
                                        !scene.support_vertices.isEmpty() ||
                                        !scene.layers.isEmpty();
@@ -358,12 +580,83 @@ void PrintView::resetCamera() {
     const float plate_radius = std::max(m_build_volume.x(), m_build_volume.y()) * 0.58f;
     const float model_radius = std::max(1.0f, (m_maximum - m_minimum).length() * 0.55f);
     m_camera_radius = std::max(plate_radius, model_radius);
-    m_camera_centre_z = std::max(0.0f, (m_minimum.z() + m_maximum.z()) * 0.5f);
+    m_camera_target = {0.0f, 0.0f, std::max(0.0f, (m_minimum.z() + m_maximum.z()) * 0.5f)};
     m_yaw = -35.0f;
     m_pitch = 32.0f;
     m_zoom = 1.0f;
-    m_pan = QVector2D();
+    m_orbit_pivot.reset();
+    m_zoom_pivot.reset();
+    m_pan_depth.reset();
     update();
+}
+
+void PrintView::focusCamera(const QVector3D &target, float distance) {
+    m_camera_target = target;
+    m_zoom = m_camera_radius * camera_distance_scale / std::max(distance, minimum_zoom_distance_mm);
+    m_orbit_pivot.reset();
+    m_zoom_pivot.reset();
+    m_pan_depth.reset();
+    cameraMoved();
+}
+
+void PrintView::zoomToFit() {
+    QVector3D minimum, maximum;
+    bool selected = false;
+    for (const auto &bounds : m_pick_bounds) {
+        if (!bounds.valid || !bounds.selected)
+            continue;
+        if (!selected) {
+            minimum = bounds.minimum;
+            maximum = bounds.maximum;
+            selected = true;
+        } else {
+            for (int axis = 0; axis < 3; ++axis) {
+                minimum[axis] = std::min(minimum[axis], bounds.minimum[axis]);
+                maximum[axis] = std::max(maximum[axis], bounds.maximum[axis]);
+            }
+        }
+    }
+    if (!selected) {
+        maximum = {m_build_volume.x() * 0.5f, m_build_volume.y() * 0.5f, m_build_volume.z()};
+        minimum = {-maximum.x(), -maximum.y(), 0.0f};
+    }
+    const auto target = (minimum + maximum) * 0.5f;
+    const auto forward = cameraForward();
+    const auto right = cameraRight();
+    const auto up = QVector3D::crossProduct(right, forward);
+    const float vertical = std::tan(qDegreesToRadians(35.0f) * 0.5f) * 0.9f;
+    const float horizontal = vertical * float(std::max(1, width())) / std::max(1, height());
+    float distance = minimum_zoom_distance_mm;
+    const auto dot = QVector3D::dotProduct;
+    for (int corner = 0; corner < 8; ++corner) {
+        const QVector3D offset = QVector3D(corner & 1 ? maximum.x() : minimum.x(),
+                                          corner & 2 ? maximum.y() : minimum.y(),
+                                          corner & 4 ? maximum.z() : minimum.z()) - target;
+        const float required = std::max({std::abs(dot(offset, right)) / horizontal,
+                                         std::abs(dot(offset, up)) / vertical,
+                                         minimum_zoom_distance_mm});
+        distance = std::max(distance, required - dot(offset, forward));
+    }
+    focusCamera(target, distance);
+}
+
+void PrintView::setZoomBoxEnabled(bool enabled) {
+    m_zoom_box_enabled = enabled;
+    m_zoom_box_dragging = false;
+    if (enabled)
+        setCursor(Qt::CrossCursor);
+    else
+        unsetCursor();
+    update();
+}
+
+void PrintView::zoomToRectangle(const QRectF &rectangle) {
+    const auto area = rectangle.normalized().intersected(QRectF(rect()));
+    if (area.width() < 5.0 || area.height() < 5.0)
+        return;
+    const auto target = orbitPivot(area.center());
+    const double fraction = std::max(area.width() / width(), area.height() / height());
+    focusCamera(target, float(cameraDepthAt(target) * fraction * 1.04));
 }
 
 void PrintView::initializeGL() {
@@ -404,36 +697,93 @@ void PrintView::initializeGL() {
     }
     m_vao.create();
     m_model_vbo.create();
+    m_motion_model_vbo.create();
+    m_detail_uploader = std::make_unique<DetailUploader>(this, context());
+    connect(context(), &QOpenGLContext::aboutToBeDestroyed,
+            this, &PrintView::releaseDetailContext, Qt::DirectConnection);
     m_support_vbo.create();
     m_artwork_vbo.create();
     m_platform_vbo.create();
     m_gizmo_vbo.create();
     m_slice_vbo.create();
     m_slice_fill_vbo.create();
+    m_model_uniform = m_program.uniformLocation("model");
+    m_normal_uniform = m_program.uniformLocation("normal_matrix");
+    m_colour_uniform = m_program.uniformLocation("base_colour");
+    m_alpha_uniform = m_program.uniformLocation("alpha");
     makePlatform();
     makeGizmo();
     uploadBuffers();
 }
 
-void PrintView::resizeGL(int width, int height) { glViewport(0, 0, width, height); }
+void PrintView::resizeGL(int width, int height) {
+    m_zoom_pivot.reset();
+    glViewport(0, 0, width, height);
+}
 
-QMatrix4x4 PrintView::currentMvp() const {
-    const float radius = m_camera_radius;
-    const QVector3D centre(0.0f, 0.0f, m_camera_centre_z);
-    QMatrix4x4 projection;
-    projection.perspective(35.0f, float(width()) / std::max(1, height()),
-                           std::max(0.01f, radius * 0.005f), radius * 30.0f);
-    const float yaw = qDegreesToRadians(m_yaw);
-    const float pitch = qDegreesToRadians(m_pitch);
-    const QVector3D eye_direction(std::sin(yaw) * std::cos(pitch),
-                                  -std::cos(yaw) * std::cos(pitch), std::sin(pitch));
-    const QVector3D forward = -eye_direction;
-    const QVector3D right(std::cos(yaw), std::sin(yaw), 0.0f);
-    const QVector3D up = QVector3D::crossProduct(right, forward).normalized();
-    const QVector3D target = centre - right * m_pan.x() - up * m_pan.y();
-    const float distance = radius * 3.5f / m_zoom;
+QMatrix4x4 PrintView::currentMvp(bool include_platform) const {
+    const QVector3D forward = cameraForward();
+    const QVector3D up = QVector3D::crossProduct(cameraRight(), forward);
+    const float distance = cameraDistance();
+    const QVector3D eye = m_camera_target - forward * distance;
     QMatrix4x4 view;
-    view.lookAt(target + eye_direction * distance, target, up);
+    view.lookAt(eye, m_camera_target, up);
+    const float aspect = float(width()) / std::max(1, height());
+    QMatrix4x4 framing;
+    framing.perspective(35.0f, aspect, 1.0f, 2.0f);
+    const auto clip = framing * view;
+
+    float nearest = std::numeric_limits<float>::infinity();
+    float farthest = 0.0f;
+    const auto include = [&](const QVector3D &minimum, const QVector3D &maximum,
+                             const QMatrix4x4 &model = QMatrix4x4()) {
+        if (!include_platform && !inViewCone(clip * model, minimum, maximum))
+            return;
+        const QMatrix4x4 model_view = view * model;
+        const QVector3D normal(model_view(2, 0), model_view(2, 1), model_view(2, 2));
+        const QVector3D half_size = (maximum - minimum) * 0.5f;
+        const float depth = -QVector3D::dotProduct(normal, (maximum + minimum) * 0.5f)
+                            - model_view(2, 3);
+        const float span = planeSpan(normal, half_size);
+        if (depth + span > 0.0f) {
+            nearest = std::min(nearest, depth - span);
+            farthest = std::max(farthest, depth + span);
+        }
+    };
+
+    const bool prepared = !m_sliced_model_cpu.isEmpty();
+    for (const Range &range : m_model_ranges) {
+        if (!range.visible || range.count == 0 || ((range.object_index < 0) != prepared))
+            continue;
+        if (range.object_index < 0) {
+            include(range.minimum, range.maximum, range.transform);
+        } else {
+            const auto &bounds = m_pick_bounds[range.object_index];
+            if (bounds.valid)
+                include(bounds.minimum, bounds.maximum);
+        }
+    }
+    for (const Range &range : m_support_ranges)
+        if (range.visible && range.count > 0 && !(range.live && (prepared || !m_sliced_support_cpu.isEmpty())))
+            include(range.minimum, range.maximum, range.transform);
+
+    if (include_platform || farthest == 0.0f) {
+        const QVector3D half_bed(m_build_volume.x() * 0.5f, m_build_volume.y() * 0.5f, 0);
+        include(-half_bed, half_bed + QVector3D(0, 0, m_build_volume.z()));
+    }
+    if (!m_gizmo_cpu.isEmpty()) {
+        const float length = std::min(m_build_volume.x(), m_build_volume.y()) * 0.08f;
+        include(m_gizmo_center, m_gizmo_center + QVector3D(length, length, length));
+    }
+    // Most models occupy only a small fraction of the camera's available
+    // distance. Fit the depth interval to the actual scene instead of losing
+    // depth precision on nearby surfaces to an almost fixed, tiny near plane.
+    const float minimum_near = std::max(0.025f, distance * 0.002f);
+    const float near_plane = std::isfinite(nearest) ? std::max(minimum_near, nearest * 0.95f)
+                                                   : minimum_near;
+    const float far_plane = std::max(near_plane + 1.0f, farthest * 1.05f);
+    QMatrix4x4 projection;
+    projection.perspective(35.0f, aspect, near_plane, far_plane);
     return projection * view;
 }
 
@@ -444,10 +794,28 @@ QVector3D PrintView::cameraForward() const {
                      std::cos(yaw) * std::cos(pitch), -std::sin(pitch));
 }
 
-float PrintView::worldUnitsPerPixel() const {
-    const float distance = m_camera_radius * 3.5f / m_zoom;
-    return 2.0f * distance * std::tan(qDegreesToRadians(35.0f) * 0.5f) /
+float PrintView::unitsPerPixelAtDepth(float depth) const {
+    return 2.0f * depth * std::tan(qDegreesToRadians(35.0f) * 0.5f) /
            std::max(1, height());
+}
+
+float PrintView::worldUnitsPerPixel() const { return unitsPerPixelAtDepth(cameraDistance()); }
+
+QVector3D PrintView::cameraRight() const {
+    const float yaw = qDegreesToRadians(m_yaw);
+    return {std::cos(yaw), std::sin(yaw), 0.0f};
+}
+
+float PrintView::cameraDistance() const { return m_camera_radius * camera_distance_scale / m_zoom; }
+
+float PrintView::cameraDepthAt(const QVector3D &point) const {
+    return cameraDistance() + QVector3D::dotProduct(point - m_camera_target, cameraForward());
+}
+
+float PrintView::panUnitsPerPixel(float depth) const {
+    // Base the drag on the grabbed surface, with the same close-up gain as zoom^-0.82.
+    const float zoom = m_camera_radius * camera_distance_scale / depth;
+    return unitsPerPixelAtDepth(depth) * std::pow(std::max(1.0f, zoom), 0.18f);
 }
 
 QPointF PrintView::projectPoint(const QVector3D &point, const QMatrix4x4 &mvp) const {
@@ -477,7 +845,8 @@ bool PrintView::projectBounds(const QVector3D &minimum, const QVector3D &maximum
         // projected corner rectangle. Let the exact test handle this rare case.
         if (clip.w() <= 1.0e-7f)
             return false;
-        const QPointF screen = projectPoint(world, mvp);
+        const QPointF screen((clip.x() / clip.w() * 0.5f + 0.5f) * width(),
+                             (0.5f - clip.y() / clip.w() * 0.5f) * height());
         if (!initialized) {
             left = right = screen.x();
             top = bottom = screen.y();
@@ -515,10 +884,10 @@ bool PrintView::unprojectToDragPlane(const QPointF &position, QVector3D &point) 
     return std::isfinite(point.x()) && std::isfinite(point.y()) && std::isfinite(point.z());
 }
 
-bool PrintView::screenRay(const QPointF &position, QVector3D &origin,
+bool PrintView::screenRay(const QPointF &position, const QMatrix4x4 &mvp, QVector3D &origin,
                           QVector3D &direction) const {
     bool invertible = false;
-    const QMatrix4x4 inverse = currentMvp().inverted(&invertible);
+    const QMatrix4x4 inverse = mvp.inverted(&invertible);
     if (!invertible)
         return false;
     const float x = float(position.x() * 2.0 / std::max(1, width()) - 1.0);
@@ -534,12 +903,194 @@ bool PrintView::screenRay(const QPointF &position, QVector3D &origin,
     return !direction.isNull();
 }
 
+bool PrintView::inspectingSupports() const {
+    return m_slice_overlay || std::any_of(m_support_ranges.begin(), m_support_ranges.end(),
+        [](const Range &range) { return range.live && range.visible && range.count > 0; });
+}
+
+std::vector<PrintView::ModelDraw> PrintView::modelDraws(const QMatrix4x4 &mvp, std::vector<int> &details) const {
+    std::vector<ModelDraw> draws;
+    draws.reserve(m_model_ranges.size());
+    std::vector<std::pair<double, int>> candidates;
+    const bool prepared = !m_sliced_model_cpu.isEmpty();
+    const bool moving = m_camera_idle.isActive();
+    const bool inspect_supports = inspectingSupports();
+    const float motion_limit = moving && inspect_supports ? 180.0f : 115.0f;
+    const QRectF viewport(-1.0, -1.0, width() + 2.0, height() + 2.0);
+    details.clear();
+    for (const auto &range : m_model_ranges) {
+        if (!range.visible || ((range.object_index < 0) != prepared) ||
+            (range.count == 0 && range.motion_count == 0))
+            continue;
+        float projected_size = std::numeric_limits<float>::infinity();
+        if (range.object_index >= 0) {
+            const auto &bounds = m_pick_bounds[range.object_index];
+            QRectF screen;
+            double visible_area = viewport.width() * viewport.height();
+            if (bounds.valid && projectBounds(bounds.minimum, bounds.maximum, QMatrix4x4(), mvp, screen)) {
+                if (!viewport.intersects(screen.adjusted(-0.5, -0.5, 0.5, 0.5)))
+                    continue;
+                projected_size = std::max(screen.width(), screen.height());
+                const QRectF visible = viewport.intersected(screen);
+                visible_area = visible.width() * visible.height();
+            } else if (bounds.valid && !inViewCone(mvp, bounds.minimum, bounds.maximum)) {
+                continue;
+            }
+            const auto exact_count = m_exact_models[range.object_index].size() / 6;
+            if (!moving && projected_size > 180.0f && exact_count > range.count)
+                candidates.emplace_back(visible_area, range.object_index);
+        } else if (!inViewCone(mvp, range.minimum, range.maximum)) {
+            continue;
+        }
+        const bool motion = range.motion_count > 0 && projected_size < motion_limit;
+        draws.push_back({&range, motion ? range.motion_first : range.first,
+                         motion ? range.motion_count : range.count, motion});
+    }
+    std::sort(candidates.begin(), candidates.end(), std::greater<>());
+    // Spend a bounded amount of GPU memory on the close models that cover
+    // the most screen area. A model half off-screen can't monopolize detail.
+    // Transparent models take several geometry passes. Prefer originals for
+    // the parts occupying the most screen area and use the intermediate
+    // geometry for additional parts in the same close view.
+    constexpr qsizetype transparent_detail_budget = 2'400'000;
+    const bool translucent = m_model_overlay_opacity < 0.999f && inspect_supports;
+    qsizetype budget = translucent ? transparent_detail_budget : detail_vertex_budget;
+    for (const auto &[area, index] : candidates) {
+        const auto vertices = m_exact_models[index].size() / 6;
+        if (translucent && details.empty() && vertices > budget && vertices <= detail_vertex_budget) {
+            details.push_back(index);
+            break;
+        }
+        if (vertices <= budget) {
+            details.push_back(index);
+            budget -= vertices;
+        }
+    }
+    return draws;
+}
+
+void PrintView::clearDetailModels() {
+    for (auto &model : m_detail_models)
+        if (model.buffer)
+            glDeleteBuffers(1, &model.buffer);
+    m_detail_models.clear();
+}
+
+void PrintView::releaseDetailContext() {
+    makeCurrent();
+    m_detail_uploader.reset();
+    clearDetailModels();
+    doneCurrent();
+}
+
+void PrintView::updateDetailModels(const std::vector<int> &details, std::vector<ModelDraw> &draws) {
+    if (m_detail_generation != m_model_generation || m_detail_models.size() != m_exact_models.size()) {
+        clearDetailModels();
+        m_detail_models.resize(m_exact_models.size());
+        m_detail_generation = m_model_generation;
+    }
+    if (!m_detail_uploader)
+        return;
+    if (const auto result = m_detail_uploader->takeResult()) {
+        if (result->generation == m_detail_generation)
+            m_detail_models[result->index] = {result->buffer, result->count, m_detail_frame, result->count};
+        else if (result->buffer)
+            glDeleteBuffers(1, &result->buffer);
+    }
+    if (details.empty())
+        return;
+
+    ++m_detail_frame;
+    int next = -1;
+    for (int index : details) {
+        auto &model = m_detail_models[index];
+        model.last_used = m_detail_frame;
+        if ((model.count == 0 || model.uploaded < model.count) && next < 0)
+            next = index;
+    }
+    for (auto &draw : draws) {
+        if (draw.range->object_index < 0)
+            continue;
+        const auto &model = m_detail_models[draw.range->object_index];
+        if (model.buffer && model.uploaded == model.count && model.last_used == m_detail_frame) {
+            draw.first = 0;
+            draw.count = model.count;
+            draw.detail_buffer = model.buffer;
+        }
+    }
+    if (next < 0 || m_detail_request_pending)
+        return;
+    const auto status = m_detail_uploader->status();
+    const bool fallback = status == DetailUploader::Status::Unavailable;
+    if (status != DetailUploader::Status::Idle && (!fallback || m_detail_upload_timer.isActive()))
+        return;
+
+    int occupied = 0;
+    std::vector<DetailModel *> evictable;
+    for (auto &model : m_detail_models) {
+        if (!model.buffer)
+            continue;
+        occupied += model.count;
+        if (model.last_used != m_detail_frame)
+            evictable.push_back(&model);
+    }
+    const auto &vertices = m_exact_models[next];
+    auto &target = m_detail_models[next];
+    const int count = vertices.size() / 6;
+    const int needed = target.buffer ? 0 : count;
+    std::sort(evictable.begin(), evictable.end(), [](const auto *a, const auto *b) {
+        return a->last_used < b->last_used;
+    });
+    for (auto *model : evictable) {
+        if (occupied + needed <= detail_vertex_budget)
+            break;
+        glDeleteBuffers(1, &model->buffer);
+        occupied -= model->count;
+        *model = {};
+    }
+    if (!fallback) {
+        m_detail_request_pending = true;
+        // Let the settled preview frame finish before the driver's shared
+        // context starts copying the first original mesh.
+        QMetaObject::invokeMethod(this, [this, next, generation = m_detail_generation] {
+            m_detail_request_pending = false;
+            if (!m_detail_uploader || generation != m_model_generation || m_camera_idle.isActive())
+                return;
+            m_detail_uploader->submit({next, generation, m_exact_models[next]});
+        }, Qt::QueuedConnection);
+        return;
+    }
+    // A platform that cannot share a threaded context still keeps each upload
+    // small. Keep showing the preview until every range of the VBO is populated.
+    if (!target.buffer) {
+        glGenBuffers(1, &target.buffer);
+        glBindBuffer(GL_ARRAY_BUFFER, target.buffer);
+        glBufferData(GL_ARRAY_BUFFER, count * vertex_stride, nullptr, GL_STATIC_DRAW);
+        target.count = count;
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER, target.buffer);
+    }
+    constexpr int chunk_vertices = (1024 * 1024 / vertex_stride) / 3 * 3;
+    const int uploaded = std::min(chunk_vertices, count - target.uploaded);
+    glBufferSubData(GL_ARRAY_BUFFER, target.uploaded * vertex_stride, uploaded * vertex_stride,
+                    vertices.constData() + target.uploaded * 6);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    target.uploaded += uploaded;
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteBuffers(1, &target.buffer);
+        target = {0, count, m_detail_frame, count};
+    }
+    m_detail_upload_timer.start();
+}
+
 void PrintView::paintGL() {
+    m_bound_buffer = 0;
     const qreal pixel_ratio = devicePixelRatioF();
     glViewport(0, 0, int(width() * pixel_ratio), int(height() * pixel_ratio));
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
+    glStencilMask(0xff);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_MULTISAMPLE);
     glEnable(GL_CULL_FACE);
@@ -554,9 +1105,27 @@ void PrintView::paintGL() {
         return;
 
     const QMatrix4x4 mvp = currentMvp();
+    std::vector<int> details;
+    auto model_draws = modelDraws(mvp, details);
+    updateDetailModels(details, model_draws);
+    const bool use_prepared_supports = !m_sliced_support_cpu.isEmpty() || !m_sliced_model_cpu.isEmpty();
+    const QRectF viewport(-1.0, -1.0, width() + 2.0, height() + 2.0);
+    std::vector<const Range *> support_draws;
+    support_draws.reserve(m_support_ranges.size());
+    for (const Range &range : m_support_ranges) {
+        if (!range.visible || range.count == 0 || (range.live && use_prepared_supports))
+            continue;
+        QRectF screen;
+        const bool projected = projectBounds(range.minimum, range.maximum, range.transform, mvp, screen);
+        if (projected ? viewport.intersects(screen.adjusted(-0.5, -0.5, 0.5, 0.5))
+                      : inViewCone(mvp * range.transform, range.minimum, range.maximum))
+            support_draws.push_back(&range);
+    }
+
     m_program.bind();
     m_vao.bind();
-    m_program.setUniformValue("mvp", mvp);
+    const auto guide_mvp = currentMvp(true);
+    m_program.setUniformValue("mvp", guide_mvp);
     m_program.setUniformValue("normal_matrix", QMatrix3x3());
     m_program.setUniformValue("light_amount", 0.0f);
     m_program.setUniformValue("alpha", 1.0f);
@@ -569,102 +1138,175 @@ void PrintView::paintGL() {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(m_slice_overlay ? GL_FALSE : GL_TRUE);
     for (const Range &range : m_artwork_ranges) {
+        if (!range.visible)
+            continue;
         drawRange(m_artwork_vbo, range.first, range.count,
                   range.selected ? QVector3D(1.0f, 0.62f, 0.16f)
                                  : QVector3D(0.25f, 0.95f, 0.62f),
                   GL_LINES, m_slice_overlay ? 0.28f : 1.0f, range.transform);
     }
+    m_program.setUniformValue("mvp", mvp);
 
-    // Opaque geometry uses the regular depth buffer. A translucent model is
-    // resolved as two ordered shells: its nearest back-facing surface first,
-    // then its nearest front-facing surface. This exposes an internal contour
-    // without accumulating every triangle of a dense mesh into visual noise.
-    glDisable(GL_CULL_FACE);
-    m_program.setUniformValue("light_amount", 1.0f);
-    const auto draw_meshes = [this](QOpenGLBuffer &buffer,
-                                    const std::vector<Range> &ranges, float alpha,
-                                    const QVector3D &normal_colour,
-                                    const QVector3D &selected_colour,
-                                    bool show_interior_shell) {
-        if (ranges.empty() || alpha <= 0.001f)
-            return;
-        const auto draw_all = [&](float pass_alpha) {
-            for (const Range &range : ranges)
-                drawRange(buffer, range.first, range.count,
-                          range.selected ? selected_colour : normal_colour,
-                          GL_TRIANGLES, pass_alpha, range.transform);
-        };
-        if (alpha >= 0.999f) {
-            glDisable(GL_BLEND);
-            glDisable(GL_STENCIL_TEST);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glDepthMask(GL_TRUE);
-            glDepthFunc(GL_LESS);
-            draw_all(1.0f);
+    const bool inspect_supports = inspectingSupports();
+    const float model_alpha = inspect_supports ? m_model_overlay_opacity : 1.0f;
+    const float support_alpha = inspect_supports ? m_support_overlay_opacity : 1.0f;
+    const QVector3D support_colour(0.12f, 0.42f, 0.95f);
+    const QVector3D model_colour(0.18f, 0.76f, 0.73f);
+    const QVector3D selected_colour(1.0f, 0.62f, 0.16f);
+    constexpr GLuint support_is_front = 0x10;
+    constexpr GLuint model_is_front = 0x20;
+
+    // Classify the nearest solid for every sample before adding any colour.
+    // A conventional "supports, then model" transparent pass lets the first
+    // mesh write depth even at 1% opacity; a model behind it then disappears
+    // completely. The upper stencil nibble records which mesh is actually in
+    // front, allowing the two meshes to be blended back-to-front per pixel.
+    const auto draw_mesh_ranges = [this, &model_draws, &support_draws](
+                                      QOpenGLBuffer &buffer,
+                                      const QVector3D &normal_colour,
+                                      const QVector3D &selection_colour, float alpha,
+                                      bool filter_prepared_model) {
+        if (filter_prepared_model) {
+            for (const ModelDraw &draw : model_draws) {
+                const Range &range = *draw.range;
+                const auto colour = range.selected ? selection_colour : normal_colour;
+                if (draw.detail_buffer) {
+                    drawRange(draw.detail_buffer, draw.first, draw.count,
+                              colour, GL_TRIANGLES, alpha, range.transform);
+                } else {
+                    drawRange(draw.motion ? m_motion_model_vbo : buffer, draw.first, draw.count,
+                              colour, GL_TRIANGLES, alpha, range.transform);
+                }
+            }
             return;
         }
+        for (const Range *range : support_draws) {
+            drawRange(buffer, range->first, range->count,
+                      range->selected ? selection_colour : normal_colour,
+                      GL_TRIANGLES, alpha, range->transform);
+        }
+    };
 
-        const auto resolve_nearest_surface = [&](float surface_alpha) {
-            // Depth-only pre-pass, followed by one shaded fragment per sample.
-            // The stencil rejects duplicate/coincident triangles at that depth.
+    const bool support_visible = support_alpha > 0.001f && !support_draws.empty();
+    const bool model_visible = model_alpha > 0.001f && !model_draws.empty();
+    const bool translucent = (model_visible && model_alpha < 0.999f) ||
+                             (support_visible && support_alpha < 0.999f);
+    if (!translucent) {
+        // Opaque solids use the normal depth buffer and need only one draw.
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        m_program.setUniformValue("light_amount", 1.0f);
+        if (model_visible)
+            draw_mesh_ranges(m_model_vbo, model_colour, selected_colour, 1.0f, true);
+        if (support_visible)
+            draw_mesh_ranges(m_support_vbo, support_colour, selected_colour, 1.0f, false);
+    } else {
+        const auto classify = [&](QOpenGLBuffer &buffer, GLuint tag, bool filter_prepared_model) {
+            glStencilFunc(GL_ALWAYS, GLint(tag), 0xff);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            draw_mesh_ranges(buffer, QVector3D(), QVector3D(), 1.0f,
+                             filter_prepared_model);
+        };
+
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_STENCIL_TEST);
+        glStencilMask(0xff);
+        glClearStencil(0);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LESS);
+        // Platform/artwork colour remains below translucent solids; their old
+        // depth is intentionally discarded so it cannot corrupt this classifier.
+        glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        if (support_visible)
+            classify(m_support_vbo, support_is_front, false);
+        if (model_visible)
+            classify(m_model_vbo, model_is_front, true);
+        glClear(GL_DEPTH_BUFFER_BIT);
+
+        const auto resolve_surface = [&](QOpenGLBuffer &buffer,
+                                         float alpha,
+                                         const QVector3D &normal_colour,
+                                         GLuint visible_tag, bool filter_prepared_model) {
+            // Resolve just the nearest surface of this mesh inside pixels assigned
+            // to visible_tag. This avoids blending thousands of dense-mesh
+            // triangles into the familiar grainy/over-bright transparency noise.
             glDisable(GL_BLEND);
-            glDisable(GL_STENCIL_TEST);
+            glStencilMask(0x00);
+            glStencilFunc(GL_EQUAL, GLint(visible_tag), 0xf0);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             glDepthMask(GL_TRUE);
             glDepthFunc(GL_LESS);
-            draw_all(1.0f);
+            draw_mesh_ranges(buffer, normal_colour, selected_colour, 1.0f,
+                             filter_prepared_model);
 
+            // Preserve the upper classification nibble and clear only the low
+            // duplicate-fragment marker before the shaded GL_EQUAL pass.
+            glStencilMask(0x0f);
+            glClearStencil(0);
+            glClear(GL_STENCIL_BUFFER_BIT);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glDepthMask(GL_FALSE);
             glDepthFunc(GL_EQUAL);
-            glStencilMask(0xff);
-            glClearStencil(0);
-            glClear(GL_STENCIL_BUFFER_BIT);
-            glEnable(GL_STENCIL_TEST);
-            glStencilFunc(GL_EQUAL, 0, 0xff);
+            glStencilFunc(GL_EQUAL, GLint(visible_tag), 0xf1);
             glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            draw_all(surface_alpha);
-            glDisable(GL_STENCIL_TEST);
+            if (alpha < 0.999f) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                glDisable(GL_BLEND);
+            }
+            draw_mesh_ranges(buffer, normal_colour, selected_colour,
+                             alpha < 0.999f ? alpha : 1.0f, filter_prepared_model);
+        };
+        const auto resolve_mesh = [&](QOpenGLBuffer &buffer,
+                                      float alpha,
+                                      const QVector3D &normal_colour, GLuint visible_tag,
+                                      bool show_interior_shell,
+                                      bool filter_prepared_model) {
+            if (show_interior_shell && alpha > 0.001f) {
+                // Draw the inward-facing wall before the outer model shell. It
+                // remains visible through a translucent model without being able
+                // to erase a support or model which lies behind it.
+                glEnable(GL_CULL_FACE);
+                glCullFace(GL_FRONT);
+                resolve_surface(buffer, std::min(0.42f, alpha * 0.65f),
+                                normal_colour, visible_tag, filter_prepared_model);
+                glCullFace(GL_BACK);
+                resolve_surface(buffer, alpha, normal_colour, visible_tag,
+                                filter_prepared_model);
+                glDisable(GL_CULL_FACE);
+            } else {
+                glDisable(GL_CULL_FACE);
+                resolve_surface(buffer, alpha, normal_colour, visible_tag,
+                                filter_prepared_model);
+            }
         };
 
-        if (show_interior_shell) {
-            // Resolve the closest inward-facing wall before the outer shell.
-            // Its lower opacity makes cavities/contact penetration readable
-            // while avoiding the old grainy all-triangle blend.
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_FRONT);
-            resolve_nearest_surface(std::min(0.42f, alpha * 0.65f));
-            glCullFace(GL_BACK);
-            resolve_nearest_surface(alpha);
-            glDisable(GL_CULL_FACE);
-        } else {
-            glDisable(GL_CULL_FACE);
-            resolve_nearest_surface(alpha);
+        m_program.setUniformValue("light_amount", 1.0f);
+        // Back surfaces first, selected independently for pixels where the other
+        // mesh won the depth classification; then the corresponding front mesh.
+        if (support_visible && model_visible) {
+            resolve_mesh(m_support_vbo, support_alpha, support_colour, model_is_front, false, false);
+            resolve_mesh(m_model_vbo, model_alpha, model_colour, support_is_front,
+                         inspect_supports && model_alpha < 0.999f, true);
         }
-        glDisable(GL_STENCIL_TEST);
-        glStencilMask(0xff);
-    };
-
-    const float model_alpha = m_slice_overlay ? m_model_overlay_opacity : 1.0f;
-    const float support_alpha = m_slice_overlay ? m_support_overlay_opacity : 1.0f;
-    // Supports are composed first. An outer model surface in front of a support
-    // then attenuates/tints it; a support in front already owns the nearer depth
-    // and remains blue. Clearing the model depth here used to make every support
-    // appear on top as soon as model transparency changed from zero.
-    draw_meshes(m_support_vbo, m_support_ranges, support_alpha,
-                QVector3D(0.12f, 0.42f, 0.95f), QVector3D(0.95f, 0.55f, 0.12f),
-                false);
-    draw_meshes(m_model_vbo, m_model_ranges, model_alpha,
-                QVector3D(0.18f, 0.76f, 0.73f), QVector3D(1.0f, 0.62f, 0.16f),
-                m_slice_overlay && model_alpha < 0.999f);
+        if (model_visible)
+            resolve_mesh(m_model_vbo, model_alpha, model_colour, model_is_front,
+                         inspect_supports && model_alpha < 0.999f, true);
+        if (support_visible)
+            resolve_mesh(m_support_vbo, support_alpha, support_colour, support_is_front, false, false);
+    }
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
     glDisable(GL_STENCIL_TEST);
     if (m_slice_overlay) {
+        m_program.setUniformValue("mvp", guide_mvp);
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -708,12 +1350,14 @@ void PrintView::paintGL() {
         drawRange(m_gizmo_vbo, 4, 2, QVector3D(0.25f, 0.45f, 1.0f), GL_LINES);
     }
     m_vao.release();
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     m_program.release();
-    if (m_box_selecting) {
+    if (m_box_selecting || m_zoom_box_dragging) {
         QPainter painter(this);
         const bool crossing = m_selection_rect.width() >= 0.0;
         const QRectF rectangle = m_selection_rect.normalized();
-        const QColor colour = crossing ? QColor(55, 185, 255) : QColor(92, 230, 135);
+        const QColor colour = m_zoom_box_dragging ? QColor(240, 187, 80)
+            : crossing ? QColor(55, 185, 255) : QColor(92, 230, 135);
         painter.setPen(QPen(colour, 1.0));
         painter.setBrush(QColor(colour.red(), colour.green(), colour.blue(), 38));
         painter.drawRect(rectangle);
@@ -752,6 +1396,41 @@ bool rayTriangle(const QVector3D &origin, const QVector3D &direction, const QVec
     distance = QVector3D::dotProduct(edge2, q) * inverse;
     return distance >= 0.0f;
 }
+
+struct PickRay {
+    QVector3D origin;
+    QVector3D direction;
+    QVector3D reciprocal;
+
+    PickRay(const QVector3D &point, const QVector3D &vector)
+        : origin(point), direction(vector) {
+        for (int axis = 0; axis < 3; ++axis)
+            if (vector[axis] != 0.0f)
+                reciprocal[axis] = 1.0f / vector[axis];
+    }
+
+    bool intersects(const QVector3D &minimum, const QVector3D &maximum, float limit) const {
+        constexpr float padding = 0.0001f;
+        float first = 0.0f;
+        float last = limit;
+        for (int axis = 0; axis < 3; ++axis) {
+            const float low = minimum[axis] - padding - origin[axis];
+            const float high = maximum[axis] + padding - origin[axis];
+            if (direction[axis] == 0.0f) {
+                if (low > 0.0f || high < 0.0f)
+                    return false;
+                continue;
+            }
+            const float a = low * reciprocal[axis];
+            const float b = high * reciprocal[axis];
+            first = std::max(first, std::min(a, b));
+            last = std::min(last, std::max(a, b));
+            if (first > last)
+                return false;
+        }
+        return true;
+    }
+};
 
 float pointSegmentDistance(const QPointF &point, const QPointF &a, const QPointF &b) {
     const QPointF segment = b - a;
@@ -808,38 +1487,80 @@ bool triangleIntersectsRect(const std::array<QPointF, 3> &triangle, const QRectF
 
 } // namespace
 
-int PrintView::pickObject(const QPointF &position) const {
+int PrintView::pickModel(const QPointF &position, const QMatrix4x4 &mvp, QVector3D *hit) const {
     QVector3D origin;
     QVector3D direction;
-    if (!screenRay(position, origin, direction))
+    if (!screenRay(position, mvp, origin, direction))
         return -1;
+    return pickModel(origin, direction, hit);
+}
+
+int PrintView::pickModel(const QVector3D &origin, const QVector3D &direction, QVector3D *hit) const {
+    const PickRay world_ray(origin, direction);
+    std::optional<PickRay> local_ray;
+    int object_index = -1;
     int best = -1;
     float best_distance = std::numeric_limits<float>::max();
-    const QMatrix4x4 mvp = currentMvp();
-    const auto test_triangles = [&](const QVector<float> &vertices,
-                                    const std::vector<TriangleBlock> &blocks) {
-        for (const TriangleBlock &block : blocks) {
-            QRectF screen_bounds;
-            if (projectBounds(block.minimum, block.maximum, block.transform, mvp,
-                              screen_bounds) &&
-                !screen_bounds.adjusted(-1.0, -1.0, 1.0, 1.0).contains(position))
+    for (const TriangleBlock &block : m_model_pick_blocks) {
+        // Blocks are grouped by object and use the same transform. Transform
+        // the ray once so bounds and triangles can be tested in model space.
+        if (block.object_index != object_index) {
+            object_index = block.object_index;
+            local_ray.reset();
+            const auto &bounds = m_pick_bounds[object_index];
+            if (!bounds.valid || !world_ray.intersects(bounds.minimum, bounds.maximum, best_distance))
                 continue;
-            for (int vertex = block.first; vertex + 2 < block.first + block.count;
-                 vertex += 3) {
-                float distance = 0.0f;
-                if (rayTriangle(origin, direction,
-                                transformedVertexAt(vertices, vertex, block.transform),
-                                transformedVertexAt(vertices, vertex + 1, block.transform),
-                                transformedVertexAt(vertices, vertex + 2, block.transform),
-                                distance) &&
-                    distance < best_distance) {
-                    best_distance = distance;
-                    best = block.object_index;
-                }
+            bool invertible = false;
+            const auto inverse = block.transform.inverted(&invertible);
+            if (invertible)
+                local_ray.emplace(inverse.map(origin), inverse.mapVector(direction));
+        }
+        if (!local_ray || !local_ray->intersects(block.minimum, block.maximum, best_distance))
+            continue;
+        const auto &vertices = m_exact_models[object_index];
+        for (int vertex = block.first; vertex + 2 < block.first + block.count; vertex += 3) {
+            float distance = 0.0f;
+            if (rayTriangle(local_ray->origin, local_ray->direction, vertexAt(vertices, vertex),
+                            vertexAt(vertices, vertex + 1), vertexAt(vertices, vertex + 2), distance) &&
+                distance < best_distance) {
+                best_distance = distance;
+                best = object_index;
             }
         }
-    };
-    test_triangles(m_model_cpu, m_model_pick_blocks);
+    }
+    if (best >= 0 && hit)
+        *hit = origin + direction * best_distance;
+    return best;
+}
+
+QVector3D PrintView::orbitPivot(const QPointF &position) const {
+    const auto forward = cameraForward();
+    const auto right = cameraRight();
+    const auto up = QVector3D::crossProduct(right, forward);
+    const float units = unitsPerPixelAtDepth(1.0f);
+    const QVector3D ray = forward + (right * float(position.x() - width() * 0.5)
+                                  + up * float(height() * 0.5 - position.y())) * units;
+    const float distance = cameraDistance();
+    const QVector3D eye = m_camera_target - forward * distance;
+    QVector3D hit;
+    constexpr float minimum_pick_depth = 0.025f;
+    if (pickModel(eye + ray * minimum_pick_depth, ray, &hit) >= 0)
+        return hit;
+
+    // Use the plate on empty areas, then the plane through the camera target.
+    if (std::abs(ray.z()) > 1.0e-6f) {
+        const float depth = -eye.z() / ray.z();
+        const auto on_bed = eye + ray * depth;
+        if (depth > minimum_pick_depth && std::abs(on_bed.x()) <= m_build_volume.x() * 0.5f
+            && std::abs(on_bed.y()) <= m_build_volume.y() * 0.5f)
+            return on_bed;
+    }
+    return eye + ray * distance;
+}
+
+int PrintView::pickObject(const QPointF &position) const {
+    const QMatrix4x4 mvp = currentMvp();
+    int best = pickModel(position, mvp);
     if (best >= 0)
         return best;
 
@@ -904,10 +1625,10 @@ std::vector<int> PrintView::objectsInScreenRect(const QRectF &rect, bool crossin
     const auto contains_rect = [](const QRectF &outer, const QRectF &inner) {
         return outer.contains(inner.topLeft()) && outer.contains(inner.bottomRight());
     };
-    const auto test_triangles = [&](const QVector<float> &vertices,
-                                    const std::vector<TriangleBlock> &blocks) {
+    const auto test_triangles = [&](const std::vector<TriangleBlock> &blocks) {
         for (const TriangleBlock &block : blocks) {
             const int object_index = block.object_index;
+            const auto &vertices = m_exact_models[object_index];
             found[object_index] = true;
             if ((crossing && touched[object_index]) || (!crossing && !inside[object_index]))
                 continue;
@@ -947,7 +1668,7 @@ std::vector<int> PrintView::objectsInScreenRect(const QRectF &rect, bool crossin
             }
         }
     };
-    test_triangles(m_model_cpu, m_model_pick_blocks);
+    test_triangles(m_model_pick_blocks);
     for (const Range &range : m_artwork_ranges) {
         const auto contains_screen_point = [&](const QPointF &point) {
             int crossings = 0;
@@ -1002,7 +1723,16 @@ std::vector<int> PrintView::objectsInScreenRect(const QRectF &rect, bool crossin
 void PrintView::mousePressEvent(QMouseEvent *event) {
     m_last_mouse = m_press_mouse = event->position();
     m_moved = false;
+    m_pan_depth.reset();
+    if (m_zoom_box_enabled && event->button() == Qt::LeftButton) {
+        m_zoom_box_dragging = true;
+        m_selection_rect = QRectF(m_press_mouse, m_press_mouse);
+        update();
+        return;
+    }
     const bool orbit = event->button() == Qt::MiddleButton;
+    if (orbit)
+        m_orbit_pivot = orbitPivot(event->position());
     m_pressed_object = event->button() == Qt::LeftButton && !orbit
                            ? pickObject(event->position())
                            : -1;
@@ -1061,7 +1791,7 @@ void PrintView::mousePressEvent(QMouseEvent *event) {
 void PrintView::mouseMoveEvent(QMouseEvent *event) {
     const QPointF delta = event->position() - m_last_mouse;
     m_moved = m_moved || (event->position() - m_press_mouse).manhattanLength() > 3.0;
-    if (m_box_selecting && (event->buttons() & Qt::LeftButton)) {
+    if ((m_box_selecting || m_zoom_box_dragging) && (event->buttons() & Qt::LeftButton)) {
         m_selection_rect = QRectF(m_press_mouse, event->position());
         update();
     } else if (m_dragging_object && (event->buttons() & Qt::LeftButton) &&
@@ -1131,19 +1861,45 @@ void PrintView::mouseMoveEvent(QMouseEvent *event) {
                          ((event->buttons() & Qt::LeftButton) &&
                           (event->modifiers() & Qt::ShiftModifier));
         if (pan) {
-            const float scale = worldUnitsPerPixel();
-            m_pan += QVector2D(float(delta.x()) * scale, float(-delta.y()) * scale);
-            update();
+            m_zoom_pivot.reset();
+            if (!m_pan_depth)
+                m_pan_depth = std::max(minimum_zoom_distance_mm, cameraDepthAt(orbitPivot(m_last_mouse)));
+            const float scale = panUnitsPerPixel(*m_pan_depth);
+            const auto right = cameraRight();
+            const auto up = QVector3D::crossProduct(right, cameraForward());
+            m_camera_target += (-right * float(delta.x()) + up * float(delta.y())) * scale;
+            cameraMoved();
         } else if (event->buttons() & Qt::MiddleButton) {
-            m_yaw -= float(delta.x()) * 0.5f;
+            m_zoom_pivot.reset();
+            if (!m_orbit_pivot)
+                m_orbit_pivot = orbitPivot(m_last_mouse);
+            const auto forward = cameraForward();
+            const auto right = cameraRight();
+            const auto up = QVector3D::crossProduct(right, forward);
+            const auto offset = m_camera_target - *m_orbit_pivot;
+            m_yaw = std::remainder(m_yaw - float(delta.x()) * 0.5f, 360.0f);
             m_pitch = std::clamp(m_pitch + float(delta.y()) * 0.5f, -89.9f, 89.9f);
-            update();
+            const auto new_forward = cameraForward();
+            const auto new_right = cameraRight();
+            const auto new_up = QVector3D::crossProduct(new_right, new_forward);
+            const auto dot = QVector3D::dotProduct;
+            m_camera_target = *m_orbit_pivot + new_right * dot(right, offset)
+                + new_up * dot(up, offset) + new_forward * dot(forward, offset);
+            cameraMoved();
         }
     }
     m_last_mouse = event->position();
 }
 
 void PrintView::mouseReleaseEvent(QMouseEvent *event) {
+    if (m_zoom_box_dragging && event->button() == Qt::LeftButton) {
+        m_zoom_box_dragging = false;
+        zoomToRectangle(QRectF(m_press_mouse, event->position()));
+        update();
+        return;
+    }
+    if (event->button() == Qt::MiddleButton)
+        m_orbit_pivot.reset();
     const bool finished_transform = m_dragging_object;
     if (m_box_selecting && event->button() == Qt::LeftButton) {
         const bool crossing = event->position().x() >= m_press_mouse.x();
@@ -1168,18 +1924,232 @@ void PrintView::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void PrintView::wheelEvent(QWheelEvent *event) {
-    const float previous_units = worldUnitsPerPixel();
-    const float previous_zoom = m_zoom;
-    m_zoom = std::clamp(previous_zoom * std::exp(float(event->angleDelta().y()) / 900.0f),
-                        0.05f, 250.0f);
-    if (m_zoom != previous_zoom) {
-        const float difference = previous_units - worldUnitsPerPixel();
-        const float dx = float(event->position().x() - width() * 0.5);
-        const float dy = float(event->position().y() - height() * 0.5);
-        m_pan.setX(m_pan.x() - dx * difference);
-        m_pan.setY(m_pan.y() + dy * difference);
+    const int delta = event->angleDelta().y();
+    if (delta == 0)
+        return;
+
+    // Keep the same surface across pauses and wheel direction changes. The
+    // timer only controls rendering detail, never the camera's anchor.
+    if (!m_zoom_pivot || (event->position() - m_zoom_pivot_mouse).manhattanLength() > 2.0) {
+        m_zoom_pivot_mouse = event->position();
+        m_zoom_pivot = orbitPivot(m_zoom_pivot_mouse);
     }
+    const float depth = cameraDepthAt(*m_zoom_pivot);
+    const float reference_distance = m_camera_radius * camera_distance_scale;
+    const float next_depth = std::clamp(depth * std::exp(-float(delta) / 900.0f),
+                                       std::min(minimum_zoom_distance_mm, depth),
+                                       std::max(reference_distance / 0.05f, depth));
+    if (next_depth == depth) {
+        if (m_camera_idle.isActive())
+            m_camera_idle.start(wheel_settle_ms);
+        return;
+    }
+
+    // Scale the eye-to-anchor ray and keep the camera target in the plane of
+    // that surface. The camera distance now tracks the visible magnification.
+    const auto offset = m_camera_target - *m_zoom_pivot;
+    const auto in_plane = offset + cameraForward() * (depth - cameraDistance());
+    m_camera_target = *m_zoom_pivot + in_plane * (next_depth / depth);
+    m_zoom = reference_distance / next_depth;
+    m_pan_depth.reset();
+    cameraMoved(wheel_settle_ms);
+}
+
+void PrintView::cameraMoved(int settle_ms) {
+    m_camera_idle.start(settle_ms);
     update();
+}
+
+void PrintView::cameraSettled() {
+    if (inspectingSupports())
+        update();
+    if (!m_detail_uploader || m_detail_request_pending || !isValid())
+        return;
+    std::vector<int> details;
+    modelDraws(currentMvp(), details);
+    if (details.empty())
+        return;
+    const auto status = m_detail_uploader->status();
+    if (m_detail_generation != m_model_generation || m_detail_models.size() != m_exact_models.size()
+        || status == DetailUploader::Status::Unavailable) {
+        update();
+        return;
+    }
+
+    int next = -1;
+    for (int index : details) {
+        const auto &model = m_detail_models[index];
+        if (model.buffer && model.uploaded == model.count) {
+            update();
+            return;
+        }
+        if (model.count == 0 && next < 0)
+            next = index;
+    }
+    if (next < 0 || status != DetailUploader::Status::Idle)
+        return;
+
+    int occupied = 0;
+    for (const auto &model : m_detail_models)
+        if (model.buffer)
+            occupied += model.count;
+    const auto &vertices = m_exact_models[next];
+    if (occupied + vertices.size() / 6 <= detail_vertex_budget) {
+        // The image on screen already uses the right preview. The upload
+        // completion will request the first frame that has new geometry.
+        m_detail_uploader->submit({next, m_detail_generation, vertices});
+    } else {
+        update(); // The paint pass can release unused GPU buffers.
+    }
+}
+
+void PrintView::setRangeBounds(Range &range, const float *vertices) {
+    if (range.count == 0)
+        return;
+    range.minimum = range.maximum = QVector3D(vertices[0], vertices[1], vertices[2]);
+    for (qsizetype vertex = 6; vertex < qsizetype(range.count) * 6; vertex += 6) {
+        for (int axis = 0; axis < 3; ++axis) {
+            range.minimum[axis] = std::min(range.minimum[axis], vertices[vertex + axis]);
+            range.maximum[axis] = std::max(range.maximum[axis], vertices[vertex + axis]);
+        }
+    }
+}
+
+void PrintView::appendPreparedGeometry(std::vector<Range> &ranges, QVector<float> &buffer,
+                                       const QVector<float> &vertices, bool selected) {
+    // Sliced geometry arrives ordered by model and support part. Give each
+    // contiguous batch its own bounds so close-ups can skip off-screen meshes.
+    constexpr int batch_vertices = 32'768 * 3;
+    const int offset = buffer.size() / 6;
+    const int count = vertices.size() / 6;
+    for (int first = 0; first < count; first += batch_vertices) {
+        const int size = std::min(batch_vertices, count - first);
+        ranges.push_back({offset + first, size, -1, selected, QMatrix4x4()});
+        setRangeBounds(ranges.back(), vertices.constData() + qsizetype(first) * 6);
+    }
+    buffer += vertices;
+}
+
+bool PrintView::runNavigationSmokeTest(QString &error) {
+    if (!isValid() || grabFramebuffer().isNull() || !m_program.isLinked()) {
+        error = "A working OpenGL viewport is required.";
+        return false;
+    }
+    qsizetype exact_vertices = 0;
+    for (const auto &vertices : m_exact_models)
+        exact_vertices += vertices.size() / 6;
+
+    std::array<double, 16> milliseconds{};
+    qsizetype peak_vertices = 0;
+    resetCamera();
+    const QPointF from(width() * 0.56, height() * 0.53);
+    const auto anchor = orbitPivot(from);
+    QMouseEvent press(QEvent::MouseButtonPress, from, mapToGlobal(from.toPoint()),
+                      Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
+    mousePressEvent(&press);
+    for (std::size_t frame = 0; frame < milliseconds.size(); ++frame) {
+        const auto button = frame < milliseconds.size() / 2 ? Qt::MiddleButton : Qt::RightButton;
+        const QPointF to = from + QPointF(9, 3);
+        m_last_mouse = m_press_mouse = from;
+        QMouseEvent move(QEvent::MouseMove, to, mapToGlobal(to.toPoint()), Qt::NoButton, button,
+                         Qt::NoModifier);
+        mouseMoveEvent(&move);
+        if (button == Qt::MiddleButton && QLineF(projectPoint(anchor, currentMvp()), from).length() > 0.15) {
+            error = "The orbit pivot moved away from the cursor anchor.";
+            return false;
+        }
+        std::vector<int> details;
+        qsizetype vertices = 0;
+        for (const ModelDraw &draw : modelDraws(currentMvp(), details))
+            vertices += draw.count;
+        if (!details.empty() || vertices == 0 || vertices >= exact_vertices) {
+            error = "The moving viewport did not choose reduced meshes.";
+            return false;
+        }
+        peak_vertices = std::max(peak_vertices, vertices);
+        QElapsedTimer timer;
+        timer.start();
+        if (grabFramebuffer().isNull()) {
+            error = "The viewport failed to produce a frame during camera movement.";
+            return false;
+        }
+        milliseconds[frame] = double(timer.nsecsElapsed()) / 1e6;
+    }
+
+    m_camera_idle.stop();
+    resetCamera();
+    const auto eye_position = [this] { return m_camera_target - cameraForward() * cameraDistance(); };
+    const auto initial_eye = eye_position();
+    const auto zoom_anchor = orbitPivot(from);
+    const auto scroll = [this](const QPointF &position, int delta) {
+        QWheelEvent wheel(position, mapToGlobal(position.toPoint()), QPoint(), QPoint(0, delta),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        wheelEvent(&wheel);
+    };
+    for (int step = 0; step < 32; ++step) {
+        scroll(from, 120);
+        m_camera_idle.stop();
+        scroll(from + QPointF(1.5, 0.0), -120);
+        m_camera_idle.stop();
+        if ((eye_position() - initial_eye).length() > 0.025f ||
+            QLineF(projectPoint(zoom_anchor, currentMvp()), from).length() > 0.15) {
+            error = "The camera drifted when alternating wheel direction between settled frames.";
+            return false;
+        }
+    }
+
+    resetCamera();
+    m_zoom = 8.0f;
+    std::vector<int> details;
+    modelDraws(currentMvp(), details);
+    m_camera_idle.start();
+    QElapsedTimer timer;
+    timer.start();
+    if (details.empty() || grabFramebuffer().isNull()) {
+        error = "The viewport did not produce the zoom preview frame.";
+        return false;
+    }
+    const double zoom_ms = double(timer.nsecsElapsed()) / 1e6;
+    m_camera_idle.stop();
+    timer.restart();
+    cameraSettled();
+    const double settle_ms = double(timer.nsecsElapsed()) / 1e6;
+    const auto detailed = [this, &details] {
+        return std::all_of(details.begin(), details.end(), [this](int index) {
+            const auto &model = m_detail_models[index];
+            return model.buffer && model.uploaded == model.count;
+        });
+    };
+    while (!detailed() && timer.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    if (!detailed()) {
+        error = "The shared OpenGL context did not finish loading the visible original meshes.";
+        return false;
+    }
+    const GLuint cached_buffer = m_detail_models[details.front()].buffer;
+    cameraMoved();
+    if (grabFramebuffer().isNull()) {
+        error = "The viewport did not produce a frame after resuming navigation.";
+        return false;
+    }
+    m_camera_idle.stop();
+    if (grabFramebuffer().isNull() || m_detail_models[details.front()].buffer != cached_buffer) {
+        error = "The viewport uploaded an already cached mesh after navigation.";
+        return false;
+    }
+
+    std::sort(milliseconds.begin(), milliseconds.end());
+    qInfo().noquote() << QString("Navigation smoke test passed: %1 of %2 model triangles, "
+                                 "p50 %3 ms, max %4 ms at %5×%6, zoom preview %7 ms "
+                                 "including framebuffer readback, settle callback %8 ms.")
+        .arg(peak_vertices / 3).arg(exact_vertices / 3)
+        .arg(milliseconds[milliseconds.size() / 2], 0, 'f', 1)
+        .arg(milliseconds.back(), 0, 'f', 1)
+        .arg(qRound(width() * devicePixelRatioF())).arg(qRound(height() * devicePixelRatioF()))
+        .arg(zoom_ms, 0, 'f', 1).arg(settle_ms, 0, 'f', 2);
+    return true;
 }
 
 void PrintView::uploadIfReady() {
@@ -1210,6 +2180,7 @@ void PrintView::uploadBuffers() {
     if (!m_model_vbo.isCreated())
         return;
     uploadBuffer(m_model_vbo, m_model_cpu);
+    uploadBuffer(m_motion_model_vbo, m_motion_model_cpu);
     uploadBuffer(m_support_vbo, m_support_cpu);
     uploadBuffer(m_artwork_vbo, m_artwork_cpu);
     uploadBuffer(m_platform_vbo, m_platform_cpu);
@@ -1298,18 +2269,26 @@ void PrintView::makeSliceOverlay() {
 void PrintView::drawRange(QOpenGLBuffer &buffer, int first, int count,
                           const QVector3D &colour, GLenum primitive, float alpha,
                           const QMatrix4x4 &model) {
-    if (!buffer.isCreated() || count == 0)
+    drawRange(buffer.bufferId(), first, count, colour, primitive, alpha, model);
+}
+
+void PrintView::drawRange(GLuint buffer, int first, int count,
+                          const QVector3D &colour, GLenum primitive, float alpha,
+                          const QMatrix4x4 &model) {
+    if (buffer == 0 || count == 0)
         return;
-    buffer.bind();
-    m_program.enableAttributeArray(0);
-    m_program.enableAttributeArray(1);
-    m_program.setAttributeBuffer(0, GL_FLOAT, 0, 3, 6 * int(sizeof(float)));
-    m_program.setAttributeBuffer(1, GL_FLOAT, 3 * int(sizeof(float)), 3,
-                                 6 * int(sizeof(float)));
-    m_program.setUniformValue("model", model);
-    m_program.setUniformValue("normal_matrix", model.normalMatrix());
-    m_program.setUniformValue("base_colour", colour);
-    m_program.setUniformValue("alpha", alpha);
+    if (m_bound_buffer != buffer) {
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        m_program.enableAttributeArray(0);
+        m_program.enableAttributeArray(1);
+        m_program.setAttributeBuffer(0, GL_FLOAT, 0, 3, vertex_stride);
+        m_program.setAttributeBuffer(1, GL_FLOAT, 3 * int(sizeof(float)), 3,
+                                     vertex_stride);
+        m_bound_buffer = buffer;
+    }
+    m_program.setUniformValue(m_model_uniform, model);
+    m_program.setUniformValue(m_normal_uniform, model.normalMatrix());
+    m_program.setUniformValue(m_colour_uniform, colour);
+    m_program.setUniformValue(m_alpha_uniform, alpha);
     glDrawArrays(primitive, first, count);
-    buffer.release();
 }

@@ -9,21 +9,116 @@
 
 use std::{
     io::{self, Read, Write},
+    path::Path,
     time::Duration,
 };
 
 use anycubicstudio::cloud::{
-    CloudClient, WORKSHOP_OAUTH_AUTHORIZE_URL, exchange_workshop_oauth_code,
+    CloudClient, CloudPrintSettings, WORKSHOP_OAUTH_AUTHORIZE_URL, exchange_workshop_oauth_code,
 };
 use anycubicstudio::discovery::{discover, fetch_location_info};
 use anycubicstudio::pwsz::PwszArchive;
 use anycubicstudio::slicer::pcb::{DrillMode, PcbExposureConfig};
-use anycubicstudio::slicer::{SceneProject, SlicerConfig, SupportConfig, SupportShape};
+use anycubicstudio::slicer::{
+    ReinforcementPattern, SceneProject, SlicerConfig, SupportBaseType, SupportConfig,
+    SupportDistribution, SupportRaftShape, SupportShape, SupportStructure, SupportTipShape,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut arguments = std::env::args().skip(1);
     let host = arguments.next();
+    if host.as_deref() == Some("workshop-scene-plates") {
+        let usage = "usage: anycubicstudio workshop-scene-plates <FILE.pwscene>";
+        let path = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        if arguments.next().is_some() {
+            anyhow::bail!(usage);
+        }
+        let plates = anycubicstudio::slicer::workshop::scene_plates(path)?;
+        println!("{}", serde_json::to_string(&plates)?);
+        return Ok(());
+    }
+    if host.as_deref() == Some("workshop-scene-graph") {
+        let usage = "usage: anycubicstudio workshop-scene-graph <FILE.pwscene> <NODE_INDEX>";
+        let path = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let index = arguments
+            .next()
+            .ok_or_else(|| anyhow::anyhow!(usage))?
+            .parse::<u32>()?;
+        if arguments.next().is_some() {
+            anyhow::bail!(usage);
+        }
+        let graph = anycubicstudio::slicer::workshop::scene_graph(path, index)?;
+        serde_json::to_writer_pretty(io::stdout().lock(), &graph)?;
+        println!();
+        return Ok(());
+    }
+    if host.as_deref() == Some("workshop-scene-save") {
+        let usage = "usage: anycubicstudio workshop-scene-save <PROJECT.json> <OUTPUT.pwscene>";
+        let input = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let output = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        if arguments.next().is_some() {
+            anyhow::bail!(usage);
+        }
+        let request = serde_json::from_slice(&std::fs::read(input)?)?;
+        let report = anycubicstudio::slicer::workshop::save_scene(&request, output)?;
+        println!(
+            "Saved PWSCENE: {} models, {} embedded meshes, {} support contacts",
+            report.models, report.meshes, report.contacts
+        );
+        for warning in report.warnings {
+            println!("PWSCENE warning: {warning}");
+        }
+        return Ok(());
+    }
+    if host.as_deref() == Some("workshop-scene-import") {
+        let usage = "usage: anycubicstudio workshop-scene-import <FILE.pwscene> <OUTPUT.json> [--preview-dir DIR] [--plate ID]";
+        let path = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let output = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let mut previews = None;
+        let mut plate = None;
+        while let Some(flag) = arguments.next() {
+            let value = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+            match flag.as_str() {
+                "--preview-dir" if previews.is_none() => previews = Some(value),
+                "--plate" if plate.is_none() => plate = Some(value.parse::<u32>()?),
+                _ => anyhow::bail!(usage),
+            }
+        }
+        let imported = anycubicstudio::slicer::workshop::import_scene_plate(
+            Path::new(&path),
+            previews.as_deref().map(Path::new),
+            plate,
+        )?;
+        std::fs::write(output, serde_json::to_vec_pretty(&imported)?)?;
+        println!(
+            "Imported {} Workshop model instance(s)",
+            imported.project.objects.len()
+        );
+        return Ok(());
+    }
+    if matches!(
+        host.as_deref(),
+        Some("workshop-support-reference") | Some("workshop-support-factory")
+    ) {
+        let operation = host.as_deref().unwrap();
+        let path = arguments
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("usage: anycubicstudio {operation} <FILE>"))?;
+        if arguments.next().is_some() {
+            anyhow::bail!("usage: anycubicstudio {operation} <FILE>");
+        }
+        let report = if operation == "workshop-support-factory" {
+            serde_json::to_value(anycubicstudio::slicer::workshop::FactoryLibrary::read(
+                path,
+            )?)?
+        } else {
+            serde_json::Value::Array(anycubicstudio::slicer::workshop::read_reference(path)?.into_iter()
+                .map(|n| serde_json::json!({"member":n.member,"support_reference":n.group.summary()})).collect())
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if host.as_deref() == Some("gui") {
         let viewer = locate_viewer()?;
         let status = std::process::Command::new(&viewer)
@@ -318,6 +413,23 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if host.as_deref() == Some("cloud-print-session") {
+        let usage =
+            "usage: anycubicstudio cloud-print-session <Workshop-global_config.ini> <printer-id>";
+        let path = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let printer_id = arguments
+            .next()
+            .ok_or_else(|| anyhow::anyhow!(usage))?
+            .parse()?;
+        if arguments.next().is_some() {
+            anyhow::bail!(usage);
+        }
+        let session = CloudClient::from_global_config(path)?
+            .printer_print_session(printer_id)
+            .await?;
+        println!("{}", serde_json::to_string(&session)?);
+        return Ok(());
+    }
     if matches!(
         host.as_deref(),
         Some("cloud-status") | Some("cloud-status-detail")
@@ -545,11 +657,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if host.as_deref() == Some("cloud-start") {
-        let config = arguments.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "usage: anycubicstudio cloud-start <Workshop-global_config.ini> <printer-id> <cloud-file-id>"
-            )
-        })?;
+        let config = arguments
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("{}", cloud_start_usage()))?;
         let printer_id = arguments
             .next()
             .ok_or_else(|| anyhow::anyhow!("cloud-start requires a printer id"))?
@@ -558,8 +668,62 @@ async fn main() -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("cloud-start requires a cloud file id"))?
             .parse()?;
+        let mut settings = CloudPrintSettings::default();
+        while let Some(option) = arguments.next() {
+            let mut option_value = || {
+                arguments.next().ok_or_else(|| {
+                    anyhow::anyhow!("{option} requires a value\n{}", cloud_start_usage())
+                })
+            };
+            match option.as_str() {
+                "--intelligent-release" => {
+                    settings.intelligent_release = parse_on_off(&option_value()?, &option)?
+                }
+                "--light-off-compensation" => {
+                    settings.light_off_compensation = parse_on_off(&option_value()?, &option)?
+                }
+                "--smart-speed" => settings.smart_speed = parse_on_off(&option_value()?, &option)?,
+                "--automatic-top-up" => {
+                    settings.automatic_top_up = parse_on_off(&option_value()?, &option)?
+                }
+                "--failure-detection" => {
+                    settings.failure_detection = parse_on_off(&option_value()?, &option)?
+                }
+                "--resin-preheating" => {
+                    settings.resin_preheating = parse_on_off(&option_value()?, &option)?
+                }
+                "--automatic-resin-feed" => {
+                    settings.automatic_resin_feed = parse_on_off(&option_value()?, &option)?
+                }
+                "--stirring-minutes" => {
+                    settings.stirring_minutes = option_value()?.parse()?;
+                    if settings.stirring_minutes > 60 {
+                        return Err(anyhow::anyhow!(
+                            "--stirring-minutes must be 0..60 (zero disables stirring)"
+                        ));
+                    }
+                }
+                "--camera-timelapse" => {
+                    settings.camera_timelapse = parse_on_off(&option_value()?, &option)?
+                }
+                "--ai-detection" => {
+                    settings.ai_detection = parse_on_off(&option_value()?, &option)?
+                }
+                "--platform-offset-compensation" => {
+                    settings.platform_offset_compensation = parse_on_off(&option_value()?, &option)?
+                }
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "unknown cloud-start option {option}\n{}",
+                        cloud_start_usage()
+                    ));
+                }
+            }
+        }
         let cloud = CloudClient::from_global_config(config)?;
-        let ack = cloud.start_cloud_print(printer_id, cloud_file_id).await?;
+        let ack = cloud
+            .start_cloud_print_with_settings(printer_id, cloud_file_id, settings)
+            .await?;
         println!(
             "Cloud accepted START_PRINT for file {cloud_file_id} on printer {printer_id}; msgid={}",
             ack.message_id
@@ -719,6 +883,39 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if host.as_deref() == Some("pwsz-viewer-scene") {
+        let input = arguments.next().ok_or_else(|| {
+            anyhow::anyhow!("usage: anycubicstudio pwsz-viewer-scene <file.pwsz> <output.acv>")
+        })?;
+        let output = arguments.next().ok_or_else(|| {
+            anyhow::anyhow!("usage: anycubicstudio pwsz-viewer-scene <file.pwsz> <output.acv>")
+        })?;
+        if arguments.next().is_some() {
+            return Err(anyhow::anyhow!(
+                "usage: anycubicstudio pwsz-viewer-scene <file.pwsz> <output.acv>"
+            ));
+        }
+        let report = anycubicstudio::pwsz::export_viewer_scene(input, output)?;
+        println!(
+            "Created PWSZ viewer scene: {} layers, {} contours / {} segments, {} bytes",
+            report.layer_count, report.contour_count, report.segment_count, report.output_bytes
+        );
+        println!(
+            "PWSZ_SETTINGS {}",
+            serde_json::json!({
+                "build_volume_mm": report.build_volume_mm,
+                "layer_height_mm": report.layer_height_mm,
+                "bottom_layers": report.bottom_layers,
+                "bottom_exposure_s": report.bottom_exposure_s,
+                "exposure_s": report.exposure_s,
+                "lift_height_mm": report.lift_height_mm,
+                "lift_speed_mm_s": report.lift_speed_mm_s,
+                "off_time_s": report.off_time_s,
+                "single_layer_job": report.single_layer_job,
+            })
+        );
+        return Ok(());
+    }
     if host.as_deref() == Some("pwsz") {
         let path = arguments
             .next()
@@ -788,6 +985,22 @@ fn parse_slice_arguments(
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("{option} requires a value"))
         };
+        if option.starts_with("--support-")
+            && !matches!(
+                option.as_str(),
+                "--support-auto"
+                    | "--support-validate"
+                    | "--support-density-percent"
+                    | "--support-type"
+            )
+            && config.supports.workshop.is_some()
+        {
+            // Old CLI knobs address the legacy generator. Start from the
+            // selected script's effective dimensions, then let explicit
+            // legacy overrides drive the job.
+            config.supports = config.supports.with_workshop_parameters();
+            config.supports.workshop = None;
+        }
         match option.as_str() {
             "--config" => {
                 config = serde_json::from_slice(&std::fs::read(value(&mut arguments)?)?)?;
@@ -796,17 +1009,12 @@ fn parse_slice_arguments(
                 save_config = Some(value(&mut arguments)?);
             }
             "--supports" => {
-                config.supports = match value(&mut arguments)?.as_str() {
-                    "none" => SupportConfig::default(),
-                    "light" => enabled_supports(SupportConfig::light()),
-                    "medium" => enabled_supports(SupportConfig::medium()),
-                    "heavy" => enabled_supports(SupportConfig::heavy()),
-                    preset => {
-                        return Err(anyhow::anyhow!(
-                            "unknown support preset {preset}; expected none, light, medium or heavy"
-                        ));
-                    }
-                };
+                let preset = value(&mut arguments)?;
+                config.supports = SupportConfig::named_preset(&preset).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown support preset {preset}; expected none, light, medium or heavy"
+                    )
+                })?;
             }
             "--support-shape" => {
                 config.supports.shape = match value(&mut arguments)?.as_str() {
@@ -832,9 +1040,73 @@ fn parse_slice_arguments(
                     }
                 };
             }
-            "--support-spacing" => config.supports.spacing_mm = value(&mut arguments)?.parse()?,
+            "--support-spacing" => {
+                let spacing: f64 = value(&mut arguments)?.parse()?;
+                anyhow::ensure!(
+                    spacing.is_finite() && spacing > 0.0,
+                    "support spacing must be positive"
+                );
+                config.supports.spacing_mm = spacing;
+                config.supports.density_per_cm2 = 100.0 / spacing.powi(2);
+            }
             "--support-density" => {
                 config.supports.density_per_cm2 = value(&mut arguments)?.parse()?
+            }
+            "--support-distribution" => {
+                config.supports.distribution = match value(&mut arguments)?.as_str() {
+                    "uniform" => SupportDistribution::Uniform,
+                    "random" => SupportDistribution::Random,
+                    mode => return Err(anyhow::anyhow!("unknown distribution {mode}")),
+                };
+            }
+            "--support-seed" => {
+                config.supports.distribution_seed = value(&mut arguments)?.parse()?
+            }
+            "--support-density-percent" => {
+                return Err(anyhow::anyhow!(
+                    "--support-density-percent was replaced by --support-density CONTACTS_PER_CM2"
+                ));
+            }
+            "--support-type" => {
+                return Err(anyhow::anyhow!(
+                    "--support-type was replaced by --supports PRESET; dimensions can then be overridden individually"
+                ));
+            }
+            "--support-structure" => {
+                config.supports.support_structure = match value(&mut arguments)?.as_str() {
+                    "straight" => SupportStructure::Straight,
+                    "branch" | "tree" | "hybrid" => SupportStructure::Branch,
+                    mode => return Err(anyhow::anyhow!("unknown support structure {mode}")),
+                }
+            }
+            "--support-min-spacing" => {
+                config.supports.minimum_support_spacing_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-max-spacing" => {
+                config.supports.maximum_support_spacing_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-auto-islands" => {
+                config.supports.auto_island_detection =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-island-area" => {
+                config.supports.island_size_threshold_mm2 = value(&mut arguments)?.parse()?
+            }
+            "--support-tip-shape" => {
+                config.supports.tip_shape = match value(&mut arguments)?.as_str() {
+                    "cone" | "tapered" => SupportTipShape::Cone,
+                    "sphere" => SupportTipShape::Sphere,
+                    mode => return Err(anyhow::anyhow!("unknown support tip shape {mode}")),
+                }
+            }
+            "--support-tip-angle" => {
+                config.supports.tip_angle_deg = value(&mut arguments)?.parse()?
+            }
+            "--support-contact-offset" => {
+                config.supports.contact_offset_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-min-wall" => {
+                config.supports.minimum_wall_thickness_mm = value(&mut arguments)?.parse()?
             }
             "--support-angle" => {
                 config.supports.overhang_angle_deg = value(&mut arguments)?.parse()?
@@ -852,6 +1124,12 @@ fn parse_slice_arguments(
             "--support-base-height" => {
                 config.supports.base_height_mm = value(&mut arguments)?.parse()?
             }
+            "--support-platform-thickness" => {
+                config.supports.platform_thickness_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-platform-outset" => {
+                config.supports.platform_outset_mm = value(&mut arguments)?.parse()?
+            }
             "--support-penetration" => {
                 config.supports.penetration_mm = value(&mut arguments)?.parse()?
             }
@@ -860,6 +1138,37 @@ fn parse_slice_arguments(
             }
             "--support-min-height" => {
                 config.supports.min_height_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-max-unsupported-length" => {
+                config.supports.maximum_unsupported_length_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-pillar-angle" => {
+                config.supports.pillar_angle_deg = value(&mut arguments)?.parse()?
+            }
+            "--support-pillar-taper" => {
+                config.supports.pillar_taper = value(&mut arguments)?.parse()?
+            }
+            "--support-collision-clearance" => {
+                config.supports.collision_clearance_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-tree" => {
+                config.supports.enable_tree_supports =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-branch-diameter" => {
+                config.supports.branch_diameter_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-branch-angle" => {
+                config.supports.branch_angle_deg = value(&mut arguments)?.parse()?
+            }
+            "--support-branch-max-length" => {
+                config.supports.maximum_branch_length_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-branch-merge-distance" => {
+                config.supports.branch_merge_distance_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-auto-trunk-scaling" => {
+                config.supports.auto_trunk_scaling = parse_on_off(&value(&mut arguments)?, &option)?
             }
             "--support-segments" => {
                 config.supports.radial_segments = value(&mut arguments)?.parse()?
@@ -872,6 +1181,110 @@ fn parse_slice_arguments(
             }
             "--support-branch-max-trunk" => {
                 config.supports.branch_max_trunk_diameter_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-reinforcement" => {
+                config.supports.reinforcement_enabled = match value(&mut arguments)?.as_str() {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    mode => {
+                        return Err(anyhow::anyhow!(
+                            "unknown support-reinforcement mode {mode}; expected on or off"
+                        ));
+                    }
+                };
+            }
+            "--support-reinforcement-pattern" => {
+                config.supports.reinforcement_pattern = match value(&mut arguments)?.as_str() {
+                    "horizontal" | "flat" => ReinforcementPattern::Horizontal,
+                    "diagonal" | "zigzag" => ReinforcementPattern::Diagonal,
+                    "cross" | "x" => ReinforcementPattern::Cross,
+                    mode => {
+                        return Err(anyhow::anyhow!(
+                            "unknown support-reinforcement-pattern {mode}; expected horizontal, diagonal, or cross"
+                        ));
+                    }
+                };
+            }
+            "--support-reinforcement-interval" => {
+                config.supports.reinforcement_interval_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-reinforcement-max-span" => {
+                config.supports.reinforcement_max_span_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-reinforcement-thickness" => {
+                config.supports.reinforcement_thickness_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-bracing-angle" => {
+                config.supports.bracing_angle_deg = value(&mut arguments)?.parse()?
+            }
+            "--support-min-bracing-height" => {
+                config.supports.minimum_bracing_height_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-base-type" => {
+                config.supports.base_type = match value(&mut arguments)?.as_str() {
+                    "feet" | "individual_feet" => SupportBaseType::IndividualFeet,
+                    "raft" => SupportBaseType::Raft,
+                    mode => return Err(anyhow::anyhow!("unknown support base type {mode}")),
+                }
+            }
+            "--support-raft-shape" => {
+                config.supports.raft_shape = match value(&mut arguments)?.as_str() {
+                    "convex_hull" | "hull" => SupportRaftShape::ConvexHull,
+                    "contour" => SupportRaftShape::Contour,
+                    "grid" => SupportRaftShape::Grid,
+                    mode => return Err(anyhow::anyhow!("unknown support raft shape {mode}")),
+                }
+            }
+            "--support-raft-bevel" => {
+                config.supports.raft_edge_bevel_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-peel-estimation" => {
+                config.supports.enable_peel_force_estimation =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-max-layer-area" => {
+                config.supports.maximum_layer_area_mm2 = value(&mut arguments)?.parse()?
+            }
+            "--support-load-safety" => {
+                config.supports.load_safety_factor = value(&mut arguments)?.parse()?
+            }
+            "--support-adaptive-density" => {
+                config.supports.adaptive_support_density =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-adaptive-diameter" => {
+                config.supports.adaptive_support_diameter =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-center-balancing" => {
+                config.supports.center_of_load_balancing =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-detect-thin" => {
+                config.supports.detect_thin_features =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-detect-suction" => {
+                config.supports.detect_suction_cups =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-detect-bridges" => {
+                config.supports.detect_unsupported_bridges =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-min-feature" => {
+                config.supports.minimum_feature_size_mm = value(&mut arguments)?.parse()?
+            }
+            "--support-edge-reinforcement" => {
+                config.supports.edge_reinforcement = parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-avoid-visible" => {
+                config.supports.avoid_visible_surfaces =
+                    parse_on_off(&value(&mut arguments)?, &option)?
+            }
+            "--support-validate" => {
+                config.supports.validate_support_printability =
+                    parse_on_off(&value(&mut arguments)?, &option)?
             }
             "--manual-support" => {
                 let coordinates = parse_numbers(&value(&mut arguments)?, 3, 4)?;
@@ -986,11 +1399,6 @@ fn parse_pcb_arguments(
     Ok((gerbers, drills, output, config))
 }
 
-fn enabled_supports(mut supports: SupportConfig) -> SupportConfig {
-    supports.enabled = true;
-    supports
-}
-
 fn parse_triplet(value: &str) -> anyhow::Result<[f64; 3]> {
     let values = parse_numbers(value, 3, 3)?;
     Ok([values[0], values[1], values[2]])
@@ -1020,8 +1428,49 @@ fn parse_numbers(value: &str, minimum: usize, maximum: usize) -> anyhow::Result<
     Ok(values)
 }
 
+fn parse_on_off(value: &str, option: &str) -> anyhow::Result<bool> {
+    match value {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(anyhow::anyhow!("{option} expects on or off, got {value}")),
+    }
+}
+
+fn cloud_start_usage() -> &'static str {
+    "usage: anycubicstudio cloud-start <Workshop-global_config.ini> <printer-id> <cloud-file-id> [--resin-preheating on|off] [--automatic-resin-feed on|off] [--stirring-minutes 0..60] [--intelligent-release on|off] [--failure-detection on|off] [--light-off-compensation on|off] [--smart-speed on|off] [--automatic-top-up on|off] [--platform-offset-compensation on|off] [--camera-timelapse on|off] [--ai-detection on|off]"
+}
+
 fn slice_usage() -> &'static str {
-    "usage: anycubicstudio slice <MODEL> <OUTPUT.pwsz> [--config FILE] [--save-config FILE] [--supports none|light|medium|heavy] [--support-auto on|off] [--support-shape branch|cylinder|tapered|square] [--support-spacing MM] [--support-density N_PER_CM2] [--support-angle DEG] [--support-tip MM] [--support-trunk MM] [--support-base MM] [--support-tip-height MM] [--support-base-height MM] [--support-penetration MM] [--support-min-height MM] [--support-max-height MM] [--support-branch-max-distance MM] [--support-branch-max-children N] [--support-branch-max-trunk MM] [--support-segments N] [--manual-support X,Y,Z[,BASE_Z]] [--layer-height MM] [--bottom-layers N] [--bottom-exposure SEC] [--exposure SEC] [--lift-height MM] [--lift-speed MM_S] [--build-volume X,Y,Z] [--move X,Y,Z] [--rotate X,Y,Z] [--scale X,Y,Z] [--no-center] [--no-place-on-bed]"
+    "usage: anycubicstudio slice <MODEL> <OUTPUT.pwsz> [--config FILE] [--save-config FILE]\n\
+support: --supports none|light|medium|heavy \
+--support-structure straight|branch --support-density CONTACTS_PER_CM2 \
+--support-distribution uniform|random --support-seed N \
+--support-min-spacing MM --support-max-spacing MM --support-angle DEG \
+--support-auto-islands on|off --support-island-area MM2\n\
+contact: --support-tip MM --support-tip-shape cone|sphere --support-tip-height MM \
+--support-tip-angle DEG --support-penetration MM --support-contact-offset MM --support-min-wall MM\n\
+pillar/tree: --support-trunk MM --support-min-height MM --support-max-height MM \
+--support-max-unsupported-length MM --support-pillar-angle DEG --support-pillar-taper RATIO \
+--support-collision-clearance MM --support-tree on|off --support-branch-diameter MM \
+--support-branch-angle DEG --support-branch-max-length MM --support-branch-max-children N \
+--support-branch-merge-distance MM --support-branch-max-distance MM \
+--support-branch-max-trunk MM --support-auto-trunk-scaling on|off\n\
+bracing/base: --support-reinforcement on|off --support-reinforcement-pattern horizontal|diagonal|cross \
+--support-reinforcement-interval MM --support-reinforcement-max-span MM \
+--support-reinforcement-thickness MM --support-bracing-angle DEG --support-min-bracing-height MM \
+--support-base MM --support-base-height MM --support-base-type feet|raft \
+--support-platform-thickness MM --support-platform-outset MM \
+--support-raft-shape convex_hull|contour|grid --support-raft-bevel MM\n\
+analysis: --support-peel-estimation on|off --support-max-layer-area MM2 --support-load-safety FACTOR \
+--support-adaptive-density on|off --support-adaptive-diameter on|off \
+--support-center-balancing on|off --support-detect-thin on|off --support-detect-suction on|off \
+--support-detect-bridges on|off --support-min-feature MM --support-edge-reinforcement on|off \
+--support-avoid-visible on|off --support-validate on|off\n\
+legacy/geometry: --support-auto on|off --support-shape branch|cylinder|tapered|square \
+--support-spacing MM --support-density N_PER_CM2 --support-segments N \
+--manual-support X,Y,Z[,BASE_Z] --layer-height MM --bottom-layers N --bottom-exposure SEC \
+--exposure SEC --lift-height MM --lift-speed MM_S --build-volume X,Y,Z --move X,Y,Z \
+--rotate X,Y,Z --scale X,Y,Z --no-center --no-place-on-bed"
 }
 
 fn pcb_usage(operation: &str) -> String {

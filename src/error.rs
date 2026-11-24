@@ -29,6 +29,8 @@ pub enum Error {
     InvalidArtwork(String),
     #[error("unsupported model format: {0}")]
     UnsupportedModelFormat(String),
+    #[error("invalid Workshop reference: {0}")]
+    InvalidWorkshopReference(String),
     #[error("unsupported slicer option: {0}")]
     UnsupportedSlicerOption(&'static str),
     #[error("external mesh converter failed: {0}")]

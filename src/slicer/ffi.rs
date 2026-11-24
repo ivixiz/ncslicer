@@ -6,10 +6,149 @@ use std::{
     path::PathBuf,
 };
 
-use super::{SlicerConfig, SupportPoint, SupportShape, slice_file};
+use super::{
+    ReinforcementPattern, SlicerConfig, SupportBaseType, SupportDistribution, SupportPoint,
+    SupportRaftShape, SupportShape, SupportStrength, SupportStructure, SupportTipShape, slice_file,
+};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static SUPPORT_JSON: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn support_json_result(value: serde_json::Value) -> *const c_char {
+    SUPPORT_JSON.with(|slot| {
+        *slot.borrow_mut() = CString::new(value.to_string()).expect("JSON escapes null bytes");
+        slot.borrow().as_ptr()
+    })
+}
+
+/// The caller keeps this handle alive until every calculation has returned.
+#[unsafe(no_mangle)]
+pub extern "C" fn anycubic_live_create() -> *mut super::live::LiveSession {
+    Box::into_raw(Box::new(super::live::LiveSession::default()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_live_free(session: *mut super::live::LiveSession) {
+    if !session.is_null() {
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+/// Lock-free cancellation; callable concurrently with calculate, never free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_live_revision(
+    session: *const super::live::LiveSession,
+    revision: u64,
+) {
+    if let Some(session) = unsafe { session.as_ref() } {
+        session.set_revision(revision);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_live_calculate(
+    session: *const super::live::LiveSession,
+    request: *const c_char,
+) -> *const c_char {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        #[serde(flatten)]
+        live: super::live::LiveRequest,
+        changed_object_ids: Option<Vec<u64>>,
+    }
+    unsafe {
+        live_json_request(session, request, |session, request: Request| {
+            session.calculate_changed(request.live, request.changed_object_ids.as_deref())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_live_slice(
+    session: *const super::live::LiveSession,
+    request: *const c_char,
+) -> *const c_char {
+    unsafe { live_json_request(session, request, super::live::LiveSession::slice) }
+}
+
+unsafe fn live_json_request<T: serde::de::DeserializeOwned>(
+    session: *const super::live::LiveSession,
+    request: *const c_char,
+    run: impl FnOnce(&super::live::LiveSession, T) -> crate::Result<serde_json::Value>
+    + std::panic::UnwindSafe,
+) -> *const c_char {
+    let result = std::panic::catch_unwind(|| -> crate::Result<serde_json::Value> {
+        let session = unsafe { session.as_ref() }
+            .ok_or_else(|| crate::Error::InvalidModel("null live session".into()))?;
+        if request.is_null() {
+            return Err(crate::Error::InvalidModel("null live request".into()));
+        }
+        let request = unsafe { CStr::from_ptr(request) }.to_bytes();
+        let request = serde_json::from_slice(request)
+            .map_err(|e| crate::Error::InvalidModel(format!("live request: {e}")))?;
+        run(session, request)
+    });
+    support_json_result(match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => serde_json::json!({"error":error.to_string()}),
+        Err(_) => serde_json::json!({"error":"live calculation panicked; recreate session"}),
+    })
+}
+
+/// UTF-8 JSON, valid until the next support JSON call on this thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn anycubic_support_presets_json() -> *const c_char {
+    support_json_result(super::SupportConfig::presets_json())
+}
+
+/// Parses a byte span containing a Workshop support script. The returned JSON
+/// follows the same ownership rules as `anycubic_support_presets_json`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_support_script_json(
+    data: *const u8,
+    size: usize,
+) -> *const c_char {
+    let result = std::panic::catch_unwind(|| -> crate::Result<serde_json::Value> {
+        if data.is_null() || size > 2 * 1024 * 1024 {
+            return Err(crate::Error::InvalidWorkshopReference(
+                "missing support script or file exceeds 2 MiB".into(),
+            ));
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
+        Ok(serde_json::to_value(super::workshop::parse_support_script(data)?)?)
+    });
+    support_json_result(match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => serde_json::json!({"error": error.to_string()}),
+        Err(_) => serde_json::json!({"error": "support script parser failed"}),
+    })
+}
+
+/// Uses the same triangle emitters as the printable mesh. The returned string
+/// belongs to the library; the caller copies it before invoking this again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anycubic_support_preview_json(config: *const c_char) -> *const c_char {
+    let result = std::panic::catch_unwind(|| -> crate::Result<serde_json::Value> {
+        if config.is_null() {
+            return Err(crate::Error::InvalidModel("null support config".into()));
+        }
+        let text = unsafe { CStr::from_ptr(config) }
+            .to_str()
+            .map_err(|e| crate::Error::InvalidModel(e.to_string()))?;
+        let supports: super::SupportConfig =
+            serde_json::from_str(text).map_err(|e| crate::Error::InvalidModel(e.to_string()))?;
+        let mut full = SlicerConfig::default();
+        full.supports = supports;
+        super::validate_config(&full)?;
+        Ok(super::support::preview(&full.supports))
+    });
+    support_json_result(match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => serde_json::json!({"error":error.to_string()}),
+        Err(_) => serde_json::json!({"error":"support preview generation failed"}),
+    })
 }
 
 #[repr(C)]
@@ -39,14 +178,62 @@ pub struct AnycubicSlicerConfig {
     pub support_base_diameter_mm: f64,
     pub support_tip_height_mm: f64,
     pub support_base_height_mm: f64,
+    pub support_platform_thickness_mm: f64,
+    pub support_platform_outset_mm: f64,
     pub support_penetration_mm: f64,
     pub support_min_height_mm: f64,
     pub support_max_height_mm: f64,
     pub support_branch_max_distance_mm: f64,
     pub support_branch_max_children: u32,
     pub support_branch_max_trunk_diameter_mm: f64,
+    pub support_reinforcement_enabled: u8,
+    pub support_reinforcement_pattern: u32,
+    pub support_reinforcement_interval_mm: f64,
+    pub support_reinforcement_max_span_mm: f64,
+    pub support_reinforcement_thickness_mm: f64,
     pub support_radial_segments: u32,
     pub xy_offset_mm: f64,
+    pub support_type: u32,
+    pub support_structure: u32,
+    pub support_density_percent: f64,
+    pub support_minimum_spacing_mm: f64,
+    pub support_maximum_spacing_mm: f64,
+    pub support_auto_island_detection: u8,
+    pub support_island_size_threshold_mm2: f64,
+    pub support_tip_shape: u32,
+    pub support_tip_angle_deg: f64,
+    pub support_contact_offset_mm: f64,
+    pub support_minimum_wall_thickness_mm: f64,
+    pub support_maximum_unsupported_length_mm: f64,
+    pub support_pillar_angle_deg: f64,
+    pub support_pillar_taper: f64,
+    pub support_collision_clearance_mm: f64,
+    pub support_enable_tree: u8,
+    pub support_branch_diameter_mm: f64,
+    pub support_branch_angle_deg: f64,
+    pub support_maximum_branch_length_mm: f64,
+    pub support_branch_merge_distance_mm: f64,
+    pub support_auto_trunk_scaling: u8,
+    pub support_bracing_angle_deg: f64,
+    pub support_minimum_bracing_height_mm: f64,
+    pub support_base_type: u32,
+    pub support_raft_shape: u32,
+    pub support_raft_edge_bevel_mm: f64,
+    pub support_enable_peel_force_estimation: u8,
+    pub support_maximum_layer_area_mm2: f64,
+    pub support_load_safety_factor: f64,
+    pub support_adaptive_density: u8,
+    pub support_adaptive_diameter: u8,
+    pub support_center_of_load_balancing: u8,
+    pub support_detect_thin_features: u8,
+    pub support_detect_suction_cups: u8,
+    pub support_detect_unsupported_bridges: u8,
+    pub support_minimum_feature_size_mm: f64,
+    pub support_edge_reinforcement: u8,
+    pub support_avoid_visible_surfaces: u8,
+    pub support_validate_printability: u8,
+    pub support_distribution: u32,
+    pub support_distribution_seed: u32,
 }
 
 #[repr(C)]
@@ -95,14 +282,93 @@ impl From<&SlicerConfig> for AnycubicSlicerConfig {
             support_base_diameter_mm: config.supports.base_diameter_mm,
             support_tip_height_mm: config.supports.tip_height_mm,
             support_base_height_mm: config.supports.base_height_mm,
+            support_platform_thickness_mm: config.supports.platform_thickness_mm,
+            support_platform_outset_mm: config.supports.platform_outset_mm,
             support_penetration_mm: config.supports.penetration_mm,
             support_min_height_mm: config.supports.min_height_mm,
             support_max_height_mm: config.supports.max_height_mm,
             support_branch_max_distance_mm: config.supports.branch_max_distance_mm,
             support_branch_max_children: config.supports.branch_max_children,
             support_branch_max_trunk_diameter_mm: config.supports.branch_max_trunk_diameter_mm,
+            support_reinforcement_enabled: u8::from(config.supports.reinforcement_enabled),
+            support_reinforcement_pattern: match config.supports.reinforcement_pattern {
+                ReinforcementPattern::Horizontal => 0,
+                ReinforcementPattern::Diagonal => 1,
+                ReinforcementPattern::Cross => 2,
+            },
+            support_reinforcement_interval_mm: config.supports.reinforcement_interval_mm,
+            support_reinforcement_max_span_mm: config.supports.reinforcement_max_span_mm,
+            support_reinforcement_thickness_mm: config.supports.reinforcement_thickness_mm,
             support_radial_segments: config.supports.radial_segments,
             xy_offset_mm: config.xy_offset_mm,
+            support_type: match config.supports.support_type {
+                SupportStrength::Light => 0,
+                SupportStrength::Medium => 1,
+                SupportStrength::Heavy => 2,
+                SupportStrength::Auto => 3,
+            },
+            support_structure: match config.supports.support_structure {
+                SupportStructure::Straight => 0,
+                SupportStructure::Branch => 1,
+                SupportStructure::Tree => 1,
+                SupportStructure::Hybrid => 2,
+            },
+            support_density_percent: config.supports.support_density_percent,
+            support_minimum_spacing_mm: config.supports.minimum_support_spacing_mm,
+            support_maximum_spacing_mm: config.supports.maximum_support_spacing_mm,
+            support_auto_island_detection: u8::from(config.supports.auto_island_detection),
+            support_island_size_threshold_mm2: config.supports.island_size_threshold_mm2,
+            support_tip_shape: match config.supports.tip_shape {
+                SupportTipShape::Cone => 0,
+                SupportTipShape::Sphere => 1,
+                SupportTipShape::Tapered => 2,
+            },
+            support_tip_angle_deg: config.supports.tip_angle_deg,
+            support_contact_offset_mm: config.supports.contact_offset_mm,
+            support_minimum_wall_thickness_mm: config.supports.minimum_wall_thickness_mm,
+            support_maximum_unsupported_length_mm: config.supports.maximum_unsupported_length_mm,
+            support_pillar_angle_deg: config.supports.pillar_angle_deg,
+            support_pillar_taper: config.supports.pillar_taper,
+            support_collision_clearance_mm: config.supports.collision_clearance_mm,
+            support_enable_tree: u8::from(config.supports.enable_tree_supports),
+            support_branch_diameter_mm: config.supports.branch_diameter_mm,
+            support_branch_angle_deg: config.supports.branch_angle_deg,
+            support_maximum_branch_length_mm: config.supports.maximum_branch_length_mm,
+            support_branch_merge_distance_mm: config.supports.branch_merge_distance_mm,
+            support_auto_trunk_scaling: u8::from(config.supports.auto_trunk_scaling),
+            support_bracing_angle_deg: config.supports.bracing_angle_deg,
+            support_minimum_bracing_height_mm: config.supports.minimum_bracing_height_mm,
+            support_base_type: match config.supports.base_type {
+                SupportBaseType::IndividualFeet => 0,
+                SupportBaseType::Raft => 1,
+            },
+            support_raft_shape: match config.supports.raft_shape {
+                SupportRaftShape::ConvexHull => 0,
+                SupportRaftShape::Contour => 1,
+                SupportRaftShape::Grid => 2,
+            },
+            support_raft_edge_bevel_mm: config.supports.raft_edge_bevel_mm,
+            support_enable_peel_force_estimation: u8::from(
+                config.supports.enable_peel_force_estimation,
+            ),
+            support_maximum_layer_area_mm2: config.supports.maximum_layer_area_mm2,
+            support_load_safety_factor: config.supports.load_safety_factor,
+            support_adaptive_density: u8::from(config.supports.adaptive_support_density),
+            support_adaptive_diameter: u8::from(config.supports.adaptive_support_diameter),
+            support_center_of_load_balancing: u8::from(config.supports.center_of_load_balancing),
+            support_detect_thin_features: u8::from(config.supports.detect_thin_features),
+            support_detect_suction_cups: u8::from(config.supports.detect_suction_cups),
+            support_detect_unsupported_bridges: u8::from(
+                config.supports.detect_unsupported_bridges,
+            ),
+            support_minimum_feature_size_mm: config.supports.minimum_feature_size_mm,
+            support_edge_reinforcement: u8::from(config.supports.edge_reinforcement),
+            support_avoid_visible_surfaces: u8::from(config.supports.avoid_visible_surfaces),
+            support_validate_printability: u8::from(config.supports.validate_support_printability),
+            support_distribution: u32::from(
+                config.supports.distribution == SupportDistribution::Random,
+            ),
+            support_distribution_seed: config.supports.distribution_seed,
         }
     }
 }
@@ -110,6 +376,13 @@ impl From<&SlicerConfig> for AnycubicSlicerConfig {
 impl From<AnycubicSlicerConfig> for SlicerConfig {
     fn from(config: AnycubicSlicerConfig) -> Self {
         let mut result = Self::default();
+        // The original fixed-layout ABI predates the one-to-one Workshop
+        // parameter block.  Keeping the default Medium block here would make
+        // `with_workshop_parameters()` silently overwrite values that the C
+        // caller did provide (diameters, spacing, penetration, braces, ...).
+        // JSON entry points carry the complete Workshop contract; this legacy
+        // struct deliberately continues to drive the legacy fields directly.
+        result.supports.workshop = None;
         result.print.layer_height_mm = config.layer_height_mm;
         result.print.bottom_layers = config.bottom_layers;
         result.print.bottom_exposure_s = config.bottom_exposure_s;
@@ -138,15 +411,93 @@ impl From<AnycubicSlicerConfig> for SlicerConfig {
         result.supports.base_diameter_mm = config.support_base_diameter_mm;
         result.supports.tip_height_mm = config.support_tip_height_mm;
         result.supports.base_height_mm = config.support_base_height_mm;
+        result.supports.platform_thickness_mm = config.support_platform_thickness_mm;
+        result.supports.platform_outset_mm = config.support_platform_outset_mm;
         result.supports.penetration_mm = config.support_penetration_mm;
         result.supports.min_height_mm = config.support_min_height_mm;
         result.supports.max_height_mm = config.support_max_height_mm;
         result.supports.branch_max_distance_mm = config.support_branch_max_distance_mm;
         result.supports.branch_max_children = config.support_branch_max_children;
         result.supports.branch_max_trunk_diameter_mm = config.support_branch_max_trunk_diameter_mm;
+        result.supports.reinforcement_enabled = config.support_reinforcement_enabled != 0;
+        result.supports.reinforcement_pattern = match config.support_reinforcement_pattern {
+            1 => ReinforcementPattern::Diagonal,
+            2 => ReinforcementPattern::Cross,
+            _ => ReinforcementPattern::Horizontal,
+        };
+        result.supports.reinforcement_interval_mm = config.support_reinforcement_interval_mm;
+        result.supports.reinforcement_max_span_mm = config.support_reinforcement_max_span_mm;
+        result.supports.reinforcement_thickness_mm = config.support_reinforcement_thickness_mm;
         result.supports.radial_segments = config.support_radial_segments;
         result.hollow = config.hollow != 0;
         result.xy_offset_mm = config.xy_offset_mm;
+        result.supports.support_type = match config.support_type {
+            0 => SupportStrength::Light,
+            1 => SupportStrength::Medium,
+            2 => SupportStrength::Heavy,
+            _ => SupportStrength::Auto,
+        };
+        result.supports.support_structure = match config.support_structure {
+            0 => SupportStructure::Straight,
+            _ => SupportStructure::Branch,
+        };
+        result.supports.support_density_percent = config.support_density_percent;
+        result.supports.minimum_support_spacing_mm = config.support_minimum_spacing_mm;
+        result.supports.maximum_support_spacing_mm = config.support_maximum_spacing_mm;
+        result.supports.auto_island_detection = config.support_auto_island_detection != 0;
+        result.supports.island_size_threshold_mm2 = config.support_island_size_threshold_mm2;
+        result.supports.tip_shape = match config.support_tip_shape {
+            1 => SupportTipShape::Sphere,
+            2 => SupportTipShape::Tapered,
+            _ => SupportTipShape::Cone,
+        };
+        result.supports.tip_angle_deg = config.support_tip_angle_deg;
+        result.supports.contact_offset_mm = config.support_contact_offset_mm;
+        result.supports.minimum_wall_thickness_mm = config.support_minimum_wall_thickness_mm;
+        result.supports.maximum_unsupported_length_mm =
+            config.support_maximum_unsupported_length_mm;
+        result.supports.pillar_angle_deg = config.support_pillar_angle_deg;
+        result.supports.pillar_taper = config.support_pillar_taper;
+        result.supports.collision_clearance_mm = config.support_collision_clearance_mm;
+        result.supports.enable_tree_supports = config.support_enable_tree != 0;
+        result.supports.branch_diameter_mm = config.support_branch_diameter_mm;
+        result.supports.branch_angle_deg = config.support_branch_angle_deg;
+        result.supports.maximum_branch_length_mm = config.support_maximum_branch_length_mm;
+        result.supports.branch_merge_distance_mm = config.support_branch_merge_distance_mm;
+        result.supports.auto_trunk_scaling = config.support_auto_trunk_scaling != 0;
+        result.supports.bracing_angle_deg = config.support_bracing_angle_deg;
+        result.supports.minimum_bracing_height_mm = config.support_minimum_bracing_height_mm;
+        result.supports.base_type = if config.support_base_type == 0 {
+            SupportBaseType::IndividualFeet
+        } else {
+            SupportBaseType::Raft
+        };
+        result.supports.raft_shape = match config.support_raft_shape {
+            1 => SupportRaftShape::Contour,
+            2 => SupportRaftShape::Grid,
+            _ => SupportRaftShape::ConvexHull,
+        };
+        result.supports.raft_edge_bevel_mm = config.support_raft_edge_bevel_mm;
+        result.supports.enable_peel_force_estimation =
+            config.support_enable_peel_force_estimation != 0;
+        result.supports.maximum_layer_area_mm2 = config.support_maximum_layer_area_mm2;
+        result.supports.load_safety_factor = config.support_load_safety_factor;
+        result.supports.adaptive_support_density = config.support_adaptive_density != 0;
+        result.supports.adaptive_support_diameter = config.support_adaptive_diameter != 0;
+        result.supports.center_of_load_balancing = config.support_center_of_load_balancing != 0;
+        result.supports.detect_thin_features = config.support_detect_thin_features != 0;
+        result.supports.detect_suction_cups = config.support_detect_suction_cups != 0;
+        result.supports.detect_unsupported_bridges = config.support_detect_unsupported_bridges != 0;
+        result.supports.minimum_feature_size_mm = config.support_minimum_feature_size_mm;
+        result.supports.edge_reinforcement = config.support_edge_reinforcement != 0;
+        result.supports.avoid_visible_surfaces = config.support_avoid_visible_surfaces != 0;
+        result.supports.validate_support_printability = config.support_validate_printability != 0;
+        result.supports.distribution = if config.support_distribution == 1 {
+            SupportDistribution::Random
+        } else {
+            SupportDistribution::Uniform
+        };
+        result.supports.distribution_seed = config.support_distribution_seed;
         result
     }
 }

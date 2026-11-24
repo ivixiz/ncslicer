@@ -277,9 +277,31 @@ impl Mesh {
         });
         let model_name = model_name
             .ok_or_else(|| Error::InvalidModel("3MF archive contains no .model XML part".into()))?;
-        let mut xml = String::new();
-        archive.by_name(&model_name)?.read_to_string(&mut xml)?;
-        Model3mf::parse(&xml)?.into_mesh()
+        // Production-extension 3MF files (including Bambu Studio and
+        // OrcaSlicer projects) commonly keep component meshes in separate
+        // `.model` parts referenced by `p:path`. Parse the whole package so
+        // object ids remain local to their part, as required by 3MF.
+        let mut parts = HashMap::new();
+        for index in 0..archive.len() {
+            let name = {
+                let file = archive.by_index(index)?;
+                file.name()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_owned()
+            };
+            if !name.to_ascii_lowercase().ends_with(".model") {
+                continue;
+            }
+            let mut xml = String::new();
+            archive.by_index(index)?.read_to_string(&mut xml)?;
+            parts.insert(name, Model3mf::parse(&xml)?);
+        }
+        Package3mf {
+            root: model_name,
+            parts,
+        }
+        .into_mesh()
     }
 
     fn checked(triangles: Vec<Triangle>) -> Result<Self> {
@@ -298,10 +320,10 @@ impl Mesh {
         Ok(Self { triangles })
     }
 
-    /// Snaps sub-resolution cracks to a shared 3D grid and removes triangles
-    /// that collapse or are exact duplicates after snapping. This is topology
-    /// repair within a caller-selected physical tolerance, not permission to
-    /// ignore a genuinely open shell.
+    /// Snaps sub-resolution cracks to a shared 3D grid. Discard exact source
+    /// duplicates and faces collapsed to fewer than three vertices. Keep the
+    /// multiplicity of distinct faces that become coincident after snapping:
+    /// both still contribute to the parity of the welded shell's edges.
     pub fn repair_for_slicing(&mut self, tolerance_mm: f64) -> Result<()> {
         if !tolerance_mm.is_finite() || tolerance_mm <= 0.0 {
             return Err(Error::InvalidModel(
@@ -310,9 +332,13 @@ impl Mesh {
         }
         let original_count = self.triangles.len();
         let inverse = 1.0 / tolerance_mm;
-        let mut unique = HashSet::<[VertexKey; 3]>::with_capacity(original_count);
-        let minimum_area_vector_squared = tolerance_mm.powi(4) * 1.0e-4;
+        let mut unique = HashSet::<[[u64; 3]; 3]>::with_capacity(original_count);
+        let mut has_surface = false;
         self.triangles.retain_mut(|triangle| {
+            let mut original = triangle.0.map(|point| {
+                [point.x, point.y, point.z]
+                    .map(|value| if value == 0.0 { 0 } else { value.to_bits() })
+            });
             let mut keys = [VertexKey::default(); 3];
             for (point, key) in triangle.0.iter_mut().zip(&mut keys) {
                 *key = VertexKey::from_point(*point, inverse);
@@ -321,15 +347,16 @@ impl Mesh {
             if keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0] {
                 return false;
             }
-            let first = triangle.0[1] - triangle.0[0];
-            let second = triangle.0[2] - triangle.0[0];
-            if first.cross(second).length_squared() <= minimum_area_vector_squared {
+            original.sort_unstable();
+            if !unique.insert(original) {
                 return false;
             }
-            keys.sort_unstable();
-            unique.insert(keys)
+            let first = triangle.0[1] - triangle.0[0];
+            let second = triangle.0[2] - triangle.0[0];
+            has_surface |= first.cross(second).length_squared() > 0.0;
+            true
         });
-        if self.triangles.is_empty() {
+        if !has_surface {
             return Err(Error::InvalidModel(
                 "mesh contains no non-degenerate triangles after repair".into(),
             ));
@@ -355,7 +382,13 @@ impl Mesh {
             })
     }
 
-    pub fn apply_transform(&mut self, transform: &Transform) -> Result<()> {
+    /// Returns the XY position of the source origin after placement.
+    pub fn apply_transform(&mut self, transform: &Transform) -> Result<[f64; 2]> {
+        let matrix = self.apply_transform_matrix(transform)?;
+        Ok([matrix[12], matrix[13]])
+    }
+
+    pub(super) fn apply_transform_matrix(&mut self, transform: &Transform) -> Result<[f64; 16]> {
         if transform
             .scale
             .iter()
@@ -415,7 +448,38 @@ impl Mesh {
                 triangle.0.swap(1, 2);
             }
         }
-        Ok(())
+        let origin = rotate_xyz(
+            Vec3 {
+                x: -center.x * transform.scale[0],
+                y: -center.y * transform.scale[1],
+                z: -center.z * transform.scale[2],
+            },
+            rotation,
+        );
+        let axes = [
+            [transform.scale[0], 0.0, 0.0],
+            [0.0, transform.scale[1], 0.0],
+            [0.0, 0.0, transform.scale[2]],
+        ]
+        .map(|[x, y, z]| rotate_xyz(Vec3 { x, y, z }, rotation));
+        Ok([
+            axes[0].x,
+            axes[0].y,
+            axes[0].z,
+            0.0,
+            axes[1].x,
+            axes[1].y,
+            axes[1].z,
+            0.0,
+            axes[2].x,
+            axes[2].y,
+            axes[2].z,
+            0.0,
+            origin.x + base_translation.x + transform.translation_mm[0],
+            origin.y + base_translation.y + transform.translation_mm[1],
+            origin.z + base_translation.z + transform.translation_mm[2],
+            1.0,
+        ])
     }
 }
 
@@ -469,7 +533,7 @@ impl std::ops::Sub for Vec3 {
 }
 
 impl Vec3 {
-    fn cross(self, other: Self) -> Self {
+    pub(super) fn cross(self, other: Self) -> Self {
         Self {
             x: self.y * other.z - self.z * other.y,
             y: self.z * other.x - self.x * other.z,
@@ -477,7 +541,7 @@ impl Vec3 {
         }
     }
 
-    fn length_squared(self) -> f64 {
+    pub(super) fn length_squared(self) -> f64 {
         self.x * self.x + self.y * self.y + self.z * self.z
     }
 }
@@ -601,13 +665,25 @@ impl Affine {
 struct Object3mf {
     vertices: Vec<Vec3>,
     triangles: Vec<[usize; 3]>,
-    components: Vec<(u32, Affine)>,
+    components: Vec<Resource3mf>,
+}
+
+#[derive(Clone)]
+struct Resource3mf {
+    object_id: u32,
+    path: Option<String>,
+    transform: Affine,
 }
 
 struct Model3mf {
     unit_scale_mm: f64,
     objects: HashMap<u32, Object3mf>,
-    build: Vec<(u32, Affine)>,
+    build: Vec<Resource3mf>,
+}
+
+struct Package3mf {
+    root: String,
+    parts: HashMap<String, Model3mf>,
 }
 
 impl Model3mf {
@@ -627,15 +703,16 @@ impl Model3mf {
             }
             match name {
                 "model" => {
-                    if tag
+                    if let Some(unsupported) = tag
                         .attributes
                         .get("requiredextensions")
-                        .is_some_and(|extensions| !extensions.trim().is_empty())
+                        .into_iter()
+                        .flat_map(|extensions| extensions.split_ascii_whitespace())
+                        .find(|extension| !extension.eq_ignore_ascii_case("p"))
                     {
-                        return Err(Error::InvalidModel(
-                            "3MF declares required extensions that this Core mesh reader does not implement"
-                                .into(),
-                        ));
+                        return Err(Error::InvalidModel(format!(
+                            "3MF requires unsupported extension {unsupported}"
+                        )));
                     }
                     unit_scale_mm = match tag.attributes.get("unit").map(String::as_str) {
                         None | Some("millimeter") => 1.0,
@@ -690,15 +767,23 @@ impl Model3mf {
                         .get_mut(&id)
                         .expect("inserted object")
                         .components
-                        .push((
-                            attr_u32(&tag.attributes, "objectid")?,
-                            Affine::parse(tag.attributes.get("transform"))?,
-                        ));
+                        .push(Resource3mf {
+                            object_id: attr_u32(&tag.attributes, "objectid")?,
+                            path: tag
+                                .attributes
+                                .get("path")
+                                .map(|path| normalize_3mf_path(path)),
+                            transform: Affine::parse(tag.attributes.get("transform"))?,
+                        });
                 }
-                "item" => build.push((
-                    attr_u32(&tag.attributes, "objectid")?,
-                    Affine::parse(tag.attributes.get("transform"))?,
-                )),
+                "item" => build.push(Resource3mf {
+                    object_id: attr_u32(&tag.attributes, "objectid")?,
+                    path: tag
+                        .attributes
+                        .get("path")
+                        .map(|path| normalize_3mf_path(path)),
+                    transform: Affine::parse(tag.attributes.get("transform"))?,
+                }),
                 _ => {}
             }
         }
@@ -710,50 +795,98 @@ impl Model3mf {
         })
     }
 
+    #[cfg(test)]
     fn into_mesh(self) -> Result<Mesh> {
-        if self.build.is_empty() {
+        let root = "3D/3dmodel.model".to_owned();
+        Package3mf {
+            root: root.clone(),
+            parts: HashMap::from([(root, self)]),
+        }
+        .into_mesh()
+    }
+}
+
+impl Package3mf {
+    fn into_mesh(self) -> Result<Mesh> {
+        let root = self.parts.get(&self.root).ok_or_else(|| {
+            Error::InvalidModel(format!("3MF root model part {} is missing", self.root))
+        })?;
+        if root.build.is_empty() {
             return Err(Error::InvalidModel(
                 "3MF model has no build items to manufacture".into(),
             ));
         }
-        let roots = self.build.clone();
+        let roots = root.build.clone();
         let mut triangles = Vec::new();
-        for (id, transform) in roots {
-            self.expand_object(id, transform, &mut HashSet::new(), &mut triangles)?;
+        for resource in roots {
+            let part = resource.path.as_deref().unwrap_or(&self.root);
+            self.expand_object(
+                part,
+                resource.object_id,
+                resource.transform,
+                &mut HashSet::new(),
+                &mut triangles,
+            )?;
         }
         Mesh::checked(triangles)
     }
 
     fn expand_object(
         &self,
+        part_name: &str,
         id: u32,
         transform: Affine,
-        stack: &mut HashSet<u32>,
+        stack: &mut HashSet<(String, u32)>,
         output: &mut Vec<Triangle>,
     ) -> Result<()> {
-        if !stack.insert(id) {
+        let key = (part_name.to_owned(), id);
+        if !stack.insert(key.clone()) {
             return Err(Error::InvalidModel("cyclic 3MF component graph".into()));
         }
-        let object = self
-            .objects
-            .get(&id)
-            .ok_or_else(|| Error::InvalidModel(format!("3MF references missing object {id}")))?;
+        let part = self
+            .parts
+            .get(part_name)
+            .ok_or_else(|| Error::InvalidModel(format!("3MF model part {part_name} is missing")))?;
+        let object = part.objects.get(&id).ok_or_else(|| {
+            Error::InvalidModel(format!(
+                "3MF part {part_name} references missing object {id}"
+            ))
+        })?;
         for indices in &object.triangles {
             let mut vertices = [Vec3::default(); 3];
             for (target, index) in vertices.iter_mut().zip(indices) {
                 let point = object.vertices.get(*index).ok_or_else(|| {
                     Error::InvalidModel(format!("3MF triangle references missing vertex {index}"))
                 })?;
-                *target = transform.point(*point, self.unit_scale_mm);
+                *target = transform.point(*point, part.unit_scale_mm);
             }
             output.push(Triangle(vertices));
         }
-        for (child, child_transform) in &object.components {
-            self.expand_object(*child, transform.then(*child_transform), stack, output)?;
+        for child in &object.components {
+            let child_part = child.path.as_deref().unwrap_or(part_name);
+            let child_model = self.parts.get(child_part).ok_or_else(|| {
+                Error::InvalidModel(format!("3MF model part {child_part} is missing"))
+            })?;
+            if (child_model.unit_scale_mm - part.unit_scale_mm).abs() > f64::EPSILON {
+                return Err(Error::InvalidModel(
+                    "3MF component parts with different units are not supported".into(),
+                ));
+            }
+            self.expand_object(
+                child_part,
+                child.object_id,
+                transform.then(child.transform),
+                stack,
+                output,
+            )?;
         }
-        stack.remove(&id);
+        stack.remove(&key);
         Ok(())
     }
+}
+
+fn normalize_3mf_path(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches('/').to_owned()
 }
 
 struct XmlTag {
@@ -864,6 +997,39 @@ mod tests {
         assert_eq!(mesh.triangles.len(), 1);
         assert_eq!(mesh.triangles[0].0[0].x, 20.0);
         assert_eq!(mesh.triangles[0].0[1].x, 30.0);
+    }
+
+    #[test]
+    fn parses_3mf_production_component_in_external_model_part() {
+        let root = r#"<model unit="millimeter" requiredextensions="p">
+          <resources><object id="2"><components>
+            <component objectid="1" p:path="/3D/Objects/part.model"
+              transform="1 0 0 0 1 0 0 0 1 4 5 6"/>
+          </components></object></resources><build><item objectid="2"/></build></model>"#;
+        let part = r#"<model unit="millimeter"><resources><object id="1"><mesh>
+          <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+          <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+        </mesh></object></resources></model>"#;
+        let package = Package3mf {
+            root: "3D/3dmodel.model".into(),
+            parts: HashMap::from([
+                ("3D/3dmodel.model".into(), Model3mf::parse(root).unwrap()),
+                (
+                    "3D/Objects/part.model".into(),
+                    Model3mf::parse(part).unwrap(),
+                ),
+            ]),
+        };
+        let mesh = package.into_mesh().unwrap();
+        assert_eq!(mesh.triangles.len(), 1);
+        assert_eq!(
+            mesh.triangles[0].0[0],
+            Vec3 {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0
+            }
+        );
     }
 
     #[test]

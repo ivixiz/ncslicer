@@ -10,10 +10,12 @@
 #include <QOpenGLWidget>
 #include <QPointF>
 #include <QRectF>
+#include <QTimer>
 #include <QVector2D>
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class QMouseEvent;
@@ -42,7 +44,9 @@ public:
     void setModelOpacity(int percent);
     void setSupportOpacity(int percent);
     void setLayers(const QVector<LayerData> &layers);
+    void setSlicedModel(const QVector<float> &vertices);
     void setSlicedSupports(const QVector<float> &vertices);
+    void setLiveSupports(const std::vector<std::unique_ptr<SceneObject>> &objects);
     void setObjects(const std::vector<std::unique_ptr<SceneObject>> &objects);
     void updateObjectTransforms(const std::vector<std::unique_ptr<SceneObject>> &objects);
     void setGizmoMode(GizmoMode mode);
@@ -53,6 +57,9 @@ public:
     void setTransformHandler(TransformHandler handler);
     void setTransformFinishedHandler(TransformFinishedHandler handler);
     void resetCamera();
+    void zoomToFit();
+    void setZoomBoxEnabled(bool enabled);
+    bool runNavigationSmokeTest(QString &error);
 
 protected:
     void initializeGL() override;
@@ -70,6 +77,12 @@ private:
         int object_index = -1;
         bool selected = false;
         QMatrix4x4 transform;
+        bool visible = true;
+        bool live = false;
+        int motion_first = 0;
+        int motion_count = 0;
+        QVector3D minimum{};
+        QVector3D maximum{};
     };
     struct PickBounds {
         QVector3D minimum;
@@ -89,6 +102,20 @@ private:
         int first = 0;
         int count = 0;
     };
+    struct ModelDraw {
+        const Range *range;
+        int first;
+        int count;
+        bool motion;
+        GLuint detail_buffer = 0;
+    };
+    struct DetailModel {
+        GLuint buffer = 0;
+        int count = 0;
+        quint64 last_used = 0;
+        int uploaded = 0;
+    };
+    class DetailUploader;
 
     void uploadIfReady();
     void uploadSliceIfReady();
@@ -99,22 +126,49 @@ private:
     void makePlatform();
     void makeGizmo();
     void makeSliceOverlay();
+    bool inspectingSupports() const;
+    static constexpr int camera_settle_ms = 140;
+    void cameraMoved(int settle_ms = camera_settle_ms);
+    void cameraSettled();
+    void focusCamera(const QVector3D &target, float distance);
+    void zoomToRectangle(const QRectF &rectangle);
+    std::vector<ModelDraw> modelDraws(const QMatrix4x4 &mvp, std::vector<int> &details) const;
+    void updateDetailModels(const std::vector<int> &details, std::vector<ModelDraw> &draws);
+    void clearDetailModels();
+    void releaseDetailContext();
+    static void setRangeBounds(Range &range, const float *vertices);
+    static void appendPreparedGeometry(std::vector<Range> &ranges, QVector<float> &buffer,
+                                       const QVector<float> &vertices, bool selected = false);
     void drawRange(QOpenGLBuffer &buffer, int first, int count, const QVector3D &colour,
                    GLenum primitive, float alpha = 1.0f,
                    const QMatrix4x4 &model = QMatrix4x4());
-    QMatrix4x4 currentMvp() const;
+    void drawRange(GLuint buffer, int first, int count, const QVector3D &colour,
+                   GLenum primitive, float alpha, const QMatrix4x4 &model);
+    QMatrix4x4 currentMvp(bool include_platform = false) const;
     QVector3D cameraForward() const;
+    QVector3D cameraRight() const;
+    float cameraDistance() const;
+    float cameraDepthAt(const QVector3D &point) const;
+    float unitsPerPixelAtDepth(float depth) const;
     float worldUnitsPerPixel() const;
+    float panUnitsPerPixel(float depth) const;
     QPointF projectPoint(const QVector3D &point, const QMatrix4x4 &mvp) const;
     bool projectBounds(const QVector3D &minimum, const QVector3D &maximum,
                        const QMatrix4x4 &transform, const QMatrix4x4 &mvp,
                        QRectF &screen_bounds) const;
     bool unprojectToDragPlane(const QPointF &position, QVector3D &point) const;
-    bool screenRay(const QPointF &position, QVector3D &origin, QVector3D &direction) const;
+    bool screenRay(const QPointF &position, const QMatrix4x4 &mvp,
+                   QVector3D &origin, QVector3D &direction) const;
+    int pickModel(const QPointF &position, const QMatrix4x4 &mvp, QVector3D *hit = nullptr) const;
+    int pickModel(const QVector3D &origin, const QVector3D &direction, QVector3D *hit) const;
+    QVector3D orbitPivot(const QPointF &position) const;
     int pickObject(const QPointF &position) const;
     std::vector<int> objectsInScreenRect(const QRectF &rect, bool crossing) const;
 
     QVector<float> m_model_cpu;
+    QVector<float> m_motion_model_cpu;
+    std::vector<QVector<float>> m_exact_models;
+    QVector<float> m_sliced_model_cpu;
     QVector<float> m_support_cpu;
     QVector<float> m_sliced_support_cpu;
     QVector<float> m_artwork_cpu;
@@ -136,6 +190,18 @@ private:
     QOpenGLShaderProgram m_program;
     QOpenGLVertexArrayObject m_vao;
     QOpenGLBuffer m_model_vbo{QOpenGLBuffer::VertexBuffer};
+    QOpenGLBuffer m_motion_model_vbo{QOpenGLBuffer::VertexBuffer};
+    GLuint m_bound_buffer = 0;
+    std::unique_ptr<DetailUploader> m_detail_uploader;
+    std::vector<DetailModel> m_detail_models;
+    quint64 m_model_generation = 0;
+    quint64 m_detail_generation = 0;
+    quint64 m_detail_frame = 0;
+    bool m_detail_request_pending = false;
+    int m_model_uniform = -1;
+    int m_normal_uniform = -1;
+    int m_colour_uniform = -1;
+    int m_alpha_uniform = -1;
     QOpenGLBuffer m_support_vbo{QOpenGLBuffer::VertexBuffer};
     QOpenGLBuffer m_artwork_vbo{QOpenGLBuffer::VertexBuffer};
     QOpenGLBuffer m_platform_vbo{QOpenGLBuffer::VertexBuffer};
@@ -143,20 +209,27 @@ private:
     QOpenGLBuffer m_slice_vbo{QOpenGLBuffer::VertexBuffer};
     QOpenGLBuffer m_slice_fill_vbo{QOpenGLBuffer::VertexBuffer};
     QPointF m_last_mouse;
+    QTimer m_camera_idle;
+    QTimer m_detail_upload_timer;
     QPointF m_press_mouse;
     QPointF m_gizmo_screen_center;
-    QVector2D m_pan;
+    QVector3D m_camera_target;
+    std::optional<QVector3D> m_orbit_pivot;
+    std::optional<QVector3D> m_zoom_pivot;
+    std::optional<float> m_pan_depth;
+    QPointF m_zoom_pivot_mouse;
     float m_yaw = -35.0f;
     float m_pitch = 32.0f;
     float m_zoom = 1.0f;
     float m_camera_radius = 130.0f;
-    float m_camera_centre_z = 0.0f;
     float m_grid_snap_step = 1.0f;
     float m_model_overlay_opacity = 0.22f;
     float m_support_overlay_opacity = 0.22f;
     bool m_grid_snap_enabled = true;
     bool m_slice_overlay = false;
     bool m_box_selecting = false;
+    bool m_zoom_box_enabled = false;
+    bool m_zoom_box_dragging = false;
     bool m_dragging_object = false;
     bool m_drag_unproject_valid = false;
     bool m_rotation_z_only = false;

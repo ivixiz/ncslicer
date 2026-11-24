@@ -6,6 +6,7 @@
 
 mod ffi;
 mod geometry;
+pub mod live;
 mod mesh;
 mod parallel;
 pub mod pcb;
@@ -14,6 +15,9 @@ mod spatial;
 mod support;
 mod timing;
 mod viewer_scene;
+mod viewport_mesh;
+pub mod workshop;
+mod workshop_runner;
 mod writer;
 
 use std::path::{Path, PathBuf};
@@ -23,10 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 use self::{
-    geometry::slice_mesh,
     mesh::Mesh,
     render::RenderedImage,
-    support::generate_supports,
+    support::generate_supports_with_layers,
     viewer_scene::write_viewer_scene,
     writer::{write_pwsz, write_pwsz_with_previews},
 };
@@ -118,6 +121,532 @@ pub enum SupportShape {
     Square,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportStrength {
+    Light,
+    Medium,
+    Heavy,
+    #[default]
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportStructure {
+    Straight,
+    #[default]
+    Branch,
+    // Accepted for pre-v4 projects; both migrate to branch routing.
+    Tree,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportDistribution {
+    #[default]
+    Uniform,
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTipShape {
+    #[default]
+    Cone,
+    Sphere,
+    Tapered,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportBaseType {
+    IndividualFeet,
+    #[default]
+    Raft,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRaftShape {
+    #[default]
+    ConvexHull,
+    Contour,
+    Grid,
+}
+
+/// Topology used to reinforce a selected pair of neighbouring support trunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReinforcementPattern {
+    /// Flat partitions with LCD-parallel top and bottom faces (`|-|`).
+    #[default]
+    Horizontal,
+    /// Alternating diagonal members form a removable zig-zag (`|/|`).
+    Diagonal,
+    /// Two diagonals per vertical cell form an X lattice (`|X|`).
+    Cross,
+}
+
+/// The four base generators exposed by Photon Workshop 4.1.8.  These values
+/// are kept separate from the legacy three-value `SupportRaftShape`: Project
+/// Area and Convex Hull are not aliases in the Workshop DLL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkshopBasePlateType {
+    Rectangle,
+    #[default]
+    ConvexHull,
+    MinimumArea,
+    ProjectArea,
+}
+
+/// Parameter contract consumed by Anycubic's TreeSupportLib.  Field names in
+/// JSON deliberately match the QML/runtime properties recovered from Photon
+/// Workshop 4.1.8, including the vendor's `Brunch` spelling.  Keeping this as
+/// one optional block lets old projects continue to use the former native
+/// schema while new projects round-trip every Workshop control independently.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkshopSupportConfig {
+    #[serde(rename = "criticalAngle")]
+    pub critical_angle_deg: f64,
+    #[serde(rename = "anchorDistance")]
+    pub anchor_distance_mm: f64,
+    #[serde(rename = "borderAnchorDistance")]
+    pub border_anchor_distance_mm: f64,
+    #[serde(rename = "borderOffset")]
+    pub border_offset_mm: f64,
+    #[serde(rename = "reinforceLowestPts")]
+    pub reinforce_lowest_points: bool,
+    #[serde(rename = "lowestAnchorDistance")]
+    pub lowest_anchor_distance_mm: f64,
+    #[serde(rename = "reinforceHeight")]
+    pub reinforce_radius_mm: f64,
+    #[serde(rename = "sptInsideHollowed")]
+    pub support_inside_hollowed: bool,
+    #[serde(rename = "reinforceHorizontalSurface")]
+    pub reinforce_horizontal_surfaces: bool,
+    #[serde(rename = "horizontalSurfaceAnchorDistance")]
+    pub horizontal_surface_anchor_distance_mm: f64,
+    #[serde(default = "default_lowest_point_search_error", rename = "lowestPointSearchHorizontalError")]
+    pub lowest_point_search_horizontal_error_mm: f64,
+
+    #[serde(rename = "topDistanceInPart")]
+    pub top_distance_in_model_mm: f64,
+    #[serde(rename = "topTopWidth")]
+    pub top_width_mm: f64,
+    #[serde(rename = "supportUpLinkUpWidth")]
+    pub top_contact_width_mm: f64,
+    #[serde(rename = "topBallContact")]
+    pub top_ball_contact: bool,
+    #[serde(rename = "topBallDiameter")]
+    pub top_ball_diameter_mm: f64,
+    #[serde(rename = "topLength")]
+    pub top_length_mm: f64,
+    /// 0 = vertical, 1 = perpendicular to the contacted surface.
+    #[serde(rename = "topConnectTipType")]
+    pub top_tip_type: u32,
+    #[serde(rename = "btmDistanceInPart")]
+    pub bottom_distance_in_model_mm: f64,
+    #[serde(rename = "btmTopWidth")]
+    pub bottom_top_width_mm: f64,
+    #[serde(rename = "supportDownLinkDownWidth")]
+    pub bottom_contact_width_mm: f64,
+    #[serde(rename = "btmBallContact")]
+    pub bottom_ball_contact: bool,
+    #[serde(rename = "btmBallDiameter")]
+    pub bottom_ball_diameter_mm: f64,
+    #[serde(rename = "btmLength")]
+    pub bottom_length_mm: f64,
+    #[serde(rename = "downLinkToFaceMinAngle")]
+    pub bottom_min_angle_to_surface_deg: f64,
+    #[serde(rename = "downLinkMaxDegrees")]
+    pub bottom_max_angle_to_vertical_deg: f64,
+    #[serde(rename = "smallPillarHeight")]
+    pub max_small_pillar_height_mm: f64,
+    #[serde(rename = "smallPillarWidth")]
+    pub small_pillar_width_mm: f64,
+    #[serde(rename = "barFilterShort")]
+    pub remove_short_supports: bool,
+    #[serde(rename = "barFilterShortSupportLength")]
+    pub short_support_length_mm: f64,
+    #[serde(rename = "pltEnabled")]
+    pub platform_connection_enabled: bool,
+    #[serde(rename = "pltHeight")]
+    pub platform_connection_height_mm: f64,
+    #[serde(rename = "pltRadius")]
+    pub platform_connection_radius_mm: f64,
+    #[serde(rename = "pltSlotAngle")]
+    pub platform_connection_slope_deg: f64,
+
+    #[serde(rename = "shpPolygonEdgeNumber")]
+    pub polygon_edge_number: u32,
+    #[serde(rename = "shpBrunchMaxNum")]
+    pub max_branch_number: u32,
+    #[serde(rename = "shpBrunchTopWidth")]
+    pub branch_top_width_mm: f64,
+    #[serde(rename = "shpBrunchBottomWidth")]
+    pub branch_bottom_width_mm: f64,
+    #[serde(rename = "shpTrunkTopWidth")]
+    pub trunk_top_width_mm: f64,
+    #[serde(rename = "shpTrunkBottWidth")]
+    pub trunk_bottom_width_mm: f64,
+    #[serde(rename = "shpTrunkMaxBranchAngle")]
+    pub branch_min_angle_deg: f64,
+    #[serde(rename = "mergePosDropDis")]
+    pub branch_max_start_height_mm: f64,
+    #[serde(rename = "crsEnabled")]
+    pub cross_connection_enabled: bool,
+    #[serde(rename = "crsStartHeight")]
+    pub cross_start_height_mm: f64,
+    #[serde(rename = "crsWidth")]
+    pub cross_width_mm: f64,
+    #[serde(rename = "crsAngle")]
+    pub cross_angle_deg: f64,
+    #[serde(rename = "crsInterval")]
+    pub cross_interval_mm: f64,
+
+    #[serde(rename = "baseEnabled")]
+    pub base_plate_enabled: bool,
+    #[serde(rename = "baseOffset")]
+    pub base_plate_offset_mm: f64,
+    #[serde(rename = "baseHeight")]
+    pub base_plate_height_mm: f64,
+    #[serde(rename = "baseSlotAngle")]
+    pub base_plate_slope_deg: f64,
+    #[serde(rename = "basePlateType")]
+    pub base_plate_type: WorkshopBasePlateType,
+    #[serde(rename = "baseEnableHoles")]
+    pub base_perforation_enabled: bool,
+    #[serde(rename = "baseHoleRadius")]
+    pub base_hole_radius_mm: f64,
+    #[serde(rename = "baseHoleInterval")]
+    pub base_hole_interval_mm: f64,
+    #[serde(rename = "baseHoleEdgeNum")]
+    pub base_hole_edge_number: u32,
+    #[serde(default, rename = "honeycombPerforation")]
+    pub honeycomb_perforation: bool,
+
+    #[serde(rename = "noSupportOffset")]
+    pub min_spacing_from_model_mm: f64,
+    #[serde(rename = "stickMaxHorizontalLength")]
+    pub max_offset_from_contact_mm: f64,
+    #[serde(rename = "treeShrinkScale")]
+    pub auto_reduction_scale: f64,
+    #[serde(rename = "minSupportUpLinkUpWidth")]
+    pub min_contact_width_mm: f64,
+    #[serde(rename = "upEmbDistanceScaleInDepth")]
+    pub thin_wall_distance_scale: f64,
+    #[serde(rename = "minUpEmbDistanceInDepth")]
+    pub thin_wall_min_distance_mm: f64,
+    #[serde(rename = "supportFaceExpandOffset")]
+    pub self_support_offset_mm: f64,
+    #[serde(rename = "lowestFaceExpandOffset")]
+    pub lowest_surface_self_support_offset_mm: f64,
+    #[serde(rename = "minLineLength")]
+    pub min_support_line_length_mm: f64,
+    #[serde(rename = "supportFacesMinArea")]
+    pub min_overhang_area_mm2: f64,
+    #[serde(rename = "supportLowestFacesMinArea")]
+    pub min_lowest_surface_mm2: f64,
+    #[serde(rename = "isReinforceSingleTreeEnable")]
+    pub reinforce_single_support: bool,
+    #[serde(rename = "reinforceSingleTreeHeight")]
+    pub reinforce_single_support_height_mm: f64,
+    #[serde(rename = "reinforceSingleTreeMaxHorizontalDis")]
+    pub reinforce_single_support_spacing_mm: f64,
+}
+
+fn default_lowest_point_search_error() -> f64 {
+    f64::from(0.1_f32)
+}
+
+impl WorkshopSupportConfig {
+    fn validate(&self) -> Result<()> {
+        for (name, value, allow_zero) in [
+            ("anchorDistance", self.anchor_distance_mm, false),
+            (
+                "borderAnchorDistance",
+                self.border_anchor_distance_mm,
+                false,
+            ),
+            ("borderOffset", self.border_offset_mm, true),
+            (
+                "lowestAnchorDistance",
+                self.lowest_anchor_distance_mm,
+                false,
+            ),
+            ("reinforceHeight", self.reinforce_radius_mm, true),
+            (
+                "horizontalSurfaceAnchorDistance",
+                self.horizontal_surface_anchor_distance_mm,
+                false,
+            ),
+            (
+                "lowestPointSearchHorizontalError",
+                self.lowest_point_search_horizontal_error_mm,
+                true,
+            ),
+            ("topTopWidth", self.top_width_mm, false),
+            ("supportUpLinkUpWidth", self.top_contact_width_mm, false),
+            ("topBallDiameter", self.top_ball_diameter_mm, false),
+            ("topLength", self.top_length_mm, false),
+            ("btmTopWidth", self.bottom_top_width_mm, false),
+            (
+                "supportDownLinkDownWidth",
+                self.bottom_contact_width_mm,
+                false,
+            ),
+            ("btmBallDiameter", self.bottom_ball_diameter_mm, false),
+            ("btmLength", self.bottom_length_mm, false),
+            ("smallPillarHeight", self.max_small_pillar_height_mm, true),
+            ("smallPillarWidth", self.small_pillar_width_mm, false),
+            (
+                "barFilterShortSupportLength",
+                self.short_support_length_mm,
+                true,
+            ),
+            ("pltHeight", self.platform_connection_height_mm, true),
+            ("pltRadius", self.platform_connection_radius_mm, false),
+            ("shpBrunchTopWidth", self.branch_top_width_mm, false),
+            ("shpBrunchBottomWidth", self.branch_bottom_width_mm, false),
+            ("shpTrunkTopWidth", self.trunk_top_width_mm, false),
+            ("shpTrunkBottWidth", self.trunk_bottom_width_mm, false),
+            ("mergePosDropDis", self.branch_max_start_height_mm, true),
+            ("crsStartHeight", self.cross_start_height_mm, true),
+            ("crsWidth", self.cross_width_mm, false),
+            ("crsInterval", self.cross_interval_mm, false),
+            ("baseOffset", self.base_plate_offset_mm, true),
+            ("baseHeight", self.base_plate_height_mm, false),
+            ("baseHoleRadius", self.base_hole_radius_mm, false),
+            ("baseHoleInterval", self.base_hole_interval_mm, true),
+            ("noSupportOffset", self.min_spacing_from_model_mm, true),
+            (
+                "stickMaxHorizontalLength",
+                self.max_offset_from_contact_mm,
+                false,
+            ),
+            ("minSupportUpLinkUpWidth", self.min_contact_width_mm, true),
+            (
+                "upEmbDistanceScaleInDepth",
+                self.thin_wall_distance_scale,
+                true,
+            ),
+            (
+                "minUpEmbDistanceInDepth",
+                self.thin_wall_min_distance_mm,
+                true,
+            ),
+            ("supportFaceExpandOffset", self.self_support_offset_mm, true),
+            (
+                "lowestFaceExpandOffset",
+                self.lowest_surface_self_support_offset_mm,
+                true,
+            ),
+            ("minLineLength", self.min_support_line_length_mm, true),
+            ("supportFacesMinArea", self.min_overhang_area_mm2, true),
+            (
+                "supportLowestFacesMinArea",
+                self.min_lowest_surface_mm2,
+                true,
+            ),
+            (
+                "reinforceSingleTreeHeight",
+                self.reinforce_single_support_height_mm,
+                true,
+            ),
+            (
+                "reinforceSingleTreeMaxHorizontalDis",
+                self.reinforce_single_support_spacing_mm,
+                true,
+            ),
+        ] {
+            if !value.is_finite() || value < 0.0 || (!allow_zero && value == 0.0) {
+                return Err(Error::InvalidModel(format!(
+                    "invalid Workshop support parameter {name}: {value}"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("criticalAngle", self.critical_angle_deg),
+            (
+                "downLinkToFaceMinAngle",
+                self.bottom_min_angle_to_surface_deg,
+            ),
+            ("downLinkMaxDegrees", self.bottom_max_angle_to_vertical_deg),
+            ("pltSlotAngle", self.platform_connection_slope_deg),
+            ("shpTrunkMaxBranchAngle", self.branch_min_angle_deg),
+            ("crsAngle", self.cross_angle_deg),
+            ("baseSlotAngle", self.base_plate_slope_deg),
+        ] {
+            if !(0.0..=90.0).contains(&value) {
+                return Err(Error::InvalidModel(format!(
+                    "invalid Workshop support angle {name}: {value}"
+                )));
+            }
+        }
+        if !(-1.0..=1.0).contains(&self.top_distance_in_model_mm)
+            || !(-1.0..=1.0).contains(&self.bottom_distance_in_model_mm)
+        {
+            return Err(Error::InvalidModel(
+                "Workshop top/bottom distance in model must be between -1 and 1 mm".into(),
+            ));
+        }
+        if self.top_tip_type > 1
+            || !(3..=128).contains(&self.polygon_edge_number)
+            || !(1..=32).contains(&self.max_branch_number)
+            || !(3..=128).contains(&self.base_hole_edge_number)
+            || !(0.0..=1.0).contains(&self.auto_reduction_scale)
+        {
+            return Err(Error::InvalidModel(
+                "invalid Workshop tip type, polygon count, branch count, hole count, or reduction scale"
+                    .into(),
+            ));
+        }
+        if self.top_width_mm > self.top_contact_width_mm
+            || self.min_contact_width_mm > self.top_contact_width_mm
+            || self.bottom_top_width_mm > self.bottom_contact_width_mm
+            || self.branch_top_width_mm > self.branch_bottom_width_mm
+            || self.trunk_top_width_mm > self.trunk_bottom_width_mm
+        {
+            return Err(Error::InvalidModel(
+                "Workshop widths must satisfy top/min contact and top/bottom taper ordering".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn medium() -> Self {
+        Self {
+            critical_angle_deg: 45.0,
+            anchor_distance_mm: 3.0,
+            border_anchor_distance_mm: 2.5,
+            border_offset_mm: 0.5,
+            reinforce_lowest_points: true,
+            lowest_anchor_distance_mm: 2.0,
+            reinforce_radius_mm: 2.3,
+            support_inside_hollowed: true,
+            reinforce_horizontal_surfaces: true,
+            horizontal_surface_anchor_distance_mm: 3.0,
+            lowest_point_search_horizontal_error_mm: default_lowest_point_search_error(),
+            top_distance_in_model_mm: 0.3,
+            top_width_mm: 0.35,
+            top_contact_width_mm: 0.5,
+            top_ball_contact: false,
+            top_ball_diameter_mm: 0.8,
+            top_length_mm: 2.0,
+            top_tip_type: 1,
+            bottom_distance_in_model_mm: 0.2,
+            bottom_top_width_mm: 0.35,
+            bottom_contact_width_mm: 0.6,
+            bottom_ball_contact: false,
+            bottom_ball_diameter_mm: 1.0,
+            bottom_length_mm: 3.0,
+            bottom_min_angle_to_surface_deg: 60.0,
+            bottom_max_angle_to_vertical_deg: 45.0,
+            max_small_pillar_height_mm: 3.0,
+            small_pillar_width_mm: 0.5,
+            remove_short_supports: true,
+            short_support_length_mm: 1.0,
+            platform_connection_enabled: false,
+            platform_connection_height_mm: 0.8,
+            platform_connection_radius_mm: 7.0,
+            platform_connection_slope_deg: 60.0,
+            polygon_edge_number: 6,
+            max_branch_number: 8,
+            branch_top_width_mm: 1.2,
+            branch_bottom_width_mm: 1.5,
+            trunk_top_width_mm: 1.5,
+            trunk_bottom_width_mm: 2.2,
+            branch_min_angle_deg: 45.0,
+            branch_max_start_height_mm: 10.0,
+            cross_connection_enabled: true,
+            cross_start_height_mm: 3.0,
+            cross_width_mm: 0.6,
+            cross_angle_deg: 45.0,
+            cross_interval_mm: 5.0,
+            base_plate_enabled: true,
+            base_plate_offset_mm: 3.0,
+            base_plate_height_mm: 0.5,
+            base_plate_slope_deg: 60.0,
+            base_plate_type: WorkshopBasePlateType::ConvexHull,
+            base_perforation_enabled: true,
+            base_hole_radius_mm: 2.0,
+            base_hole_interval_mm: 0.2,
+            base_hole_edge_number: 6,
+            honeycomb_perforation: false,
+            min_spacing_from_model_mm: 0.5,
+            max_offset_from_contact_mm: 15.0,
+            auto_reduction_scale: 0.5,
+            min_contact_width_mm: 0.2,
+            thin_wall_distance_scale: 0.5,
+            thin_wall_min_distance_mm: 0.1,
+            self_support_offset_mm: 1.0,
+            lowest_surface_self_support_offset_mm: 1.0,
+            min_support_line_length_mm: 1.0,
+            min_overhang_area_mm2: 1.0,
+            min_lowest_surface_mm2: 1.0,
+            reinforce_single_support: true,
+            reinforce_single_support_height_mm: 20.0,
+            reinforce_single_support_spacing_mm: 3.0,
+        }
+    }
+
+    pub fn heavy() -> Self {
+        Self {
+            critical_angle_deg: 50.0,
+            lowest_anchor_distance_mm: 1.5,
+            reinforce_radius_mm: 2.0,
+            top_distance_in_model_mm: 0.4,
+            top_contact_width_mm: 0.55,
+            bottom_contact_width_mm: 0.65,
+            bottom_ball_diameter_mm: 1.2,
+            branch_top_width_mm: 1.4,
+            branch_bottom_width_mm: 1.6,
+            trunk_top_width_mm: 1.6,
+            trunk_bottom_width_mm: 2.2,
+            cross_width_mm: 0.8,
+            base_plate_height_mm: 0.8,
+            base_hole_interval_mm: 0.3,
+            min_contact_width_mm: 0.35,
+            thin_wall_min_distance_mm: 0.2,
+            ..Self::medium()
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            reinforce_radius_mm: 2.2,
+            top_width_mm: 0.3,
+            top_contact_width_mm: 0.4,
+            top_ball_diameter_mm: 0.6,
+            bottom_top_width_mm: 0.3,
+            bottom_contact_width_mm: 0.45,
+            bottom_ball_diameter_mm: 0.8,
+            branch_top_width_mm: 1.0,
+            branch_bottom_width_mm: 1.2,
+            trunk_top_width_mm: 1.2,
+            trunk_bottom_width_mm: 1.2,
+            branch_max_start_height_mm: 7.0,
+            base_plate_offset_mm: 2.0,
+            platform_connection_radius_mm: 6.0,
+            min_contact_width_mm: 0.1,
+            min_support_line_length_mm: 0.5,
+            min_overhang_area_mm2: 0.5,
+            min_lowest_surface_mm2: 0.5,
+            reinforce_single_support_height_mm: 15.0,
+            ..Self::medium()
+        }
+    }
+}
+
+impl Default for WorkshopSupportConfig {
+    fn default() -> Self {
+        Self::medium()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupportPoint {
     pub contact_mm: [f64; 3],
@@ -131,20 +660,79 @@ pub struct SupportConfig {
     pub enabled: bool,
     pub auto_generate: bool,
     pub shape: SupportShape,
+    #[serde(default)]
+    pub support_type: SupportStrength,
+    #[serde(default)]
+    pub support_structure: SupportStructure,
+    /// Exact Photon Workshop 4.1.8 support contract. `None` denotes a legacy
+    /// project whose old independent fields must keep their previous meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop: Option<WorkshopSupportConfig>,
+    /// Legacy metadata, ignored by generation. Use density_per_cm2.
+    #[serde(default = "default_support_density_percent")]
+    pub support_density_percent: f64,
     pub overhang_angle_deg: f64,
     pub spacing_mm: f64,
-    /// Upper bound for automatically sampled contacts per square centimetre.
-    /// Together with `spacing_mm`, the less dense constraint wins.
+    #[serde(default = "default_minimum_support_spacing_mm")]
+    pub minimum_support_spacing_mm: f64,
+    #[serde(default = "default_maximum_support_spacing_mm")]
+    pub maximum_support_spacing_mm: f64,
+    #[serde(default = "default_true")]
+    pub auto_island_detection: bool,
+    #[serde(default = "default_island_size_threshold_mm2")]
+    pub island_size_threshold_mm2: f64,
+    /// Target optional contacts per cm² of XY-projected eligible surface.
+    /// Pitch sqrt(100/density) is clamped to minimum/maximum spacing; required
+    /// islands, collision rejection and adaptive density change actual counts.
     #[serde(default = "default_support_density_per_cm2")]
     pub density_per_cm2: f64,
+    #[serde(default)]
+    pub distribution: SupportDistribution,
+    #[serde(default = "default_distribution_seed")]
+    pub distribution_seed: u32,
+    #[serde(default)]
+    pub tip_shape: SupportTipShape,
     pub tip_diameter_mm: f64,
     pub trunk_diameter_mm: f64,
     pub base_diameter_mm: f64,
     pub tip_height_mm: f64,
+    #[serde(default = "default_support_tip_angle_deg")]
+    pub tip_angle_deg: f64,
+    #[serde(default = "default_support_contact_offset_mm")]
+    pub contact_offset_mm: f64,
+    #[serde(default = "default_minimum_wall_thickness_mm")]
+    pub minimum_wall_thickness_mm: f64,
     pub base_height_mm: f64,
+    /// Thickness of the common support raft printed on the build plate.
+    #[serde(default = "default_support_platform_thickness_mm")]
+    pub platform_thickness_mm: f64,
+    /// XY expansion of the rectangular raft beyond the model bounds.
+    #[serde(default = "default_support_platform_outset_mm")]
+    pub platform_outset_mm: f64,
     pub penetration_mm: f64,
     pub min_height_mm: f64,
     pub max_height_mm: f64,
+    #[serde(default = "default_maximum_unsupported_length_mm")]
+    pub maximum_unsupported_length_mm: f64,
+    #[serde(default = "default_pillar_angle_deg")]
+    pub pillar_angle_deg: f64,
+    /// Fractional diameter increase at the pillar root (0.0 = cylinder).
+    #[serde(default = "default_pillar_taper")]
+    pub pillar_taper: f64,
+    #[serde(default = "default_collision_clearance_mm")]
+    pub collision_clearance_mm: f64,
+    #[serde(default = "default_true")]
+    pub enable_tree_supports: bool,
+    #[serde(default = "default_branch_diameter_mm")]
+    pub branch_diameter_mm: f64,
+    #[serde(default = "default_branch_angle_deg")]
+    pub branch_angle_deg: f64,
+    #[serde(default = "default_maximum_branch_length_mm")]
+    pub maximum_branch_length_mm: f64,
+    #[serde(default = "default_branch_merge_distance_mm")]
+    pub branch_merge_distance_mm: f64,
+    #[serde(default = "default_true")]
+    pub auto_trunk_scaling: bool,
     /// Maximum root zone outside the model's XY bounds and maximum additional
     /// detour beyond the direct root-to-contact route.
     #[serde(default = "default_branch_max_distance_mm")]
@@ -155,13 +743,134 @@ pub struct SupportConfig {
     /// Diameter cap for the load-dependent shared trunk at the build plate.
     #[serde(default = "default_branch_max_trunk_diameter_mm")]
     pub branch_max_trunk_diameter_mm: f64,
+    /// Join long neighbouring support columns with removable reinforcement.
+    #[serde(default = "default_support_reinforcement_enabled")]
+    pub reinforcement_enabled: bool,
+    /// Geometry used between each reinforced pair of support trunks.
+    #[serde(default)]
+    pub reinforcement_pattern: ReinforcementPattern,
+    /// Vertical interval between reinforcement partitions. Columns shorter
+    /// than this free height do not receive one.
+    #[serde(default = "default_support_reinforcement_interval_mm")]
+    pub reinforcement_interval_mm: f64,
+    /// Maximum XY span which may be bridged by one reinforcement partition.
+    #[serde(default = "default_support_reinforcement_max_span_mm")]
+    pub reinforcement_max_span_mm: f64,
+    /// Width of the reinforcement beam. Horizontal beams also use this as Z
+    /// thickness; diagonal and cross beams use it as their square section.
+    #[serde(default = "default_support_reinforcement_thickness_mm")]
+    pub reinforcement_thickness_mm: f64,
+    #[serde(default = "default_bracing_angle_deg")]
+    pub bracing_angle_deg: f64,
+    #[serde(default = "default_minimum_bracing_height_mm")]
+    pub minimum_bracing_height_mm: f64,
+    #[serde(default)]
+    pub base_type: SupportBaseType,
+    #[serde(default)]
+    pub raft_shape: SupportRaftShape,
+    #[serde(default = "default_raft_edge_bevel_mm")]
+    pub raft_edge_bevel_mm: f64,
+    #[serde(default = "default_true")]
+    pub enable_peel_force_estimation: bool,
+    #[serde(default = "default_maximum_layer_area_mm2")]
+    pub maximum_layer_area_mm2: f64,
+    #[serde(default = "default_load_safety_factor")]
+    pub load_safety_factor: f64,
+    #[serde(default = "default_true")]
+    pub adaptive_support_density: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_support_diameter: bool,
+    #[serde(default = "default_true")]
+    pub center_of_load_balancing: bool,
+    #[serde(default = "default_true")]
+    pub detect_thin_features: bool,
+    #[serde(default = "default_true")]
+    pub detect_suction_cups: bool,
+    #[serde(default = "default_true")]
+    pub detect_unsupported_bridges: bool,
+    #[serde(default = "default_minimum_feature_size_mm")]
+    pub minimum_feature_size_mm: f64,
+    #[serde(default = "default_true")]
+    pub edge_reinforcement: bool,
+    #[serde(default = "default_true")]
+    pub avoid_visible_surfaces: bool,
+    #[serde(default = "default_true")]
+    pub validate_support_printability: bool,
     pub radial_segments: u32,
     #[serde(default)]
     pub manual_points: Vec<SupportPoint>,
 }
 
+fn default_support_density_percent() -> f64 {
+    55.0
+}
+fn default_minimum_support_spacing_mm() -> f64 {
+    2.0
+}
+fn default_maximum_support_spacing_mm() -> f64 {
+    6.0
+}
+fn default_island_size_threshold_mm2() -> f64 {
+    0.25
+}
+fn default_support_tip_angle_deg() -> f64 {
+    30.0
+}
+fn default_support_contact_offset_mm() -> f64 {
+    0.15
+}
+fn default_minimum_wall_thickness_mm() -> f64 {
+    0.4
+}
+fn default_maximum_unsupported_length_mm() -> f64 {
+    20.0
+}
+fn default_pillar_angle_deg() -> f64 {
+    12.0
+}
+fn default_pillar_taper() -> f64 {
+    0.08
+}
+fn default_collision_clearance_mm() -> f64 {
+    0.3
+}
+fn default_branch_diameter_mm() -> f64 {
+    0.8
+}
+fn default_branch_angle_deg() -> f64 {
+    45.0
+}
+fn default_maximum_branch_length_mm() -> f64 {
+    20.0
+}
+fn default_branch_merge_distance_mm() -> f64 {
+    8.0
+}
+fn default_bracing_angle_deg() -> f64 {
+    45.0
+}
+fn default_minimum_bracing_height_mm() -> f64 {
+    15.0
+}
+fn default_raft_edge_bevel_mm() -> f64 {
+    0.4
+}
+fn default_maximum_layer_area_mm2() -> f64 {
+    2500.0
+}
+fn default_load_safety_factor() -> f64 {
+    1.5
+}
+fn default_minimum_feature_size_mm() -> f64 {
+    0.25
+}
+
 fn default_support_density_per_cm2() -> f64 {
     6.25
+}
+
+fn default_distribution_seed() -> u32 {
+    1
 }
 
 fn default_branch_max_distance_mm() -> f64 {
@@ -176,52 +885,276 @@ fn default_branch_max_trunk_diameter_mm() -> f64 {
     3.2
 }
 
+fn default_support_platform_thickness_mm() -> f64 {
+    1.0
+}
+
+fn default_support_platform_outset_mm() -> f64 {
+    3.0
+}
+
+fn default_support_reinforcement_enabled() -> bool {
+    true
+}
+
+fn default_support_reinforcement_interval_mm() -> f64 {
+    12.0
+}
+
+fn default_support_reinforcement_max_span_mm() -> f64 {
+    15.0
+}
+
+fn default_support_reinforcement_thickness_mm() -> f64 {
+    0.8
+}
+
 impl SupportConfig {
+    /// Produces the single native configuration used by validation, preview,
+    /// live supports and final slicing.  The Workshop block remains attached
+    /// so emitters can consume parameters which have no legacy equivalent.
+    pub fn with_workshop_parameters(&self) -> Self {
+        let Some(workshop) = self.workshop.as_ref() else {
+            return self.clone();
+        };
+        let mut config = self.clone();
+        config.overhang_angle_deg = workshop.critical_angle_deg;
+        config.spacing_mm = workshop.anchor_distance_mm;
+        config.minimum_support_spacing_mm = workshop
+            .lowest_anchor_distance_mm
+            .min(workshop.anchor_distance_mm);
+        config.maximum_support_spacing_mm = workshop.anchor_distance_mm;
+        config.density_per_cm2 = 100.0 / workshop.anchor_distance_mm.powi(2).max(1.0e-6);
+        config.auto_island_detection = workshop.reinforce_lowest_points;
+        config.island_size_threshold_mm2 = workshop.min_overhang_area_mm2;
+        config.tip_shape = if workshop.top_ball_contact {
+            SupportTipShape::Sphere
+        } else {
+            SupportTipShape::Cone
+        };
+        // Retain topTopWidth for the native settings. Workshop tree links
+        // use their own endpoint radii in the mesh emitter.
+        config.tip_diameter_mm = workshop.top_width_mm;
+        config.tip_height_mm = workshop.top_length_mm;
+        let radius_delta = ((workshop.top_contact_width_mm - workshop.top_width_mm) * 0.5).max(0.0);
+        config.tip_angle_deg = (radius_delta / workshop.top_length_mm.max(1.0e-6))
+            .atan()
+            .to_degrees()
+            .clamp(1.0, 88.0);
+        config.penetration_mm = workshop.top_distance_in_model_mm.clamp(-1.0, 1.0);
+        config.contact_offset_mm = workshop.border_offset_mm;
+        config.minimum_wall_thickness_mm = workshop.thin_wall_min_distance_mm;
+        config.trunk_diameter_mm = workshop.trunk_top_width_mm;
+        config.branch_diameter_mm = workshop.branch_top_width_mm;
+        config.branch_max_trunk_diameter_mm = workshop
+            .trunk_bottom_width_mm
+            .max(workshop.trunk_top_width_mm);
+        config.base_height_mm = if workshop.platform_connection_enabled {
+            workshop.platform_connection_height_mm
+        } else {
+            0.0
+        };
+        config.base_diameter_mm = if workshop.platform_connection_enabled {
+            workshop.platform_connection_radius_mm * 2.0
+        } else {
+            workshop.trunk_bottom_width_mm
+        }
+        .max(config.branch_max_trunk_diameter_mm);
+        config.min_height_mm = if workshop.remove_short_supports {
+            workshop.short_support_length_mm
+        } else {
+            0.0
+        };
+        config.maximum_unsupported_length_mm = workshop.max_offset_from_contact_mm;
+        config.collision_clearance_mm = workshop.min_spacing_from_model_mm;
+        config.enable_tree_supports = true;
+        config.support_structure = SupportStructure::Branch;
+        // Workshop expresses this as the minimum angle above XY.  The native
+        // router uses the complementary maximum angle away from vertical.
+        config.branch_angle_deg = (90.0 - workshop.branch_min_angle_deg).clamp(0.001, 89.999);
+        config.maximum_branch_length_mm = workshop.max_offset_from_contact_mm;
+        config.branch_merge_distance_mm = workshop.branch_max_start_height_mm;
+        config.branch_max_distance_mm = workshop.max_offset_from_contact_mm;
+        config.branch_max_children = workshop.max_branch_number.clamp(1, 32);
+        // Saved Workshop graphs expose `isCanTreeAdpative=true` separately
+        // from `isReinforceSingleTreeEnable`; the latter is handled by the
+        // synthetic companion-tree stage and must not toggle trunk scaling.
+        config.auto_trunk_scaling = true;
+        config.reinforcement_enabled = workshop.cross_connection_enabled;
+        config.reinforcement_pattern = ReinforcementPattern::Cross;
+        config.reinforcement_interval_mm = workshop.cross_interval_mm;
+        config.reinforcement_max_span_mm = workshop.max_offset_from_contact_mm;
+        config.reinforcement_thickness_mm = workshop.cross_width_mm;
+        config.bracing_angle_deg = workshop.cross_angle_deg.clamp(0.001, 89.999);
+        config.minimum_bracing_height_mm = workshop.cross_start_height_mm;
+        config.base_type = if workshop.base_plate_enabled {
+            SupportBaseType::Raft
+        } else {
+            SupportBaseType::IndividualFeet
+        };
+        config.platform_thickness_mm = workshop.base_plate_height_mm;
+        config.platform_outset_mm = workshop.base_plate_offset_mm;
+        // The exact four-way choice remains in `workshop`; the legacy enum is
+        // only a compatibility fallback for projects without that block.
+        config.raft_shape = SupportRaftShape::ConvexHull;
+        config.raft_edge_bevel_mm = (workshop.base_plate_height_mm
+            / workshop.base_plate_slope_deg.to_radians().tan().max(1.0e-6))
+        .min(workshop.base_plate_height_mm);
+        config.detect_thin_features = true;
+        config.minimum_feature_size_mm = workshop.thin_wall_min_distance_mm;
+        config.edge_reinforcement = workshop.reinforce_lowest_points;
+        config.radial_segments = workshop.polygon_edge_number.clamp(3, 128);
+        config
+    }
+
+    /// Photon Workshop 4.1.8 factory profiles.  The values below are mapped
+    /// from support_type/support_config.json; keep this list deliberately
+    /// limited to the three profiles exposed by that installation.
+    pub fn named_preset(name: &str) -> Option<Self> {
+        let mut config = match name {
+            "none" => Self::default(),
+            "light" => Self::light(),
+            "medium" => Self::medium(),
+            "heavy" => Self::heavy(),
+            _ => return None,
+        };
+        config.enabled = name != "none";
+        config.support_structure = SupportStructure::Branch;
+        config.shape = SupportShape::Cylinder;
+        config.adaptive_support_diameter = false;
+        // Match the precision of the public density editor, so selecting a
+        // preset and saving it does not immediately turn it into "Custom".
+        config.density_per_cm2 = (config.density_per_cm2 * 100.0).round() / 100.0;
+        Some(config)
+    }
+
+    pub fn presets_json() -> serde_json::Value {
+        serde_json::Value::Array(
+            [("Light", "light"), ("Medium", "medium"), ("Heavy", "heavy")]
+                .into_iter()
+                .map(|(name, id)| {
+                    serde_json::json!({
+                        "name": name, "id": id, "settings": Self::named_preset(id).unwrap()
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn light() -> Self {
         Self {
             enabled: false,
             auto_generate: true,
-            shape: SupportShape::Branch,
+            shape: SupportShape::Cylinder,
+            support_type: SupportStrength::Light,
+            support_structure: SupportStructure::Branch,
+            workshop: Some(WorkshopSupportConfig::light()),
+            support_density_percent: 100.0,
             overhang_angle_deg: 45.0,
-            spacing_mm: 5.0,
-            density_per_cm2: 4.0,
-            tip_diameter_mm: 0.35,
-            trunk_diameter_mm: 0.8,
+            spacing_mm: 3.0,
+            minimum_support_spacing_mm: 2.0,
+            maximum_support_spacing_mm: 3.0,
+            auto_island_detection: true,
+            island_size_threshold_mm2: 0.25,
+            density_per_cm2: 100.0 / 9.0,
+            distribution: SupportDistribution::Uniform,
+            distribution_seed: 1,
+            tip_shape: SupportTipShape::Cone,
+            tip_diameter_mm: 0.4,
+            trunk_diameter_mm: 1.2,
             base_diameter_mm: 3.5,
-            tip_height_mm: 1.5,
+            tip_height_mm: 2.0,
+            tip_angle_deg: 30.0,
+            contact_offset_mm: 0.5,
+            minimum_wall_thickness_mm: 0.1,
             base_height_mm: 0.8,
-            penetration_mm: 0.15,
+            platform_thickness_mm: 0.5,
+            platform_outset_mm: 2.0,
+            penetration_mm: 0.3,
             min_height_mm: 2.0,
             max_height_mm: 180.0,
-            branch_max_distance_mm: 30.0,
-            branch_max_children: 6,
-            branch_max_trunk_diameter_mm: 2.5,
-            radial_segments: 12,
+            maximum_unsupported_length_mm: 15.0,
+            pillar_angle_deg: 12.0,
+            pillar_taper: 0.08,
+            collision_clearance_mm: 0.5,
+            enable_tree_supports: true,
+            branch_diameter_mm: 1.0,
+            branch_angle_deg: 45.0,
+            maximum_branch_length_mm: 20.0,
+            branch_merge_distance_mm: 7.0,
+            auto_trunk_scaling: true,
+            // advance_avoidance.stickMaxHorizontalLength
+            branch_max_distance_mm: 15.0,
+            branch_max_children: 8,
+            branch_max_trunk_diameter_mm: 1.2,
+            reinforcement_enabled: true,
+            reinforcement_pattern: ReinforcementPattern::Horizontal,
+            reinforcement_interval_mm: 5.0,
+            reinforcement_max_span_mm: 15.0,
+            reinforcement_thickness_mm: 0.6,
+            bracing_angle_deg: 45.0,
+            minimum_bracing_height_mm: 3.0,
+            base_type: SupportBaseType::Raft,
+            raft_shape: SupportRaftShape::ConvexHull,
+            raft_edge_bevel_mm: 0.4,
+            enable_peel_force_estimation: true,
+            maximum_layer_area_mm2: 2500.0,
+            load_safety_factor: 1.5,
+            adaptive_support_density: true,
+            adaptive_support_diameter: true,
+            center_of_load_balancing: true,
+            detect_thin_features: true,
+            detect_suction_cups: true,
+            detect_unsupported_bridges: true,
+            minimum_feature_size_mm: 0.5,
+            edge_reinforcement: true,
+            avoid_visible_surfaces: true,
+            validate_support_printability: true,
+            radial_segments: 6,
             manual_points: Vec::new(),
         }
     }
 
     pub fn medium() -> Self {
         Self {
+            support_type: SupportStrength::Medium,
+            workshop: Some(WorkshopSupportConfig::medium()),
+            support_density_percent: 100.0,
             tip_diameter_mm: 0.5,
-            trunk_diameter_mm: 1.2,
+            trunk_diameter_mm: 1.5,
             base_diameter_mm: 4.5,
-            spacing_mm: 4.0,
-            density_per_cm2: 6.25,
-            branch_max_trunk_diameter_mm: 3.2,
+            spacing_mm: 3.0,
+            density_per_cm2: 100.0 / 9.0,
+            branch_diameter_mm: 1.2,
+            branch_merge_distance_mm: 10.0,
+            branch_max_trunk_diameter_mm: 1.5,
+            platform_outset_mm: 3.0,
+            minimum_feature_size_mm: 1.0,
             ..Self::light()
         }
     }
 
     pub fn heavy() -> Self {
         Self {
-            tip_diameter_mm: 0.8,
-            trunk_diameter_mm: 1.8,
+            support_type: SupportStrength::Heavy,
+            workshop: Some(WorkshopSupportConfig::heavy()),
+            support_density_percent: 100.0,
+            overhang_angle_deg: 50.0,
+            tip_diameter_mm: 0.55,
+            trunk_diameter_mm: 1.6,
             base_diameter_mm: 6.0,
             spacing_mm: 3.0,
             density_per_cm2: 100.0 / 9.0,
             tip_height_mm: 2.0,
-            branch_max_trunk_diameter_mm: 4.5,
+            penetration_mm: 0.4,
+            minimum_support_spacing_mm: 1.5,
+            branch_diameter_mm: 1.4,
+            branch_merge_distance_mm: 10.0,
+            branch_max_trunk_diameter_mm: 1.6,
+            reinforcement_thickness_mm: 0.8,
+            platform_thickness_mm: 0.8,
+            platform_outset_mm: 3.0,
+            minimum_feature_size_mm: 1.0,
             ..Self::light()
         }
     }
@@ -236,7 +1169,12 @@ impl SupportConfig {
 
 impl Default for SupportConfig {
     fn default() -> Self {
-        Self::medium()
+        Self {
+            support_type: SupportStrength::Auto,
+            support_structure: SupportStructure::Branch,
+            support_density_percent: 55.0,
+            ..Self::medium()
+        }
     }
 }
 
@@ -260,6 +1198,7 @@ pub enum SceneObjectType {
     Model,
     Gerber,
     Drill,
+    Svg,
 }
 
 /// One independently selectable source object in a plate. Every source uses
@@ -267,6 +1206,13 @@ pub enum SceneObjectType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneObjectConfig {
     pub input: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop_node: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop_supports: Option<WorkshopSupportSource>,
+    /// Keep generating supports in this orientation and place them with the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_rotation_z_deg: Option<f64>,
     pub source_type: SceneObjectType,
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -275,6 +1221,34 @@ pub struct SceneObjectConfig {
     pub supports: SupportConfig,
     #[serde(default)]
     pub pcb: pcb::PcbObjectConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkshopSupportSource {
+    Saved,
+    Regenerate,
+}
+
+impl SceneObjectConfig {
+    fn support_geometry_config<'a>(&self, config: &'a SlicerConfig) -> std::borrow::Cow<'a, SlicerConfig> {
+        if let Some(yaw) = self.support_rotation_z_deg
+            && config.supports.enabled && yaw != config.transform.rotation_deg[2]
+        {
+            let mut support_config = config.clone();
+            support_config.transform.rotation_deg[2] = yaw;
+            return std::borrow::Cow::Owned(support_config);
+        }
+        std::borrow::Cow::Borrowed(config)
+    }
+
+    fn load_model(&self, gmsh_path: &Path, tessellation_error: f64) -> Result<Mesh> {
+        if let Some(node) = self.workshop_node {
+            workshop::load_scene_model(&self.input, node)
+        } else {
+            Mesh::load(&self.input, gmsh_path, tessellation_error)
+        }
+    }
 }
 
 /// Serializable plate description used by the GUI and host applications.
@@ -335,6 +1309,14 @@ struct PreparedScene {
     volume_mm3: f64,
     previews: Option<Vec<RenderedImage>>,
     pcb_only: bool,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PreparedModel {
+    mesh: Mesh,
+    layers: Vec<geometry::LayerSlice>,
+    planar_origin: [f64; 2],
 }
 
 /// Slices one STL, 3MF, STEP/STP or IGES model into a PWSZ file.
@@ -414,6 +1396,17 @@ pub fn slice_project_with_viewer(
     let output = output.as_ref();
     let viewer_output = viewer_output.as_ref();
     let scene = prepare_project(project)?;
+    write_project_with_viewer(project, &scene, output, viewer_output, true)
+}
+
+fn write_project_with_viewer(
+    project: &SceneProject,
+    scene: &PreparedScene,
+    output: &Path,
+    viewer_output: &Path,
+    include_viewer_models: bool,
+) -> Result<(SliceReport, ViewerSceneReport)> {
+    live::check_cancelled()?;
     let input = &project
         .objects
         .iter()
@@ -443,16 +1436,23 @@ pub fn slice_project_with_viewer(
             scene.volume_mm3,
         )?;
     }
+    let empty_model = Mesh {
+        triangles: Vec::new(),
+    };
     write_viewer_scene(
         viewer_output,
         &scene.config,
-        &scene.model,
+        if include_viewer_models {
+            &scene.model
+        } else {
+            &empty_model
+        },
         &scene.supports,
         &scene.layers,
     )?;
     Ok((
-        slice_report(&scene, output)?,
-        viewer_report(&scene, viewer_output)?,
+        slice_report(scene, output)?,
+        viewer_report(scene, viewer_output)?,
     ))
 }
 
@@ -563,9 +1563,14 @@ pub fn export_project_model_viewer_scene(
     config.supports = SupportConfig::default();
     validate_config(&config)?;
     let tessellation_error = tessellation_error_mm(&config);
-    let mut mesh = Mesh::load(&object.input, &config.gmsh_path, tessellation_error)?;
+    let mut mesh = object.load_model(&config.gmsh_path, tessellation_error)?;
     mesh.apply_transform(&config.transform)?;
-    mesh.repair_for_slicing((tessellation_error * 0.01).max(1.0e-7))?;
+    // The Workshop import preview uses the original indexed mesh. Keep its
+    // triangle order and geometry when rebuilding the same preview. The
+    // normal slice and live paths still perform sub-pixel repair.
+    if object.workshop_node.is_none() {
+        mesh.repair_for_slicing((tessellation_error * 0.01).max(1.0e-7))?;
+    }
     let output = output.as_ref();
     let empty = Mesh {
         triangles: Vec::new(),
@@ -604,11 +1609,23 @@ fn viewer_report(scene: &PreparedScene, output: &Path) -> Result<ViewerSceneRepo
 }
 
 fn prepare_scene(input: &Path, config: &SlicerConfig) -> Result<PreparedScene> {
+    let source_type = if input
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+    {
+        SceneObjectType::Svg
+    } else {
+        SceneObjectType::Model
+    };
     prepare_project(&SceneProject {
         config: config.clone(),
         objects: vec![SceneObjectConfig {
             input: input.to_owned(),
-            source_type: SceneObjectType::Model,
+            workshop_node: None,
+            workshop_supports: None,
+            support_rotation_z_deg: None,
+            source_type,
             visible: true,
             transform: config.transform.clone(),
             supports: config.supports.clone(),
@@ -625,6 +1642,187 @@ fn prepare_project_filtered(
     project: &SceneProject,
     artwork_filter: Option<usize>,
 ) -> Result<PreparedScene> {
+    let scene = prepare_project_using(project, artwork_filter, |_, instance, config| {
+        prepare_uncached_model(instance, config)
+    })?;
+    for warning in &scene.warnings {
+        eprintln!("{warning}");
+    }
+    Ok(scene)
+}
+
+fn instance_config(config: &SlicerConfig, instance: &SceneObjectConfig) -> Result<SlicerConfig> {
+    let mut config = config.clone();
+    config.transform = instance.transform.clone();
+    config.supports = instance.supports.with_workshop_parameters();
+    if instance.support_rotation_z_deg.is_some_and(|yaw| !yaw.is_finite()) {
+        return Err(Error::InvalidModel("support rotation must be finite".into()));
+    }
+    validate_config(&config)?;
+    Ok(config)
+}
+
+fn prepare_model_geometry(
+    instance: &SceneObjectConfig,
+    instance_config: &SlicerConfig,
+) -> Result<(PreparedModel, f64, f64)> {
+    let mut timings = timing::Timings::new("model");
+    let tessellation_error = tessellation_error_mm(instance_config);
+    let weld_tolerance = (tessellation_error * 0.01).max(1.0e-7);
+    let stitch_tolerance = contour_tolerance_mm(instance_config);
+    let mut instance_mesh = instance.load_model(&instance_config.gmsh_path, tessellation_error)?;
+    live::check_cancelled()?;
+    timings.lap("import");
+    let planar_origin = instance_mesh.apply_transform(&instance_config.transform)?;
+    live::check_cancelled()?;
+    timings.lap("transform");
+    instance_mesh.repair_for_slicing(weld_tolerance)?;
+    timings.lap("repair");
+    // A support platform is a separate printable foundation, not a slab
+    // fused through the first millimetres of the model. Lift only as much
+    // as required to place the transformed model above the platform and
+    // leave enough room for the configured foot/trunk/tip transition.
+    // An explicit positive Z offset already contributes to that clearance.
+    let supports_requested = instance_config.supports.enabled
+        && (instance_config.supports.auto_generate
+            || !instance_config.supports.manual_points.is_empty());
+    let support_lift = if supports_requested {
+        support_model_lift(
+            &instance_config.supports,
+            instance_config.print.layer_height_mm,
+            &instance_config.transform,
+            instance_mesh.bounds().0.z,
+        )
+    } else {
+        0.0
+    };
+    if support_lift > 0.0 {
+        translate_mesh_z(&mut instance_mesh, support_lift);
+    }
+    let topology_verified_cad = cfg!(anycubic_occt)
+        && instance
+            .input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "step" | "stp" | "iges" | "igs"
+                )
+            });
+    let model_gap = model_gap_mm(
+        &instance_mesh,
+        topology_verified_cad,
+        &instance_config,
+        tessellation_error,
+    );
+    let instance_layers = geometry::slice_model_contours(
+        &instance_mesh,
+        instance_config.print.layer_height_mm,
+        stitch_tolerance,
+        model_gap,
+    )?;
+    timings.lap("model analysis layers");
+    Ok((
+        PreparedModel {
+            mesh: instance_mesh,
+            layers: instance_layers,
+            planar_origin,
+        },
+        support_lift,
+        model_gap,
+    ))
+}
+
+fn lifted_support_config(config: &SupportConfig, lift: f64) -> SupportConfig {
+    let mut config = config.clone();
+    if lift > 0.0 {
+        for point in &mut config.manual_points {
+            point.contact_mm[2] += lift;
+            if let Some(base_z) = point.base_z_mm.as_mut()
+                && *base_z > 1.0e-6
+            {
+                *base_z += lift;
+            }
+        }
+    }
+    config
+}
+
+fn restore_unsupported_model(
+    mut model: PreparedModel,
+    generated: &support::GeneratedSupports,
+    lift: f64,
+    gap: f64,
+    config: &SlicerConfig,
+) -> Result<PreparedModel> {
+    if generated.count == 0 && lift > 0.0 {
+        // Auto lift is only part of the final placement when a route exists.
+        translate_mesh_z(&mut model.mesh, -lift);
+        model.layers = geometry::slice_model_contours(
+            &model.mesh,
+            config.print.layer_height_mm,
+            contour_tolerance_mm(config),
+            gap,
+        )?;
+    }
+    Ok(model)
+}
+
+fn prepare_uncached_model(
+    instance: &SceneObjectConfig,
+    config: &SlicerConfig,
+) -> Result<(PreparedModel, support::GeneratedSupports)> {
+    let (model, lift, gap) = prepare_model_geometry(instance, config)?;
+    let mut timings = timing::Timings::new("model");
+    let support_config = instance.support_geometry_config(config);
+    let generated = if let std::borrow::Cow::Owned(support_config) = support_config {
+        let (source, support_lift, _) = prepare_model_geometry(instance, &support_config)?;
+        let mut result = generate_uncached_supports(instance, &support_config, &source, support_lift)?;
+        live::rotate_supports_xy(
+            &mut result,
+            source.planar_origin,
+            model.planar_origin,
+            config.transform.rotation_deg[2] - support_config.transform.rotation_deg[2],
+        );
+        result
+    } else {
+        generate_uncached_supports(instance, config, &model, lift)?
+    };
+    timings.lap("generate supports");
+    Ok((
+        restore_unsupported_model(model, &generated, lift, gap, config)?,
+        generated,
+    ))
+}
+
+fn generate_uncached_supports(
+    instance: &SceneObjectConfig,
+    config: &SlicerConfig,
+    model: &PreparedModel,
+    lift: f64,
+) -> Result<support::GeneratedSupports> {
+    Ok(match workshop::original_scene_supports(instance, config, &model.mesh)? {
+        Some(generated) => generated,
+        None => generate_supports_with_layers(
+            &model.mesh,
+            &lifted_support_config(&config.supports, lift),
+            config.machine.build_volume_mm,
+            config.print.layer_height_mm,
+            Some(&model.layers),
+        )?,
+    })
+}
+
+fn prepare_project_using(
+    project: &SceneProject,
+    artwork_filter: Option<usize>,
+    mut prepare_model: impl FnMut(
+        usize,
+        &SceneObjectConfig,
+        &SlicerConfig,
+    ) -> Result<(PreparedModel, support::GeneratedSupports)>,
+) -> Result<PreparedScene> {
     if !project.objects.iter().any(|object| object.visible) {
         return Err(Error::InvalidModel(
             "scene project contains no visible objects".into(),
@@ -635,10 +1833,11 @@ fn prepare_project_filtered(
         .iter()
         .filter(|object| object.visible)
         .collect::<Vec<_>>();
-    let visible_models = visible_objects
+    let visible_models = project
+        .objects
         .iter()
-        .copied()
-        .filter(|object| object.source_type == SceneObjectType::Model)
+        .enumerate()
+        .filter(|(_, object)| object.visible && object.source_type == SceneObjectType::Model)
         .collect::<Vec<_>>();
     let visible_artwork = visible_objects
         .iter()
@@ -663,60 +1862,41 @@ fn prepare_project_filtered(
         effective_config.print.off_time_s = 0.0;
     }
     validate_config(&effective_config)?;
-    let mut model = Mesh {
+    let mut model_mesh = Mesh {
         triangles: Vec::new(),
     };
+    let mut model_layers = Vec::new();
     let mut supports = Mesh {
         triangles: Vec::new(),
     };
+    let mut support_bases = Vec::new();
+    let mut support_raft_holes = Vec::new();
     let mut support_count = 0;
-    let tessellation_error = tessellation_error_mm(&effective_config);
     let stitch_tolerance = contour_tolerance_mm(&effective_config);
-    let topology_verified_cad = !visible_models.is_empty()
-        && cfg!(anycubic_occt)
-        && visible_models.iter().all(|model| {
-            model
-                .input
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(
-                        extension.to_ascii_lowercase().as_str(),
-                        "step" | "stp" | "iges" | "igs"
-                    )
-                })
-        });
-    // Preserve CAD surface shape here. Broad contour healing belongs to the
-    // 2D graph, while 3D welding is only for numerically coincident vertices.
-    let weld_tolerance = (tessellation_error * 0.01).max(1.0e-7);
-    for instance in visible_models {
-        let mut timings = timing::Timings::new("model");
-        let mut instance_config = effective_config.clone();
-        instance_config.transform = instance.transform.clone();
-        instance_config.supports = instance.supports.clone();
-        validate_config(&instance_config)?;
-        let mut instance_mesh = Mesh::load(
-            &instance.input,
-            &instance_config.gmsh_path,
-            tessellation_error,
-        )?;
-        timings.lap("import");
-        instance_mesh.apply_transform(&instance_config.transform)?;
-        timings.lap("transform");
-        instance_mesh.repair_for_slicing(weld_tolerance)?;
-        timings.lap("repair");
-        let generated = generate_supports(
-            &instance_mesh,
-            &instance_config.supports,
-            instance_config.machine.build_volume_mm,
-            instance_config.print.layer_height_mm,
-        )?;
-        timings.lap("generate supports");
+    let mut warnings = Vec::new();
+    for (index, instance) in visible_models {
+        live::check_cancelled()?;
+        let config = instance_config(&effective_config, instance)?;
+        let (model, mut generated) = prepare_model(index, instance, &config)?;
+        warnings.extend(
+            generated
+                .warnings
+                .iter()
+                .map(|warning| format!("Support warning: {warning}")),
+        );
         support_count += generated.count;
-        model.triangles.extend(instance_mesh.triangles);
+        model_mesh.triangles.extend(model.mesh.triangles);
+        model_layers.push(model.layers);
+        if generated.base_triangle_count > 0 {
+            let start = generated.mesh.triangles.len() - generated.base_triangle_count;
+            support_bases.push(Mesh {
+                triangles: generated.mesh.triangles.split_off(start),
+            });
+        }
         supports.triangles.extend(generated.mesh.triangles);
+        support_raft_holes.extend(generated.raft_holes);
     }
-    let pcb_only = model.triangles.is_empty();
+    let pcb_only = model_layers.is_empty();
     let artwork = if visible_artwork.is_empty() {
         None
     } else {
@@ -729,7 +1909,9 @@ fn prepare_project_filtered(
     let mut scene = if pcb_only {
         PreparedScene {
             config: effective_config.clone(),
-            model,
+            model: Mesh {
+                triangles: Vec::new(),
+            },
             supports,
             layers: Vec::new(),
             support_count,
@@ -737,22 +1919,27 @@ fn prepare_project_filtered(
             volume_mm3: 0.0,
             previews: None,
             pcb_only,
+            warnings: Vec::new(),
         }
     } else {
         prepare_loaded_scene(
-            model,
+            model_mesh,
+            model_layers,
             supports,
+            support_bases,
+            support_raft_holes,
             support_count,
             &effective_config,
             stitch_tolerance,
-            tessellation_error,
-            topology_verified_cad,
         )?
     };
     if let Some(artwork) = artwork {
-        for warning in &artwork.warnings {
-            eprintln!("PCB warning: {warning}");
-        }
+        warnings.extend(
+            artwork
+                .warnings
+                .iter()
+                .map(|warning| format!("PCB warning: {warning}")),
+        );
         let artwork_top = artwork.layers.len() as f64 * effective_config.print.layer_height_mm;
         scene.layers = geometry::merge_layers(
             scene.layers,
@@ -785,34 +1972,141 @@ fn prepare_project_filtered(
             .map(|layer| layer.area() * effective_config.print.layer_height_mm)
             .sum();
     }
-    if let Some(layer) = scene
+    let segment_limit = effective_config.machine.max_segments_per_layer;
+    if scene
         .layers
         .iter()
-        .find(|layer| layer.segments.len() > effective_config.machine.max_segments_per_layer)
+        .any(|layer| layer.segments.len() > segment_limit)
     {
-        return Err(Error::InvalidModel(format!(
-            "layer {} contains {} segments, exceeding machine limit {}",
-            layer.index,
-            layer.segments.len(),
-            effective_config.machine.max_segments_per_layer
-        )));
+        let finest_pixel_mm = effective_config
+            .machine
+            .pixel_size_um
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+            / 1000.0;
+        geometry::compact_over_budget(&mut scene.layers, segment_limit, finest_pixel_mm / 32.0)?;
+        if let Some(layer) = scene
+            .layers
+            .iter()
+            .find(|layer| layer.segments.len() > segment_limit)
+        {
+            return Err(Error::InvalidModel(format!(
+                "layer {} contains {} segments after sub-pixel compaction, exceeding machine limit {}",
+                layer.index,
+                layer.segments.len(),
+                segment_limit,
+            )));
+        }
+        scene.volume_mm3 = scene
+            .layers
+            .iter()
+            .map(|layer| layer.area() * effective_config.print.layer_height_mm)
+            .sum();
     }
+    scene.warnings = warnings;
     Ok(scene)
+}
+
+fn required_support_model_minimum_z(supports: &SupportConfig, layer_height_mm: f64) -> f64 {
+    let effective_supports = supports.with_workshop_parameters();
+    let supports = &effective_supports;
+    // Match the actual collision capsules in support::find_tree_route. A
+    // branch's shared trunk may be wider than an individual arm; using only
+    // tip_height left its capsule touching the model bottom even though the
+    // rendered solids looked separated.
+    let contact_clearance = (supports.tip_diameter_mm * 0.5).max(supports.collision_clearance_mm);
+    let tree = support::uses_tree(supports);
+    let trunk_collision_radius = if tree {
+        supports.branch_max_trunk_diameter_mm * 0.5 + contact_clearance
+    } else {
+        supports.trunk_diameter_mm * 0.5 + contact_clearance
+    };
+    let geometry_clearance = supports.base_height_mm
+        + supports.trunk_diameter_mm
+        + supports.tip_height_mm.max(trunk_collision_radius)
+        + layer_height_mm;
+    let foundation = if supports.base_type == SupportBaseType::Raft {
+        supports.platform_thickness_mm
+    } else {
+        0.0
+    };
+    foundation + supports.min_height_mm.max(geometry_clearance)
+}
+
+fn support_model_lift(
+    supports: &SupportConfig,
+    layer_height_mm: f64,
+    transform: &Transform,
+    transformed_minimum_z: f64,
+) -> f64 {
+    // The editor deliberately uses Z=0 as Auto. A positive Z offset is an
+    // explicit absolute placement and must remain unchanged when supports are
+    // generated or regenerated, even when it is below the automatic floor.
+    if transform.translation_mm[2].abs() > 1.0e-9 {
+        0.0
+    } else {
+        (required_support_model_minimum_z(supports, layer_height_mm) - transformed_minimum_z)
+            .max(0.0)
+    }
+}
+
+fn model_gap_mm(
+    mesh: &Mesh,
+    topology_verified_cad: bool,
+    config: &SlicerConfig,
+    tessellation_error: f64,
+) -> f64 {
+    let generic_gap = config
+        .machine
+        .pixel_size_um
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        / 1000.0
+        * 8.0;
+    if topology_verified_cad {
+        let (minimum, maximum) = mesh.bounds();
+        let diagonal = (maximum - minimum).length_squared().sqrt();
+        (8.0 * diagonal * tessellation_error)
+            .sqrt()
+            .clamp(generic_gap, 3.0)
+    } else {
+        generic_gap
+    }
+}
+
+fn translate_mesh_z(mesh: &mut Mesh, delta_z: f64) {
+    for point in mesh
+        .triangles
+        .iter_mut()
+        .flat_map(|triangle| triangle.0.iter_mut())
+    {
+        point.z += delta_z;
+    }
 }
 
 fn prepare_loaded_scene(
     model: Mesh,
-    supports: Mesh,
+    model_layers: Vec<Vec<geometry::LayerSlice>>,
+    mut supports: Mesh,
+    support_bases: Vec<Mesh>,
+    support_raft_holes: Vec<support::RaftHole>,
     support_count: usize,
     config: &SlicerConfig,
     stitch_tolerance: f64,
-    tessellation_error: f64,
-    topology_verified_cad: bool,
 ) -> Result<PreparedScene> {
     let mut timings = timing::Timings::new("scene");
+    if model.triangles.is_empty() {
+        return Err(Error::InvalidModel(
+            "scene contains no model triangles".into(),
+        ));
+    }
     let (mut minimum, mut maximum) = model.bounds();
-    if !supports.triangles.is_empty() {
-        let (support_min, support_max) = supports.bounds();
+    for mesh in std::iter::once(&supports).chain(&support_bases) {
+        if mesh.triangles.is_empty() {
+            continue;
+        }
+        let (support_min, support_max) = mesh.bounds();
         minimum = minimum.min(support_min);
         maximum = maximum.max(support_max);
     }
@@ -825,20 +2119,17 @@ fn prepare_loaded_scene(
     // tiny T-junction cracks spanning a handful of LCD pixels.  Keep healing
     // deliberately local: eight pixels closes those export seams while a
     // genuinely open shell still leaves odd contour nodes and is rejected.
-    let generic_gap = stitch_tolerance * 8.0;
-    // On a topologically closed B-Rep, neighbouring faces can sample their
-    // common curved edge at different parametric positions. The along-edge
-    // separation can approach a whole tessellation chord even though both
-    // faces stay within the requested sub-pixel chordal error. Only models
-    // explicitly validated as closed by OCCT receive this larger limit.
-    let diagonal = (size[0].powi(2) + size[1].powi(2) + size[2].powi(2)).sqrt();
-    let model_gap = if topology_verified_cad {
-        (8.0 * diagonal * tessellation_error)
-            .sqrt()
-            .clamp(generic_gap, 3.0)
-    } else {
-        generic_gap
-    };
+    // Eight physical LCD pixels on the coarser axis. The M7 Pro pixels are
+    // rectangular (16.8 x 24.8 um); using only the finer X pitch incorrectly
+    // rejected otherwise local exporter seams in Production 3MF files.
+    let coarser_pixel_mm = config
+        .machine
+        .pixel_size_um
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        / 1000.0;
+    let generic_gap = coarser_pixel_mm * 8.0;
     if size
         .iter()
         .zip(config.machine.build_volume_mm)
@@ -869,42 +2160,39 @@ fn prepare_loaded_scene(
         )));
     }
     timings.lap("bounds and validation");
-    let layers = if supports.triangles.is_empty() {
-        slice_mesh(
-            &model,
-            config.print.layer_height_mm,
-            stitch_tolerance,
-            model_gap,
-        )?
+    let support_layers = if supports.triangles.is_empty() {
+        Vec::new()
     } else {
-        let model_layers = slice_mesh(
-            &model,
-            config.print.layer_height_mm,
-            stitch_tolerance,
-            model_gap,
-        )?;
-        timings.lap("model layers");
         let support_layers = geometry::slice_support_mesh(
             &supports,
             config.print.layer_height_mm,
             stitch_tolerance,
             generic_gap,
+            &support_raft_holes,
         )?;
+        for hole in support_raft_holes {
+            hole.append_walls(&mut supports.triangles);
+        }
         timings.lap("support layers");
-        geometry::merge_layers(model_layers, support_layers, config.print.layer_height_mm)?
+        support_layers
     };
-    timings.lap("layers and merge");
-    if let Some(layer) = layers
-        .iter()
-        .find(|layer| layer.segments.len() > config.machine.max_segments_per_layer)
-    {
-        return Err(Error::InvalidModel(format!(
-            "layer {} contains {} segments, exceeding machine limit {}",
-            layer.index,
-            layer.segments.len(),
-            config.machine.max_segments_per_layer
-        )));
+    let mut base_layers = Vec::new();
+    for base in support_bases {
+        base_layers.push(geometry::slice_support_base_contours(
+            &base,
+            config.print.layer_height_mm,
+            stitch_tolerance,
+        )?);
+        supports.triangles.extend(base.triangles);
     }
+    let layers = geometry::combine_layers(
+        model_layers
+            .into_iter()
+            .chain(std::iter::once(support_layers))
+            .chain(base_layers),
+        config.print.layer_height_mm,
+    )?;
+    timings.lap("layers and merge");
     let volume_mm3 = layers
         .iter()
         .map(|layer| layer.area() * config.print.layer_height_mm)
@@ -921,6 +2209,7 @@ fn prepare_loaded_scene(
         volume_mm3,
         previews: None,
         pcb_only: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -985,19 +2274,78 @@ fn validate_config(config: &SlicerConfig) -> Result<()> {
             "machine resolution, pixel size, and segment limit must be positive".into(),
         ));
     }
-    let supports = &config.supports;
+    if let Some(workshop) = config.supports.workshop.as_ref() {
+        workshop.validate()?;
+    }
+    let effective_supports = config.supports.with_workshop_parameters();
+    let supports = &effective_supports;
     for (name, value, allow_zero) in [
-        ("support overhang angle", supports.overhang_angle_deg, false),
+        (
+            "support overhang angle",
+            supports.overhang_angle_deg,
+            supports.workshop.is_some(),
+        ),
         ("support spacing", supports.spacing_mm, false),
-        ("support density", supports.density_per_cm2, false),
+        ("support density", supports.density_per_cm2, true),
+        (
+            "minimum support spacing",
+            supports.minimum_support_spacing_mm,
+            false,
+        ),
+        (
+            "maximum support spacing",
+            supports.maximum_support_spacing_mm,
+            false,
+        ),
+        (
+            "island size threshold",
+            supports.island_size_threshold_mm2,
+            true,
+        ),
         ("support tip diameter", supports.tip_diameter_mm, false),
         ("support trunk diameter", supports.trunk_diameter_mm, false),
         ("support base diameter", supports.base_diameter_mm, false),
         ("support tip height", supports.tip_height_mm, false),
+        ("support tip angle", supports.tip_angle_deg, false),
+        ("support contact offset", supports.contact_offset_mm, true),
+        (
+            "minimum wall thickness",
+            supports.minimum_wall_thickness_mm,
+            true,
+        ),
         ("support base height", supports.base_height_mm, true),
-        ("support penetration", supports.penetration_mm, true),
+        (
+            "support platform thickness",
+            supports.platform_thickness_mm,
+            false,
+        ),
+        ("support platform outset", supports.platform_outset_mm, true),
         ("support minimum height", supports.min_height_mm, true),
         ("support maximum height", supports.max_height_mm, false),
+        (
+            "maximum unsupported length",
+            supports.maximum_unsupported_length_mm,
+            false,
+        ),
+        ("pillar angle", supports.pillar_angle_deg, true),
+        ("pillar taper", supports.pillar_taper, true),
+        (
+            "support collision clearance",
+            supports.collision_clearance_mm,
+            true,
+        ),
+        ("branch diameter", supports.branch_diameter_mm, false),
+        ("branch angle", supports.branch_angle_deg, false),
+        (
+            "maximum branch length",
+            supports.maximum_branch_length_mm,
+            false,
+        ),
+        (
+            "branch merge distance",
+            supports.branch_merge_distance_mm,
+            false,
+        ),
         (
             "branch maximum distance",
             supports.branch_max_distance_mm,
@@ -1008,14 +2356,86 @@ fn validate_config(config: &SlicerConfig) -> Result<()> {
             supports.branch_max_trunk_diameter_mm,
             false,
         ),
+        (
+            "support reinforcement interval",
+            supports.reinforcement_interval_mm,
+            false,
+        ),
+        (
+            "support reinforcement maximum span",
+            supports.reinforcement_max_span_mm,
+            false,
+        ),
+        (
+            "support reinforcement thickness",
+            supports.reinforcement_thickness_mm,
+            false,
+        ),
+        ("bracing angle", supports.bracing_angle_deg, false),
+        (
+            "minimum bracing height",
+            supports.minimum_bracing_height_mm,
+            true,
+        ),
+        ("raft edge bevel", supports.raft_edge_bevel_mm, true),
+        ("maximum layer area", supports.maximum_layer_area_mm2, false),
+        ("load safety factor", supports.load_safety_factor, false),
+        (
+            "minimum feature size",
+            supports.minimum_feature_size_mm,
+            true,
+        ),
     ] {
         if !value.is_finite() || value < 0.0 || (!allow_zero && value == 0.0) {
             return Err(Error::InvalidModel(format!("invalid {name}: {value}")));
         }
     }
-    if supports.overhang_angle_deg <= 1.0 || supports.overhang_angle_deg >= 89.0 {
+    if !(-1.0..=1.0).contains(&supports.penetration_mm) {
+        return Err(Error::InvalidModel(
+            "contact depth must be between -1 and 1 mm".into(),
+        ));
+    }
+    if supports.workshop.is_none()
+        && (supports.overhang_angle_deg <= 1.0 || supports.overhang_angle_deg >= 89.0)
+    {
         return Err(Error::InvalidModel(
             "support overhang angle must be between 1 and 89 degrees".into(),
+        ));
+    }
+    if !(0.0..=100.0).contains(&supports.support_density_percent) {
+        return Err(Error::InvalidModel(
+            "support density must be between 0 and 100 percent".into(),
+        ));
+    }
+    if supports.minimum_support_spacing_mm > supports.maximum_support_spacing_mm {
+        return Err(Error::InvalidModel(
+            "minimum support spacing must not exceed maximum support spacing".into(),
+        ));
+    }
+    let routing_angles = if supports.workshop.is_some() {
+        0.0..90.0
+    } else {
+        1.0..89.0
+    };
+    if !(1.0..89.0).contains(&supports.tip_angle_deg)
+        || !routing_angles.contains(&supports.branch_angle_deg)
+        || !routing_angles.contains(&supports.bracing_angle_deg)
+        || !(0.0..89.0).contains(&supports.pillar_angle_deg)
+    {
+        return Err(Error::InvalidModel(
+            "support tip/branch/bracing/pillar angles are outside their valid range".into(),
+        ));
+    }
+    if supports.branch_diameter_mm < supports.tip_diameter_mm
+        || supports.branch_diameter_mm > supports.branch_max_trunk_diameter_mm
+    {
+        return Err(Error::InvalidModel(
+            "branch diameter must satisfy contact <= branch <= maximum trunk".into(),
+        ));
+    }
+    if supports.raft_edge_bevel_mm > supports.platform_thickness_mm {
+        return Err(Error::InvalidModel(
+            "raft edge bevel must not exceed raft thickness".into(),
         ));
     }
     if supports.tip_diameter_mm > supports.trunk_diameter_mm
@@ -1081,6 +2501,9 @@ mod scene_tests {
     fn object(path: PathBuf, source_type: SceneObjectType) -> SceneObjectConfig {
         SceneObjectConfig {
             input: path,
+            workshop_node: None,
+            workshop_supports: None,
+            support_rotation_z_deg: None,
             source_type,
             visible: true,
             transform: Transform::default(),
@@ -1089,6 +2512,162 @@ mod scene_tests {
                 auto_mirror_front_layers: false,
                 ..pcb::PcbObjectConfig::default()
             },
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the supplied BOSCH 3MF"]
+    fn bosch_3mf_slices_with_automatic_workshop_supports() {
+        let config = SlicerConfig {
+            supports: SupportConfig::named_preset("heavy").unwrap(),
+            ..Default::default()
+        };
+        let scene = prepare_scene(&fixture("BOSCH_12V_BATTERY_CHRG_5.3mf"), &config).unwrap();
+        assert_eq!(scene.layers.len(), 1372);
+        assert!(scene.support_count > 0);
+    }
+
+    #[test]
+    fn support_platform_clearance_lifts_the_model_above_the_raft() {
+        let supports = SupportConfig::medium();
+        let effective = supports.with_workshop_parameters();
+        let floor = required_support_model_minimum_z(&supports, 0.05);
+        let contact_clearance = (effective.tip_diameter_mm * 0.5).max(0.3);
+        let trunk_collision_radius =
+            effective.branch_max_trunk_diameter_mm * 0.5 + contact_clearance;
+        let expected_clearance = effective.base_height_mm
+            + effective.trunk_diameter_mm
+            + effective.tip_height_mm.max(trunk_collision_radius)
+            + 0.05;
+        assert!((floor - (effective.platform_thickness_mm + expected_clearance)).abs() < 1.0e-9);
+        assert!(floor > effective.platform_thickness_mm);
+    }
+
+    #[test]
+    fn zero_z_selects_auto_lift_but_positive_z_is_fixed() {
+        let supports = SupportConfig::medium();
+        let automatic = Transform::default();
+        let expected = required_support_model_minimum_z(&supports, 0.05);
+        assert!((support_model_lift(&supports, 0.05, &automatic, 0.0) - expected).abs() < 1.0e-9);
+
+        let explicit = Transform {
+            translation_mm: [0.0, 0.0, 0.5],
+            ..Transform::default()
+        };
+        assert_eq!(support_model_lift(&supports, 0.05, &explicit, 0.5), 0.0);
+    }
+
+    #[test]
+    fn support_parameters_survive_json_c_abi_and_presets() {
+        for name in ["none", "light", "medium", "heavy"] {
+            let mut config = SlicerConfig::default();
+            config.supports = SupportConfig::named_preset(name).unwrap();
+            config.supports.distribution = SupportDistribution::Random;
+            config.supports.distribution_seed = 12345;
+            config.supports.penetration_mm = -0.5;
+            validate_config(&config).unwrap();
+            // JSON is the lossless contract used by the viewer and retains
+            // every independent TreeSupportLib field.
+            let json = serde_json::to_vec(&config).unwrap();
+            let restored: SlicerConfig = serde_json::from_slice(&json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&config.supports).unwrap(),
+                serde_json::to_value(&restored.supports).unwrap(),
+                "{name}"
+            );
+
+            // The stable, fixed-layout C struct is the explicitly supported
+            // legacy subset. It must round-trip those fields without a hidden
+            // Medium Workshop block overriding them.
+            config.supports.workshop = None;
+            let raw = ffi::AnycubicSlicerConfig::from(&config);
+            let restored = SlicerConfig::from(raw);
+            assert_eq!(
+                serde_json::to_value(config.supports).unwrap(),
+                serde_json::to_value(restored.supports).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_and_working_scene_overrides_are_preserved_in_presets() {
+        let medium = SupportConfig::named_preset("medium")
+            .unwrap()
+            .workshop
+            .unwrap();
+        assert_eq!(medium.critical_angle_deg, 45.0);
+        assert_eq!(medium.trunk_bottom_width_mm, 2.2);
+        assert_eq!(medium.min_contact_width_mm, 0.2);
+        assert_eq!(medium.base_plate_height_mm, 0.5);
+        assert_eq!(medium.base_plate_type, WorkshopBasePlateType::ConvexHull);
+
+        let heavy = SupportConfig::named_preset("heavy")
+            .unwrap()
+            .workshop
+            .unwrap();
+        assert_eq!(heavy.critical_angle_deg, 50.0);
+        assert_eq!(heavy.top_contact_width_mm, 0.55);
+        assert_eq!(heavy.trunk_bottom_width_mm, 2.2);
+        assert_eq!(heavy.min_contact_width_mm, 0.35);
+        assert_eq!(heavy.base_plate_height_mm, 0.8);
+
+        let serialized = serde_json::to_value(heavy).unwrap();
+        assert_eq!(serialized["shpTrunkBottWidth"], 2.2);
+        assert_eq!(serialized["minSupportUpLinkUpWidth"], 0.35);
+        assert_eq!(serialized["reinforceHeight"], 2.0);
+        assert!(serialized.get("reinforceRadius").is_none());
+    }
+
+    #[test]
+    fn pwsz_stores_exact_prepared_support_layer_segments() {
+        let mut config = SlicerConfig::default();
+        config.supports = SupportConfig::named_preset("medium").unwrap();
+        config.print.layer_height_mm = 0.2;
+        for structure in [SupportStructure::Straight, SupportStructure::Branch] {
+            config.supports.support_structure = structure;
+            for shape in [
+                SupportShape::Cylinder,
+                SupportShape::Tapered,
+                SupportShape::Square,
+            ] {
+                config.supports.shape = shape;
+                let input = fixture("test.stl");
+                let scene = prepare_scene(&input, &config).unwrap();
+                assert!(scene.support_count > 0);
+                // This layer is below the lifted model: only support geometry.
+                let layer = scene
+                    .layers
+                    .iter()
+                    .find(|l| l.z > 2.0 && l.z < scene.model.bounds().0.z && !l.segments.is_empty())
+                    .expect("support cross section below model");
+                let output = std::env::temp_dir().join(format!(
+                    "anycubic-support-roundtrip-{}.pwsz",
+                    uuid::Uuid::new_v4()
+                ));
+                writer::write_pwsz(
+                    &output,
+                    &input,
+                    &scene.config,
+                    &scene.model,
+                    &scene.supports,
+                    &scene.layers,
+                    scene.volume_mm3,
+                )
+                .unwrap();
+                let mut archive = crate::pwsz::PwszArchive::open(&output).unwrap();
+                let archived = archive.read_layer(layer.index).unwrap().segments().unwrap();
+                assert_eq!(archived.len(), layer.segments.len());
+                for (actual, expected) in archived.iter().zip(&layer.segments) {
+                    assert_eq!(
+                        actual.start,
+                        [expected.start.x as f32, expected.start.y as f32]
+                    );
+                    assert_eq!(actual.end, [expected.end.x as f32, expected.end.y as f32]);
+                    assert_eq!(actual.direction, expected.direction);
+                }
+                drop(archive);
+                std::fs::remove_file(output).unwrap();
+            }
         }
     }
 
@@ -1169,6 +2748,62 @@ mod scene_tests {
             (drill.bounds[1] + drill.bounds[4]) * 0.5,
         ];
         assert!(drill_center[0].abs() > 1.0e-3 || drill_center[1].abs() > 1.0e-3);
+    }
+
+    #[cfg(anycubic_librsvg)]
+    #[test]
+    fn svg_uses_visible_artwork_as_its_transform_pivot() {
+        let mut svg = object(fixture("test.svg"), SceneObjectType::Svg);
+        svg.transform.translation_mm = [10.0, -5.0, 0.0];
+        svg.transform.scale = [0.5, 0.5, 1.0];
+        let scene = prepare_project(&SceneProject {
+            config: SlicerConfig::default(),
+            objects: vec![svg],
+        })
+        .unwrap();
+        let center = [
+            (scene.bounds[0] + scene.bounds[3]) * 0.5,
+            (scene.bounds[1] + scene.bounds[4]) * 0.5,
+        ];
+        assert!(
+            (center[0] - 10.0).abs() < 0.03,
+            "unexpected X pivot: {center:?}"
+        );
+        assert!(
+            (center[1] + 5.0).abs() < 0.03,
+            "unexpected Y pivot: {center:?}"
+        );
+    }
+
+    #[cfg(anycubic_librsvg)]
+    #[test]
+    fn svg_does_not_change_the_kicad_coordinate_frame() {
+        let project = SceneProject {
+            config: SlicerConfig::default(),
+            objects: vec![
+                object(fixture("test.svg"), SceneObjectType::Svg),
+                object(fixture("test1.gbr"), SceneObjectType::Gerber),
+                object(fixture("test2.drl"), SceneObjectType::Drill),
+            ],
+        };
+        let scene = prepare_project(&project).unwrap();
+        assert!(scene.bounds[0] >= -project.config.machine.build_volume_mm[0] * 0.5);
+        assert!(scene.bounds[3] <= project.config.machine.build_volume_mm[0] * 0.5);
+        assert!(scene.bounds[1] >= -project.config.machine.build_volume_mm[1] * 0.5);
+        assert!(scene.bounds[4] <= project.config.machine.build_volume_mm[1] * 0.5);
+
+        let mixed_gerber = prepare_project_filtered(&project, Some(1)).unwrap();
+        let pcb_only = SceneProject {
+            config: project.config.clone(),
+            objects: project.objects[1..].to_vec(),
+        };
+        let pcb_only_gerber = prepare_project_filtered(&pcb_only, Some(0)).unwrap();
+        for (mixed, pcb_only) in mixed_gerber.bounds.into_iter().zip(pcb_only_gerber.bounds) {
+            assert!(
+                (mixed - pcb_only).abs() < 0.03,
+                "SVG displaced Gerber preview: {mixed} != {pcb_only}"
+            );
+        }
     }
 
     #[test]

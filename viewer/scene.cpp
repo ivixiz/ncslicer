@@ -5,6 +5,7 @@
 #include <QFileInfo>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 bool supportedModel(const QString &path) {
@@ -26,8 +27,12 @@ bool supportedDrill(const QString &path) {
     return extension == "drl" || extension == "xln" || extension == "exc";
 }
 
+bool supportedSvg(const QString &path) {
+    return QFileInfo(path).suffix().compare("svg", Qt::CaseInsensitive) == 0;
+}
+
 bool supportedArtwork(const QString &path) {
-    return supportedGerber(path) || supportedDrill(path);
+    return supportedGerber(path) || supportedDrill(path) || supportedSvg(path);
 }
 
 static bool readVec3(QDataStream &stream, QVector3D &result) {
@@ -64,7 +69,7 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
     float build_x, build_y, build_z;
     stream >> version >> build_x >> build_y >> build_z;
     stream >> model_count >> support_count >> layer_count;
-    if (version != 1 || model_count > 20'000'000 || support_count > 20'000'000 ||
+    if ((version != 1 && version != 2) || model_count > 20'000'000 || support_count > 20'000'000 ||
         layer_count > 100'000) {
         error = "Unsupported or unreasonable viewer scene header";
         return false;
@@ -77,11 +82,17 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
                       std::numeric_limits<float>::max());
     QVector3D maximum = -minimum;
     bool has_point = false;
-    auto readTriangles = [&](quint32 count, QVector<float> &vertices) {
+    auto readTriangles = [&](quint32 count, QVector<float> &vertices, bool index_model) {
+        constexpr int block_triangles = 256;
+        const bool has_normals = index_model && version == 2;
+        QVector3D block_minimum, block_maximum;
         for (quint32 index = 0; index < count; ++index) {
             QVector3D points[3];
-            for (QVector3D &point : points) {
-                if (!readVec3(stream, point))
+            QVector3D normals[3];
+            bool first_in_block = index % block_triangles == 0;
+            for (int i = 0; i < 3; ++i) {
+                auto &point = points[i];
+                if (!readVec3(stream, point) || (has_normals && !readVec3(stream, normals[i])))
                     return false;
                 has_point = true;
                 minimum.setX(std::min(minimum.x(), point.x()));
@@ -90,13 +101,37 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
                 maximum.setX(std::max(maximum.x(), point.x()));
                 maximum.setY(std::max(maximum.y(), point.y()));
                 maximum.setZ(std::max(maximum.z(), point.z()));
+                if (index_model) {
+                    if (first_in_block) {
+                        block_minimum = block_maximum = point;
+                        first_in_block = false;
+                    } else {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            block_minimum[axis] = std::min(block_minimum[axis], point[axis]);
+                            block_maximum[axis] = std::max(block_maximum[axis], point[axis]);
+                        }
+                    }
+                }
             }
-            appendTriangle(vertices, points);
+            if (has_normals) {
+                for (int i = 0; i < 3; ++i) {
+                    const auto &p = points[i];
+                    const auto &n = normals[i];
+                    vertices << p.x() << p.y() << p.z() << n.x() << n.y() << n.z();
+                }
+            } else {
+                appendTriangle(vertices, points);
+            }
+            if (index_model && ((index + 1) % block_triangles == 0 || index + 1 == count)) {
+                const int first = int(index) / block_triangles * block_triangles;
+                scene.model_bounds_blocks.append(
+                    {first * 3, (int(index) - first + 1) * 3, block_minimum, block_maximum});
+            }
         }
         return true;
     };
-    if (!readTriangles(model_count, scene.model_vertices) ||
-        !readTriangles(support_count, scene.support_vertices)) {
+    if (!readTriangles(model_count, scene.model_vertices, true) ||
+        !readTriangles(support_count, scene.support_vertices, false)) {
         error = "Viewer scene ended inside a triangle array";
         return false;
     }
@@ -151,6 +186,78 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
         scene.maximum = maximum;
     }
     return true;
+}
+
+QMatrix4x4 SceneObject::manualSupportTransform() const {
+    if (rotate.z() == support_rotation_z)
+        return {};
+    SceneObject reference = *this;
+    reference.rotate.setZ(support_rotation_z);
+    reference.updateModelTransform();
+    return supportPlacementTransform(
+        {reference.display_transform(0, 3), reference.display_transform(1, 3)},
+        support_rotation_z);
+}
+
+void SceneObject::updateModelTransform() {
+    if (visual.model_vertices.isEmpty())
+        return;
+
+    // QMatrix4x4 post-multiplies. Rust applies signed scale, then X/Y/Z
+    // rotations, then centres the transformed XY bounds and grounds Z.
+    QMatrix4x4 linear;
+    linear.rotate(rotate.z(), 0, 0, 1);
+    linear.rotate(rotate.y(), 0, 1, 0);
+    linear.rotate(rotate.x(), 1, 0, 0);
+    linear.scale(mirror_x ? -scale.x() : scale.x(),
+                 mirror_y ? -scale.y() : scale.y(),
+                 mirror_z ? -scale.z() : scale.z());
+    if (!model_linear_transform || *model_linear_transform != linear) {
+        const QMatrix4x4 &matrix = linear;
+        const float *vertices = visual.model_vertices.constData();
+        model_linear_minimum = model_linear_maximum =
+            matrix.mapVector({vertices[0], vertices[1], vertices[2]});
+        for (const auto &block : visual.model_bounds_blocks) {
+            // A transformed block AABB can rule out all its vertices as
+            // extrema. The remaining vertices give exact bounds for this
+            // orientation, including non-rectangular and asymmetric parts.
+            int active = 0;
+            for (int axis = 0; axis < 3; ++axis) {
+                double low = 0.0, high = 0.0;
+                for (int input = 0; input < 3; ++input) {
+                    const double a = double(matrix(axis, input)) * block.minimum[input];
+                    const double b = double(matrix(axis, input)) * block.maximum[input];
+                    low += std::min(a, b);
+                    high += std::max(a, b);
+                }
+                // Allow for the float multiply-adds in QMatrix4x4.
+                const double epsilon = 1.0e-6 * std::max({1.0, std::abs(low), std::abs(high)});
+                if (low - epsilon < model_linear_minimum[axis] ||
+                    high + epsilon > model_linear_maximum[axis])
+                    active |= 1 << axis;
+            }
+            if (!active)
+                continue;
+            for (int i = block.first; i < block.first + block.count; ++i) {
+                const float *p = vertices + qsizetype(i) * 6;
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (!(active & (1 << axis)))
+                        continue;
+                    const float value = matrix(axis, 0) * p[0] + matrix(axis, 1) * p[1]
+                                        + matrix(axis, 2) * p[2];
+                    model_linear_minimum[axis] = std::min(model_linear_minimum[axis], value);
+                    model_linear_maximum[axis] = std::max(model_linear_maximum[axis], value);
+                }
+            }
+        }
+        model_linear_transform = linear;
+    }
+    const QVector3D centre = (model_linear_minimum + model_linear_maximum) * 0.5f;
+    const QVector3D translation = move - QVector3D(centre.x(), centre.y(), model_linear_minimum.z());
+    display_transform = linear;
+    display_transform.setColumn(3, QVector4D(translation, 1.0f));
+    visual.minimum = model_linear_minimum + translation;
+    visual.maximum = model_linear_maximum + translation;
 }
 
 QString number(double value) { return QString::number(value, 'g', 15); }

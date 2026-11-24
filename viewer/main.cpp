@@ -28,7 +28,8 @@ int main(int argc, char *argv[]) {
         ":/icons/scale.png",  ":/icons/move.png",   ":/icons/pause.png",
         ":/icons/status.png", ":/icons/resume.png", ":/icons/run.png",
         ":/icons/slice.png",  ":/icons/fit.png",    ":/icons/import.png",
-        ":/icons/rotate.png", ":/icons/layout.png",
+        ":/icons/rotate.png", ":/icons/layout.png", ":/icons/recent.png",
+        ":/icons/save.png", ":/icons/zoomBox.png",
     };
     for (const QString &path : required_icons) {
         if (QPixmap(path).isNull()) {
@@ -40,7 +41,9 @@ int main(int argc, char *argv[]) {
     const QStringList arguments = application.arguments();
     bool smoke_import = false;
     bool smoke_history = false;
+    bool smoke_navigation = false;
     bool smoke_support_preview = false;
+    bool smoke_pwsz_workflow = false;
     for (int index = 1; index < arguments.size(); ++index) {
         if (arguments[index] == "--smoke-import") {
             smoke_import = true;
@@ -51,9 +54,19 @@ int main(int argc, char *argv[]) {
             smoke_history = true;
             continue;
         }
-        if (arguments[index] == "--smoke-support-preview") {
+        if (arguments[index] == "--smoke-navigation") {
+            smoke_import = true;
+            smoke_navigation = true;
+            continue;
+        }
+        if (arguments[index] == "--smoke-support-preview" || arguments[index] == "--smoke-live") {
             smoke_import = true;
             smoke_support_preview = true;
+            continue;
+        }
+        if (arguments[index] == "--smoke-pwsz-workflow") {
+            smoke_import = true;
+            smoke_pwsz_workflow = true;
             continue;
         }
         initial_files.append(QFileInfo(arguments[index]).absoluteFilePath());
@@ -61,15 +74,23 @@ int main(int argc, char *argv[]) {
     MainWindow window(initial_files, nullptr, smoke_import);
     if (smoke_import) {
         const auto expected = static_cast<std::size_t>(initial_files.size());
-        if (window.importedObjectCount() != expected) {
+        if (window.importedSourceCount() != expected) {
             qCritical().noquote()
-                << QString("Import smoke test failed: imported %1 of %2 object(s).")
-                       .arg(window.importedObjectCount())
+                << QString("Import smoke test failed: imported %1 of %2 file(s).")
+                       .arg(window.importedSourceCount())
                        .arg(expected);
             return 2;
         }
         qInfo().noquote()
-            << QString("Import smoke test passed: %1 object(s).").arg(expected);
+            << QString("Import smoke test passed: %1 file(s), %2 object(s).")
+                   .arg(expected).arg(window.importedObjectCount());
+        if (smoke_navigation) {
+            QString error;
+            if (!window.runNavigationSmokeTest(error)) {
+                qCritical().noquote() << "Navigation smoke test failed:" << error;
+                return 7;
+            }
+        }
         if (smoke_history) {
             QString error;
             if (!window.runHistorySmokeTest(error)) {
@@ -81,11 +102,20 @@ int main(int argc, char *argv[]) {
         if (smoke_support_preview) {
             QString error;
             if (!window.runSupportPreviewSmokeTest(error)) {
-                qCritical().noquote() << "Support preview smoke test failed:" << error;
+                qCritical().noquote() << "Live supports smoke test failed:" << error;
                 return 5;
             }
             qInfo().noquote()
-                << "Support preview smoke test passed: show, live redraw, and hide.";
+                << "Live supports smoke test passed: background calculation, cache, edit coalescing, UI events.";
+        }
+        if (smoke_pwsz_workflow) {
+            QString error;
+            if (!window.runPwszWorkflowSmokeTest(error)) {
+                qCritical().noquote() << "PWSZ workflow smoke test failed:" << error;
+                return 6;
+            }
+            qInfo().noquote()
+                << "PWSZ workflow smoke test passed: drop acceptance and Run/Slice target.";
         }
         return 0;
     }

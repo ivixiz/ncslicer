@@ -242,12 +242,23 @@ pub struct CloudProject {
     pub name: Option<String>,
     pub progress_percent: Option<u64>,
     pub print_status: Option<u64>,
+    pub pause: Option<u64>,
     pub status: Option<u64>,
     pub create_time: Option<u64>,
     pub start_time: Option<u64>,
     pub end_time: Option<u64>,
     pub fail_reason: Option<String>,
     pub error_code: Option<u64>,
+}
+
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CloudPrintSession {
+    Unknown,
+    Idle,
+    Active { project_id: u64 },
+    Printing { project_id: u64 },
+    Paused { project_id: u64 },
 }
 
 /// A Cloud command was accepted for delivery to the printer.  Acceptance is
@@ -262,6 +273,56 @@ pub struct CloudOrderAck {
 pub struct CloudProjectOrderAck {
     pub project_id: u64,
     pub message_id: String,
+}
+
+/// Editable print-start functions encoded by Photon Workshop in
+/// `data.task_settings`. The field names and integer values are preserved in
+/// the generated Cloud request; unsupported/non-editable printer checks are
+/// deliberately not represented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudPrintSettings {
+    pub intelligent_release: bool,
+    pub light_off_compensation: bool,
+    pub smart_speed: bool,
+    pub automatic_top_up: bool,
+    pub failure_detection: bool,
+    pub resin_preheating: bool,
+    pub automatic_resin_feed: bool,
+    /// Zero disables stirring; Workshop reports a supported range of 1–60.
+    pub stirring_minutes: u8,
+    pub camera_timelapse: bool,
+    pub ai_detection: bool,
+    pub platform_offset_compensation: bool,
+}
+
+impl CloudPrintSettings {
+    pub const fn all_disabled() -> Self {
+        Self {
+            intelligent_release: false,
+            light_off_compensation: false,
+            smart_speed: false,
+            automatic_top_up: false,
+            failure_detection: false,
+            resin_preheating: false,
+            automatic_resin_feed: false,
+            stirring_minutes: 0,
+            camera_timelapse: false,
+            ai_detection: false,
+            platform_offset_compensation: false,
+        }
+    }
+}
+
+impl Default for CloudPrintSettings {
+    fn default() -> Self {
+        // The M7 Pro manual states failure detection and off compensation are
+        // enabled by default; intelligent release is disabled by default.
+        Self {
+            failure_detection: true,
+            light_off_compensation: true,
+            ..Self::all_disabled()
+        }
+    }
 }
 
 impl CloudPrinter {
@@ -484,6 +545,22 @@ impl CloudClient {
         self.list_projects_with_token(&token, limit).await
     }
 
+    /// Read the print controls available for one selected Cloud printer.
+    pub async fn printer_print_session(&self, printer_id: u64) -> Result<CloudPrintSession> {
+        let token = self.api_token().await?;
+        let printers = self.list_at_path("/work/printer/getPrinters", &token).await?;
+        let id = printer_id.to_string();
+        let Some(printer) = printers.iter().find(|printer| printer.id.as_deref() == Some(&id))
+        else {
+            return Ok(CloudPrintSession::Unknown);
+        };
+        if printer.device_status != Some(1) {
+            return Ok(CloudPrintSession::Unknown);
+        }
+        let projects = self.list_projects_with_token(&token, 50).await?;
+        print_session(printer, &projects, printer_id)
+    }
+
     async fn list_projects_with_token(&self, token: &str, limit: u64) -> Result<Vec<CloudProject>> {
         let page = "1";
         let limit = limit.to_string();
@@ -515,13 +592,26 @@ impl CloudClient {
         printer_id: u64,
         cloud_file_id: u64,
     ) -> Result<CloudOrderAck> {
+        self.start_cloud_print_with_settings(
+            printer_id,
+            cloud_file_id,
+            CloudPrintSettings::default(),
+        )
+        .await
+    }
+
+    /// Start a Cloud file with the same editable print-function flags exposed
+    /// by Photon Workshop's remote-print dialog.
+    pub async fn start_cloud_print_with_settings(
+        &self,
+        printer_id: u64,
+        cloud_file_id: u64,
+        settings: CloudPrintSettings,
+    ) -> Result<CloudOrderAck> {
         self.start_cloud_file_with_settings(
             printer_id,
             cloud_file_id,
-            json!({
-                "ai_detect": 0,
-                "camera_timelapse": 0,
-            }),
+            workshop_print_task_settings(settings)?,
             false,
         )
         .await
@@ -1073,6 +1163,8 @@ impl CloudProject {
             name: field_as_string(value, &["gcode_name", "name", "post_title"]),
             progress_percent: field_as_u64(value, &["progress"]),
             print_status: field_as_u64(value, &["print_status"]),
+            pause: field_as_u64(value, &["pause"])
+                .or_else(|| value.get("pause")?.as_bool().map(u64::from)),
             status: field_as_u64(value, &["status"]),
             create_time: field_as_u64(value, &["create_time"]),
             start_time: field_as_u64(value, &["start_time"]),
@@ -1229,17 +1321,32 @@ fn pcb_print_task_settings() -> Value {
     // order_id=1 request for the target M7 Pro. The persistent printer-status
     // response marks these as editable; levelling/resin/residual are omitted
     // because that same response marks them editable=0.
-    json!({
-        "autoTop": 0,
-        "dynamicRelease": 0,
-        "failDetection": 0,
-        "offLightCompensation": 0,
-        "resinAutoLoad": 0,
-        "resinHeat": 0,
+    workshop_print_task_settings(CloudPrintSettings::all_disabled())
+        .expect("the disabled Workshop settings are valid")
+}
+
+fn workshop_print_task_settings(settings: CloudPrintSettings) -> Result<Value> {
+    if settings.stirring_minutes > 60 {
+        return Err(Error::Protocol(
+            "Workshop resin stirring time must be between 1 and 60 minutes, or zero to disable",
+        ));
+    }
+    let flag = |enabled: bool| u8::from(enabled);
+    Ok(json!({
+        "autoTop": flag(settings.automatic_top_up),
+        "dynamicRelease": flag(settings.intelligent_release),
+        "failDetection": flag(settings.failure_detection),
+        "offLightCompensation": flag(settings.light_off_compensation),
+        "platformOffsetComp": flag(settings.platform_offset_compensation),
+        "smartSpeed": flag(settings.smart_speed),
+        "resinAutoLoad": flag(settings.automatic_resin_feed),
+        "resinHeat": flag(settings.resin_preheating),
+        "camera_timelapse": flag(settings.camera_timelapse),
+        "ai_detect": flag(settings.ai_detection),
         "stir_settings": {
-            "stirTime": 0,
+            "stirTime": settings.stirring_minutes,
         },
-    })
+    }))
 }
 
 fn project_control_payload(order_id: u64, printer_id: u64, project_id: u64) -> Value {
@@ -1272,7 +1379,33 @@ fn exposure_control_payload(
     })
 }
 
+fn print_session(
+    printer: &CloudPrinter,
+    projects: &[CloudProject],
+    printer_id: u64,
+) -> Result<CloudPrintSession> {
+    let Some(project) = active_project(projects, printer_id)? else {
+        return Ok(if printer.is_printing == Some(1) {
+            CloudPrintSession::Idle
+        } else {
+            CloudPrintSession::Unknown
+        });
+    };
+    let project_id = project.id;
+    // Cloud project `pause` is a separate flag from `print_status`.
+    match project.pause {
+        Some(0) if project.print_status == Some(1) => Ok(CloudPrintSession::Printing { project_id }),
+        Some(1..) => Ok(CloudPrintSession::Paused { project_id }),
+        _ => Ok(CloudPrintSession::Active { project_id }),
+    }
+}
+
 fn single_active_project(projects: &[CloudProject], printer_id: u64) -> Result<&CloudProject> {
+    active_project(projects, printer_id)?
+        .ok_or(Error::Protocol("printer has no active Cloud project"))
+}
+
+fn active_project(projects: &[CloudProject], printer_id: u64) -> Result<Option<&CloudProject>> {
     let mut candidates = Vec::new();
     let mut unknown_non_terminal = false;
 
@@ -1298,8 +1431,8 @@ fn single_active_project(projects: &[CloudProject], printer_id: u64) -> Result<&
         ));
     }
     match candidates.as_slice() {
-        [project] => Ok(*project),
-        [] => Err(Error::Protocol("printer has no active Cloud project")),
+        [project] => Ok(Some(*project)),
+        [] => Ok(None),
         _ => Err(Error::Protocol(
             "refusing automatic control: printer has multiple active Cloud projects",
         )),
@@ -1465,8 +1598,12 @@ mod tests {
                 "dynamicRelease": 0,
                 "failDetection": 0,
                 "offLightCompensation": 0,
+                "platformOffsetComp": 0,
+                "smartSpeed": 0,
                 "resinAutoLoad": 0,
                 "resinHeat": 0,
+                "camera_timelapse": 0,
+                "ai_detect": 0,
                 "stir_settings": {"stirTime": 0}
             })
         );
@@ -1474,6 +1611,30 @@ mod tests {
         assert_eq!(payload["data"]["task_settings"]["resinAutoLoad"], 0);
         assert!(payload["data"]["task_settings"].get("levelling").is_none());
         assert!(payload["data"]["task_settings"].get("residual").is_none());
+    }
+
+    #[test]
+    fn workshop_print_settings_keep_confirmed_wire_names_and_defaults() {
+        let settings = workshop_print_task_settings(CloudPrintSettings::default()).unwrap();
+        assert_eq!(settings["failDetection"], 1);
+        assert_eq!(settings["offLightCompensation"], 1);
+        assert_eq!(settings["dynamicRelease"], 0);
+        assert_eq!(settings["resinHeat"], 0);
+        assert_eq!(settings["resinAutoLoad"], 0);
+        assert_eq!(settings["stir_settings"]["stirTime"], 0);
+
+        let selected = workshop_print_task_settings(CloudPrintSettings {
+            intelligent_release: true,
+            resin_preheating: true,
+            automatic_resin_feed: true,
+            stirring_minutes: 3,
+            ..CloudPrintSettings::default()
+        })
+        .unwrap();
+        assert_eq!(selected["dynamicRelease"], 1);
+        assert_eq!(selected["resinHeat"], 1);
+        assert_eq!(selected["resinAutoLoad"], 1);
+        assert_eq!(selected["stir_settings"]["stirTime"], 3);
     }
 
     #[test]
@@ -1500,6 +1661,32 @@ mod tests {
                 "settings": null
             })
         );
+    }
+
+    #[test]
+    fn print_session_uses_the_selected_projects_pause_flag() {
+        let printer = CloudPrinter::from_response(json!({"is_printing": 1}));
+        let project = |id, printer_id, status, pause| {
+            CloudProject::from_response(&json!({
+                "id": id, "printer_id": printer_id, "print_status": status, "pause": pause,
+            }))
+            .unwrap()
+        };
+        let other_printer = project(4, 8, 1, json!(true));
+        let terminal = project(5, 7, 3, json!(true));
+        let mut projects = vec![other_printer, terminal];
+        assert_eq!(print_session(&printer, &projects, 7).unwrap(), CloudPrintSession::Idle);
+        for (pause, expected) in [
+            (json!("0"), CloudPrintSession::Printing { project_id: 6 }),
+            (json!(true), CloudPrintSession::Paused { project_id: 6 }),
+            (Value::Null, CloudPrintSession::Active { project_id: 6 }),
+        ] {
+            projects.push(project(6, 7, 1, pause));
+            assert_eq!(print_session(&printer, &projects, 7).unwrap(), expected);
+            projects.pop();
+        }
+        let busy = CloudPrinter::from_response(json!({"is_printing": 2}));
+        assert_eq!(print_session(&busy, &projects, 7).unwrap(), CloudPrintSession::Unknown);
     }
 
     #[test]

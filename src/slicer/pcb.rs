@@ -9,7 +9,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     f64::consts::PI,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+#[cfg(anycubic_librsvg)]
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,9 +164,27 @@ struct Point {
 
 #[derive(Debug, Clone)]
 enum Shape {
-    Circle { center: Point, diameter: f64 },
-    Stroke { points: Vec<Point>, width: f64 },
+    Circle {
+        center: Point,
+        diameter: f64,
+    },
+    Stroke {
+        points: Vec<Point>,
+        width: f64,
+    },
     Polygon(Vec<Point>),
+    Bitmap {
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+        // Full SVG viewport, ordered top-left through bottom-left. Sampling
+        // needs it even when the artwork occupies only part of the viewport.
+        corners: [Point; 4],
+        // Bounds of non-white visible pixels in the same order. Transform
+        // pivots and auto-centering must use the visible artwork, matching the
+        // contour bounds used by the GUI's live transform matrix.
+        active_corners: [Point; 4],
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +214,7 @@ impl Shape {
                 bounds
             }),
             Self::Polygon(points) => points_bounds(points),
+            Self::Bitmap { active_corners, .. } => points_bounds(active_corners),
         }
     }
 
@@ -208,6 +231,19 @@ impl Shape {
             Self::Polygon(points) => {
                 Self::Polygon(points.iter().map(|point| transform.point(*point)).collect())
             }
+            Self::Bitmap {
+                width,
+                height,
+                pixels,
+                corners,
+                active_corners,
+            } => Self::Bitmap {
+                width: *width,
+                height: *height,
+                pixels: Arc::clone(pixels),
+                corners: corners.map(|point| transform.point(point)),
+                active_corners: active_corners.map(|point| transform.point(point)),
+            },
         }
     }
 }
@@ -339,6 +375,207 @@ fn operations_bounds(operations: &[Operation]) -> Option<[f64; 4]> {
 
 fn parse_number(text: &str) -> f64 {
     text.trim().parse().unwrap_or(0.0)
+}
+
+#[cfg(anycubic_librsvg)]
+unsafe extern "C" {
+    fn anycubic_svg_dimensions(
+        path: *const c_char,
+        width: *mut c_double,
+        height: *mut c_double,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn anycubic_svg_mask(
+        path: *const c_char,
+        width: u32,
+        height: u32,
+        output: *mut *mut u8,
+        output_length: *mut usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn anycubic_svg_free(data: *mut c_void);
+}
+
+#[cfg(anycubic_librsvg)]
+fn svg_error(buffer: &[c_char]) -> String {
+    // The native wrapper always NUL-terminates this fixed buffer.
+    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(anycubic_librsvg)]
+fn parse_svg(path: &Path, machine: &MachineConfig) -> Result<ParsedArtwork> {
+    let encoded = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| invalid("SVG path contains an embedded NUL byte"))?;
+    let mut width_px = 0.0;
+    let mut height_px = 0.0;
+    let mut error = [0 as c_char; 1024];
+    let status = unsafe {
+        anycubic_svg_dimensions(
+            encoded.as_ptr(),
+            &mut width_px,
+            &mut height_px,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    if status != 0 {
+        return Err(invalid(format!(
+            "cannot read {}: {}",
+            path.display(),
+            svg_error(&error)
+        )));
+    }
+
+    // CSS defines one px as 1/96 inch. Explicit mm/in/pt dimensions are
+    // converted by librsvg to the same CSS pixel basis, so their physical size
+    // survives this conversion. Oversized artwork is fitted once on import so
+    // arbitrary icon/illustration SVGs still enter the plate; the warning makes
+    // that non-unit scale explicit.
+    let mut physical_width = width_px * 25.4 / 96.0;
+    let mut physical_height = height_px * 25.4 / 96.0;
+    let fit = (machine.build_volume_mm[0] / physical_width)
+        .min(machine.build_volume_mm[1] / physical_height)
+        .min(1.0);
+    let mut warnings = Vec::new();
+    if fit < 1.0 {
+        let safe_fit = fit * (1.0 - 1.0e-9);
+        physical_width *= safe_fit;
+        physical_height *= safe_fit;
+        warnings.push(format!(
+            "scaled SVG to {:.6} of its CSS physical size to fit the LCD",
+            safe_fit
+        ));
+    }
+    // M7 Pro pixels are physically rectangular: X and Y have different LCD
+    // samples/mm. Rendering the SVG independently at those two densities
+    // changes the raster viewport aspect ratio and librsvg then fits/letterboxes
+    // the document, making the final mask look horizontally compressed. Use
+    // one isotropic sampling density here; the LCD compositor below performs
+    // the final anisotropic physical-mm -> printer-pixel sampling.
+    let svg_samples_per_mm = (f64::from(machine.resolution[0]) / machine.build_volume_mm[0])
+        .max(f64::from(machine.resolution[1]) / machine.build_volume_mm[1])
+        .min(f64::from(machine.resolution[0]) / physical_width)
+        .min(f64::from(machine.resolution[1]) / physical_height);
+    let render_width = (physical_width * svg_samples_per_mm)
+        .ceil()
+        .clamp(1.0, f64::from(machine.resolution[0])) as u32;
+    let render_height = (physical_height * svg_samples_per_mm)
+        .ceil()
+        .clamp(1.0, f64::from(machine.resolution[1])) as u32;
+    let mut output = std::ptr::null_mut();
+    let mut output_length = 0_usize;
+    error.fill(0);
+    let status = unsafe {
+        anycubic_svg_mask(
+            encoded.as_ptr(),
+            render_width,
+            render_height,
+            &mut output,
+            &mut output_length,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    if status != 0 {
+        return Err(invalid(format!(
+            "cannot rasterize {}: {}",
+            path.display(),
+            svg_error(&error)
+        )));
+    }
+    let expected = usize::try_from(u64::from(render_width) * u64::from(render_height))
+        .map_err(|_| invalid("SVG exposure bitmap is too large"))?;
+    if output.is_null() || output_length != expected {
+        if !output.is_null() {
+            unsafe { anycubic_svg_free(output.cast()) };
+        }
+        return Err(invalid("SVG rasterizer returned an invalid bitmap"));
+    }
+    let pixels: Arc<[u8]> = unsafe { std::slice::from_raw_parts(output, output_length) }
+        .to_vec()
+        .into();
+    unsafe { anycubic_svg_free(output.cast()) };
+    let active_pixels = pixels
+        .iter()
+        .enumerate()
+        .filter(|(_, pixel)| **pixel != 0)
+        .map(|(index, _)| (index as u32 % render_width, index as u32 / render_width))
+        .fold(None, |bounds: Option<[u32; 4]>, (x, y)| {
+            Some(match bounds {
+                None => [x, y, x, y],
+                Some([min_x, min_y, max_x, max_y]) => {
+                    [min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)]
+                }
+            })
+        });
+    let Some([active_min_x, active_min_y, active_max_x, active_max_y]) = active_pixels else {
+        return Err(invalid(format!(
+            "{} contains no non-white visible pixels",
+            path.display()
+        )));
+    };
+    let active_left = f64::from(active_min_x) / f64::from(render_width) * physical_width;
+    let active_right = f64::from(active_max_x + 1) / f64::from(render_width) * physical_width;
+    let active_top = physical_height * (1.0 - f64::from(active_min_y) / f64::from(render_height));
+    let active_bottom =
+        physical_height * (1.0 - f64::from(active_max_y + 1) / f64::from(render_height));
+    Ok(ParsedArtwork {
+        operations: vec![Operation {
+            shape: Shape::Bitmap {
+                width: render_width,
+                height: render_height,
+                pixels,
+                corners: [
+                    Point {
+                        x: 0.0,
+                        y: physical_height,
+                    },
+                    Point {
+                        x: physical_width,
+                        y: physical_height,
+                    },
+                    Point {
+                        x: physical_width,
+                        y: 0.0,
+                    },
+                    Point { x: 0.0, y: 0.0 },
+                ],
+                active_corners: [
+                    Point {
+                        x: active_left,
+                        y: active_top,
+                    },
+                    Point {
+                        x: active_right,
+                        y: active_top,
+                    },
+                    Point {
+                        x: active_right,
+                        y: active_bottom,
+                    },
+                    Point {
+                        x: active_left,
+                        y: active_bottom,
+                    },
+                ],
+            },
+            dark: true,
+        }],
+        negative: false,
+        warnings,
+    })
+}
+
+#[cfg(not(anycubic_librsvg))]
+fn parse_svg(path: &Path, _machine: &MachineConfig) -> Result<ParsedArtwork> {
+    Err(invalid(format!(
+        "{}: SVG support requires librsvg and cairo development libraries when building",
+        path.display()
+    )))
 }
 
 struct MacroExpression<'a> {
@@ -1526,6 +1763,45 @@ fn raster_operation(grid: &mut BitGrid, operation: &Operation) -> Option<PixelRe
                 }
             }
         }
+        Shape::Bitmap {
+            width,
+            height,
+            pixels,
+            corners,
+            ..
+        } => {
+            let origin = corners[0];
+            let horizontal = Point {
+                x: corners[1].x - origin.x,
+                y: corners[1].y - origin.y,
+            };
+            let vertical = Point {
+                x: corners[3].x - origin.x,
+                y: corners[3].y - origin.y,
+            };
+            let determinant = horizontal.x * vertical.y - horizontal.y * vertical.x;
+            if determinant.abs() <= 1.0e-15 {
+                return Some(rect);
+            }
+            for y in rect.min_y..=rect.max_y {
+                for x in rect.min_x..=rect.max_x {
+                    let point = grid.pixel_center(x, y);
+                    let dx = point.x - origin.x;
+                    let dy = point.y - origin.y;
+                    let u = (dx * vertical.y - dy * vertical.x) / determinant;
+                    let v = (horizontal.x * dy - horizontal.y * dx) / determinant;
+                    if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                        let source_x = (u * f64::from(*width)).floor() as u32;
+                        let source_y = (v * f64::from(*height)).floor() as u32;
+                        let source = (u64::from(source_y) * u64::from(*width) + u64::from(source_x))
+                            as usize;
+                        if pixels[source] != 0 {
+                            grid.set(x, y, operation.dark);
+                        }
+                    }
+                }
+            }
+        }
     }
     Some(rect)
 }
@@ -2087,14 +2363,21 @@ fn prepare_scene_artwork_filtered(
         let artwork = match object.source_type {
             SceneObjectType::Gerber => parse_gerber(&object.input)?,
             SceneObjectType::Drill => parse_excellon(&object.input)?,
+            SceneObjectType::Svg => parse_svg(&object.input, &config.machine)?,
             SceneObjectType::Model => {
                 return Err(invalid("mesh object passed to the PCB compositor"));
             }
         };
         parsed.push((*object, artwork));
     }
-    let source_bounds = parsed
+    // Gerber and Excellon files from one PCB deliberately share their native
+    // KiCad coordinate frame. SVG documents do not: their (0,0) belongs to an
+    // unrelated viewport and must be centred independently. Combining SVG and
+    // Gerber source bounds can put both otherwise small objects outside the
+    // LCD as soon as they coexist on the plate.
+    let pcb_source_bounds = parsed
         .iter()
+        .filter(|(object, _)| object.source_type != SceneObjectType::Svg)
         .filter_map(|(_, artwork)| operations_bounds(&artwork.operations))
         .fold(None, |combined: Option<[f64; 4]>, bounds| {
             Some(match combined {
@@ -2106,12 +2389,11 @@ fn prepare_scene_artwork_filtered(
                     current[3].max(bounds[3]),
                 ],
             })
-        })
-        .ok_or_else(|| invalid("PCB scene has no measurable artwork bounds"))?;
-    let source_center = Point {
-        x: (source_bounds[0] + source_bounds[2]) * 0.5,
-        y: (source_bounds[1] + source_bounds[3]) * 0.5,
-    };
+        });
+    let pcb_source_center = pcb_source_bounds.map(|bounds| Point {
+        x: (bounds[0] + bounds[2]) * 0.5,
+        y: (bounds[1] + bounds[3]) * 0.5,
+    });
     let automatic_front_group = parsed.iter().any(|(object, _)| {
         object.source_type == SceneObjectType::Gerber
             && object.pcb.auto_mirror_front_layers
@@ -2149,7 +2431,22 @@ fn prepare_scene_artwork_filtered(
                 object.input.display()
             )));
         }
-        let automatic_mirror = object.pcb.auto_mirror_front_layers && automatic_front_group;
+        let source_center = if object.source_type == SceneObjectType::Svg {
+            let bounds = operations_bounds(&artwork.operations)
+                .ok_or_else(|| invalid(format!("{} is empty", object.input.display())))?;
+            Point {
+                x: (bounds[0] + bounds[2]) * 0.5,
+                y: (bounds[1] + bounds[3]) * 0.5,
+            }
+        } else {
+            pcb_source_center.ok_or_else(|| invalid("PCB scene has no measurable bounds"))?
+        };
+        let automatic_mirror = object.pcb.auto_mirror_front_layers
+            && if object.source_type == SceneObjectType::Svg {
+                filename_suggests_front_mirror(&object.input)
+            } else {
+                automatic_front_group
+            };
         let target_center = if transform.auto_center_xy {
             Point {
                 x: transform.translation_mm[0],
@@ -2185,7 +2482,12 @@ fn prepare_scene_artwork_filtered(
         .enumerate()
         .filter(|(index, _)| object_filter.is_none_or(|filter| filter == *index))
         .map(|(_, value)| value)
-        .filter(|(object, _)| object.source_type == SceneObjectType::Gerber)
+        .filter(|(object, _)| {
+            matches!(
+                object.source_type,
+                SceneObjectType::Gerber | SceneObjectType::Svg
+            )
+        })
     {
         let (artwork, layer_index, automatically_mirrored) = transform_artwork(object, source)?;
         let bounds = operations_bounds(&artwork.operations)
@@ -2650,6 +2952,9 @@ mod tests {
         };
         let gerber_object = SceneObjectConfig {
             input: gerber.clone(),
+            workshop_node: None,
+            workshop_supports: None,
+            support_rotation_z_deg: None,
             source_type: SceneObjectType::Gerber,
             visible: true,
             transform: Transform::default(),
@@ -2658,6 +2963,9 @@ mod tests {
         };
         let drill_object = SceneObjectConfig {
             input: drill.clone(),
+            workshop_node: None,
+            workshop_supports: None,
+            support_rotation_z_deg: None,
             source_type: SceneObjectType::Drill,
             visible: true,
             transform: Transform::default(),
@@ -2682,6 +2990,9 @@ mod tests {
         let config = slicer_config(&legacy);
         let mut normal = SceneObjectConfig {
             input: drill.clone(),
+            workshop_node: None,
+            workshop_supports: None,
+            support_rotation_z_deg: None,
             source_type: SceneObjectType::Drill,
             visible: true,
             transform: Transform::default(),
@@ -2713,6 +3024,34 @@ mod tests {
         assert!(parsed.operations.is_empty());
         assert_eq!(parsed.warnings.len(), 1);
         assert!(parsed.warnings[0].contains("contains no drill coordinates"));
+    }
+
+    #[cfg(anycubic_librsvg)]
+    #[test]
+    fn svg_exposes_colours_but_not_white_or_transparent_pixels() {
+        let svg = fixture(
+            "colour-mask.svg",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="4">
+              <rect width="4" height="4" fill="#ffffff"/>
+              <rect x="4" width="4" height="4" fill="#ff0000"/>
+              <rect x="8" width="4" height="4" fill="#0000ff" fill-opacity="0"/>
+            </svg>"##,
+        );
+        let parsed = parse_svg(&svg, &MachineConfig::photon_mono_m7_pro()).unwrap();
+        std::fs::remove_file(svg).unwrap();
+        let Shape::Bitmap {
+            width,
+            height,
+            pixels,
+            ..
+        } = &parsed.operations[0].shape
+        else {
+            panic!("SVG should produce a bitmap operation");
+        };
+        assert!((f64::from(*width) / f64::from(*height) - 3.0).abs() < 0.02);
+        let exposed = pixels.iter().filter(|pixel| **pixel != 0).count();
+        assert!(exposed > 0);
+        assert!(exposed < pixels.len() / 2);
     }
 
     #[test]

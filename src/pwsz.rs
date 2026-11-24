@@ -5,8 +5,9 @@
 //! not PNG images or LCD-sized bitmaps.
 
 use std::{
+    collections::HashMap,
     fs::File,
-    io::{Read, Seek},
+    io::{BufWriter, Read, Seek, Write},
     path::Path,
 };
 
@@ -73,6 +74,301 @@ impl<R: Read + Seek> PwszArchive<R> {
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PwszViewerReport {
+    pub layer_count: u32,
+    pub contour_count: u64,
+    pub segment_count: u64,
+    pub output_bytes: u64,
+    pub build_volume_mm: [f64; 3],
+    pub layer_height_mm: f64,
+    pub bottom_layers: u32,
+    pub bottom_exposure_s: f64,
+    pub exposure_s: f64,
+    pub lift_height_mm: f64,
+    pub lift_speed_mm_s: f64,
+    pub off_time_s: Option<f64>,
+    pub single_layer_job: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ArchivedPrintSettings {
+    layer_height_mm: Option<f64>,
+    bottom_layers: Option<u32>,
+    bottom_exposure_s: Option<f64>,
+    exposure_s: Option<f64>,
+    lift_height_mm: Option<f64>,
+    lift_speed_mm_s: Option<f64>,
+    off_time_s: Option<f64>,
+}
+
+fn active_resin_settings(machine: &MachineExtern) -> ArchivedPrintSettings {
+    let Some(active_name) = machine.active_resins.first() else {
+        return ArchivedPrintSettings::default();
+    };
+    let Some(parameters) = machine
+        .user_resins
+        .iter()
+        .chain(&machine.factory_resins)
+        .find(|resin| {
+            resin.pointer("/property/name").and_then(Value::as_str) == Some(active_name.as_str())
+        })
+        .and_then(|resin| resin.get("slicepara"))
+    else {
+        return ArchivedPrintSettings::default();
+    };
+    let finite = |name: &str| {
+        parameters
+            .get(name)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    };
+    ArchivedPrintSettings {
+        layer_height_mm: finite("zthick").filter(|value| *value > 0.0),
+        bottom_layers: parameters
+            .get("bott_layers")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        bottom_exposure_s: finite("bott_time").filter(|value| *value >= 0.0),
+        exposure_s: finite("exposure_time").filter(|value| *value >= 0.0),
+        lift_height_mm: finite("zup_height").filter(|value| *value >= 0.0),
+        lift_speed_mm_s: finite("zup_speed").filter(|value| *value > 0.0),
+        off_time_s: finite("off_time").filter(|value| *value >= 0.0),
+    }
+}
+
+pub(crate) fn workshop_print_config(profile: &[u8]) -> Result<crate::slicer::PrintConfig> {
+    let machine: MachineProfile = serde_json::from_slice(profile)?;
+    let stored = active_resin_settings(&machine.machine_extern);
+    let defaults = crate::slicer::PrintConfig::default();
+    Ok(crate::slicer::PrintConfig {
+        layer_height_mm: stored.layer_height_mm.unwrap_or(defaults.layer_height_mm),
+        bottom_layers: stored.bottom_layers.unwrap_or(defaults.bottom_layers),
+        bottom_exposure_s: stored
+            .bottom_exposure_s
+            .unwrap_or(defaults.bottom_exposure_s),
+        exposure_s: stored.exposure_s.unwrap_or(defaults.exposure_s),
+        lift_height_mm: stored.lift_height_mm.unwrap_or(defaults.lift_height_mm),
+        lift_speed_mm_s: stored.lift_speed_mm_s.unwrap_or(defaults.lift_speed_mm_s),
+        off_time_s: stored.off_time_s.unwrap_or(defaults.off_time_s),
+        ..defaults
+    })
+}
+
+/// Converts a sliced PWSZ job into the lightweight ACV scene consumed by the
+/// GUI. PWSZ has no editable source mesh, so the resulting scene contains only
+/// the exact layer contours and the machine build volume.
+pub fn export_viewer_scene(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<PwszViewerReport> {
+    let output = output.as_ref();
+    let mut job = PwszArchive::open(input)?;
+    let machine = job.metadata.machine.clone();
+    let archived_settings = active_resin_settings(&job.metadata.machine_extern);
+    let indices = job.metadata.layer_indices.clone();
+    let parameters = job
+        .metadata
+        .layers
+        .paras
+        .iter()
+        .map(|parameter| (parameter.layer_index, parameter.clone()))
+        .collect::<HashMap<_, _>>();
+    let mut file = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
+    file.write_all(b"ACVSCN1\0")?;
+    write_u32(&mut file, 1)?;
+    for size in [
+        machine.print_xsize,
+        machine.print_ysize,
+        machine.print_zsize,
+    ] {
+        write_f32(&mut file, size as f32)?;
+    }
+    write_u32(&mut file, 0)?; // no model triangles are stored by PWSZ
+    write_u32(&mut file, 0)?; // support contours are already merged into layers
+    write_u32(&mut file, indices.len() as u32)?;
+    let mut contour_count = 0_u64;
+    let mut segment_count = 0_u64;
+    for index in indices {
+        let parameter = parameters.get(&index).ok_or(Error::Protocol(
+            "PWSZ layer image has no matching layer parameters",
+        ))?;
+        let layer = job.read_layer(index)?;
+        let header = layer.header()?;
+        let segments = layer.segments()?;
+        let contours = contours_from_segments(&segments, header.contour_count)?;
+        let z = parameter.layer_minheight + parameter.layer_thickness * 0.5;
+        write_f32(&mut file, z as f32)?;
+        write_u32(&mut file, contours.len() as u32)?;
+        for contour in &contours {
+            write_u32(&mut file, contour.len() as u32)?;
+            for point in contour {
+                write_f32(&mut file, point[0])?;
+                write_f32(&mut file, point[1])?;
+            }
+        }
+        contour_count += contours.len() as u64;
+        segment_count += segments.len() as u64;
+    }
+    file.flush()?;
+    let first = job
+        .metadata
+        .layers
+        .paras
+        .first()
+        .ok_or(Error::Protocol("PWSZ contains no layer parameters"))?;
+    let last = job
+        .metadata
+        .layers
+        .paras
+        .last()
+        .ok_or(Error::Protocol("PWSZ contains no layer parameters"))?;
+    let normal_exposure = last.exposure_time;
+    let bottom_layers = job
+        .metadata
+        .layers
+        .paras
+        .iter()
+        .take_while(|parameter| (parameter.exposure_time - normal_exposure).abs() > f64::EPSILON)
+        .count() as u32;
+    Ok(PwszViewerReport {
+        layer_count: job.metadata.layers.count,
+        contour_count,
+        segment_count,
+        output_bytes: std::fs::metadata(output)?.len(),
+        build_volume_mm: [
+            machine.print_xsize,
+            machine.print_ysize,
+            machine.print_zsize,
+        ],
+        layer_height_mm: archived_settings
+            .layer_height_mm
+            .unwrap_or(first.layer_thickness),
+        bottom_layers: archived_settings.bottom_layers.unwrap_or(bottom_layers),
+        bottom_exposure_s: archived_settings
+            .bottom_exposure_s
+            .unwrap_or(first.exposure_time),
+        exposure_s: archived_settings.exposure_s.unwrap_or(normal_exposure),
+        lift_height_mm: archived_settings
+            .lift_height_mm
+            .unwrap_or_else(|| first.zup_height.unwrap_or(0.0)),
+        lift_speed_mm_s: archived_settings
+            .lift_speed_mm_s
+            .unwrap_or_else(|| first.zup_speed.unwrap_or(0.0)),
+        off_time_s: archived_settings.off_time_s,
+        single_layer_job: job.metadata.layers.count == 1,
+    })
+}
+
+fn coordinate_key(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn point_key(point: [f32; 2]) -> [u32; 2] {
+    [coordinate_key(point[0]), coordinate_key(point[1])]
+}
+
+fn contours_from_segments(
+    segments: &[PwszSegment],
+    expected_contours: u32,
+) -> Result<Vec<Vec<[f32; 2]>>> {
+    if segments
+        .iter()
+        .flat_map(|segment| segment.start.into_iter().chain(segment.end))
+        .any(|value| !value.is_finite())
+    {
+        return Err(Error::Protocol("PWSZ layer contains a non-finite point"));
+    }
+    let directed = segments
+        .iter()
+        .map(|segment| {
+            if segment.direction {
+                (segment.start, segment.end)
+            } else {
+                (segment.end, segment.start)
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut outgoing = HashMap::<[u32; 2], Vec<usize>>::new();
+    for (index, (start, _)) in directed.iter().enumerate() {
+        outgoing.entry(point_key(*start)).or_default().push(index);
+    }
+    let mut used = vec![false; directed.len()];
+    let mut contours = Vec::with_capacity(expected_contours as usize);
+    for first in 0..directed.len() {
+        if used[first] {
+            continue;
+        }
+        let start = directed[first].0;
+        let mut current = start;
+        let mut edge = first;
+        let mut contour = Vec::new();
+        loop {
+            if used[edge] {
+                return Err(Error::Protocol("PWSZ contour reuses a segment"));
+            }
+            used[edge] = true;
+            let (edge_start, edge_end) = directed[edge];
+            if point_key(edge_start) != point_key(current) {
+                return Err(Error::Protocol("PWSZ contour has disconnected segments"));
+            }
+            contour.push(edge_start);
+            current = edge_end;
+            if point_key(current) == point_key(start) {
+                break;
+            }
+            let incoming = [edge_end[0] - edge_start[0], edge_end[1] - edge_start[1]];
+            edge = outgoing
+                .get(&point_key(current))
+                .and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|index| !used[*index])
+                        .max_by(|left, right| {
+                            contour_continuation(incoming, directed[*left])
+                                .total_cmp(&contour_continuation(incoming, directed[*right]))
+                                .then_with(|| right.cmp(left))
+                        })
+                })
+                .ok_or(Error::Protocol("PWSZ contour is not closed"))?;
+            if contour.len() > segments.len() {
+                return Err(Error::Protocol("PWSZ contour traversal did not terminate"));
+            }
+        }
+        if contour.len() < 3 {
+            return Err(Error::Protocol("PWSZ contour has fewer than three points"));
+        }
+        contours.push(contour);
+    }
+    // Workshop sometimes emits two directed contours that touch at one exact
+    // float vertex. The segment stream carries no contour delimiter, so either
+    // pairing at that zero-area junction is geometrically equivalent while it
+    // can change the reconstructed contour count by one. Keep the header count
+    // as an allocation hint and preserve every directed edge instead of
+    // rejecting an otherwise valid Workshop archive.
+    Ok(contours)
+}
+
+fn contour_continuation(incoming: [f32; 2], edge: ([f32; 2], [f32; 2])) -> f32 {
+    let outgoing = [edge.1[0] - edge.0[0], edge.1[1] - edge.0[1]];
+    let denominator = (incoming[0] * incoming[0] + incoming[1] * incoming[1]).sqrt()
+        * (outgoing[0] * outgoing[0] + outgoing[1] * outgoing[1]).sqrt();
+    if denominator == 0.0 {
+        -1.0
+    } else {
+        (incoming[0] * outgoing[0] + incoming[1] * outgoing[1]) / denominator
+    }
+}
+
+fn write_u32(output: &mut impl Write, value: u32) -> std::io::Result<()> {
+    output.write_all(&value.to_le_bytes())
+}
+
+fn write_f32(output: &mut impl Write, value: f32) -> std::io::Result<()> {
+    output.write_all(&value.to_le_bytes())
 }
 
 /// Metadata and index collected from the PWSZ members.
@@ -526,5 +822,35 @@ mod tests {
                 direction: true,
             }]
         );
+    }
+
+    #[test]
+    fn restores_directed_contours_from_y_sorted_layer_segments() {
+        let segments = [
+            PwszSegment {
+                start: [0.0, 0.0],
+                end: [1.0, 0.0],
+                direction: true,
+            },
+            PwszSegment {
+                start: [0.0, 0.0],
+                end: [0.0, 1.0],
+                direction: false,
+            },
+            PwszSegment {
+                start: [1.0, 0.0],
+                end: [1.0, 1.0],
+                direction: true,
+            },
+            PwszSegment {
+                start: [0.0, 1.0],
+                end: [1.0, 1.0],
+                direction: false,
+            },
+        ];
+        let contours = contours_from_segments(&segments, 1).unwrap();
+        assert_eq!(contours.len(), 1);
+        assert_eq!(contours[0].len(), 4);
+        assert_eq!(contours[0][0], [0.0, 0.0]);
     }
 }

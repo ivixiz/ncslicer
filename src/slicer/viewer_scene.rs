@@ -6,7 +6,11 @@ use std::{
 
 use crate::Result;
 
-use super::{SlicerConfig, geometry::LayerSlice, mesh::Mesh};
+use super::{
+    SlicerConfig,
+    geometry::LayerSlice,
+    mesh::{Mesh, Triangle, Vec3},
+};
 
 /// Binary viewer scene v1:
 /// magic[8], version, build volume, triangle/layer counts, model triangles,
@@ -18,24 +22,72 @@ pub(crate) fn write_viewer_scene(
     supports: &Mesh,
     layers: &[LayerSlice],
 ) -> Result<()> {
+    write_viewer_scene_with_support_parts(output, config, model, &supports.triangles, &[], layers)
+}
+
+pub(super) fn write_viewer_scene_with_support_parts(
+    output: &Path,
+    config: &SlicerConfig,
+    model: &Mesh,
+    supports: &[Triangle],
+    raft_walls: &[Triangle],
+    layers: &[LayerSlice],
+) -> Result<()> {
+    write_scene(output, config, model, None, supports, raft_walls, layers)
+}
+
+/// Version 2 interleaves corner normals with the model positions. Other
+/// buffers keep the original v1 layout.
+pub(super) fn write_viewer_model_with_normals(
+    output: &Path,
+    config: &SlicerConfig,
+    model: &Mesh,
+    normals: &[[Vec3; 3]],
+) -> Result<()> {
+    debug_assert_eq!(model.triangles.len(), normals.len());
+    write_scene(output, config, model, Some(normals), &[], &[], &[])
+}
+
+fn write_scene(
+    output: &Path,
+    config: &SlicerConfig,
+    model: &Mesh,
+    normals: Option<&[[Vec3; 3]]>,
+    supports: &[Triangle],
+    raft_walls: &[Triangle],
+    layers: &[LayerSlice],
+) -> Result<()> {
     let mut timings = super::timing::Timings::new("ACV");
     let mut file = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
     file.write_all(b"ACVSCN1\0")?;
-    write_u32(&mut file, 1)?;
+    write_u32(&mut file, if normals.is_some() { 2 } else { 1 })?;
     for size in config.machine.build_volume_mm {
         write_f32(&mut file, size as f32)?;
     }
     write_u32(&mut file, model.triangles.len() as u32)?;
-    write_u32(&mut file, supports.triangles.len() as u32)?;
+    write_u32(&mut file, (supports.len() + raft_walls.len()) as u32)?;
     write_u32(&mut file, layers.len() as u32)?;
-    for triangle in model.triangles.iter().chain(&supports.triangles) {
+    for (i, triangle) in model.triangles.iter().enumerate() {
+        if i % 8192 == 0 {
+            super::live::check_cancelled()?;
+        }
+        for (j, point) in triangle.0.iter().enumerate() {
+            write_vec3(&mut file, *point)?;
+            if let Some(normals) = normals {
+                write_vec3(&mut file, normals[i][j])?;
+            }
+        }
+    }
+    for (i, triangle) in supports.iter().chain(raft_walls).enumerate() {
+        if i % 8192 == 0 {
+            super::live::check_cancelled()?;
+        }
         for point in triangle.0 {
-            write_f32(&mut file, point.x as f32)?;
-            write_f32(&mut file, point.y as f32)?;
-            write_f32(&mut file, point.z as f32)?;
+            write_vec3(&mut file, point)?;
         }
     }
     for layer in layers {
+        super::live::check_cancelled()?;
         write_f32(&mut file, layer.z as f32)?;
         write_u32(&mut file, layer.contours.len() as u32)?;
         for contour in &layer.contours {
@@ -49,6 +101,12 @@ pub(crate) fn write_viewer_scene(
     file.flush()?;
     timings.lap("buffered scene export");
     Ok(())
+}
+
+fn write_vec3(file: &mut impl Write, point: Vec3) -> std::io::Result<()> {
+    write_f32(file, point.x as f32)?;
+    write_f32(file, point.y as f32)?;
+    write_f32(file, point.z as f32)
 }
 
 fn write_u32(file: &mut impl Write, value: u32) -> std::io::Result<()> {

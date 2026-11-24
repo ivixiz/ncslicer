@@ -2,6 +2,7 @@
 
 #include "scene.hpp"
 
+#include <QDeadlineTimer>
 #include <QMainWindow>
 
 #include <array>
@@ -25,20 +26,28 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
+class QProcess;
+class QPushButton;
 class QSlider;
 class QSpinBox;
 class QTabWidget;
+class QTemporaryDir;
 class QTimer;
 class PrintView;
+class LiveSlicer;
 class SupportPreview;
 
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(const QStringList &initial_files = {}, QWidget *parent = nullptr,
                         bool non_interactive = false);
+    ~MainWindow() override;
     std::size_t importedObjectCount() const noexcept { return m_objects.size(); }
+    std::size_t importedSourceCount() const noexcept { return m_imported_sources; }
     bool runHistorySmokeTest(QString &error);
+    bool runNavigationSmokeTest(QString &error);
     bool runSupportPreviewSmokeTest(QString &error);
+    bool runPwszWorkflowSmokeTest(QString &error);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -48,10 +57,13 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    enum class PrintState { Unknown, Idle, Active, Printing, Paused };
+
     struct NamedSupportPreset {
         QString name;
         SupportSettings settings;
     };
+    std::vector<NamedSupportPreset> m_builtin_support_presets;
 
     struct EditorSnapshot {
         std::vector<SceneObject> objects;
@@ -82,9 +94,14 @@ private:
     void importDialog();
     void importPaths(const QStringList &paths);
     bool importPath(const QString &path);
+    bool importWorkshopScene(const QString &path);
+    void saveProject(bool choose_path);
+    bool writeWorkshopProject(const QString &output, QString &error);
     void deleteSelection();
     void autoLayout();
     void selectionFromList();
+    void showPartsMenu(const QPoint &position);
+    void setSelectedPartsVisible(bool visible);
     void selectionFromView(int index, Qt::KeyboardModifiers modifiers);
     void selectionFromBox(const std::vector<int> &indices, Qt::KeyboardModifiers modifiers);
     std::vector<SceneObject *> selectedObjects();
@@ -93,28 +110,29 @@ private:
     SceneObject *firstSelectedArtwork();
     void refreshObjectList();
     void refreshView(bool reload_geometry = true);
-    void refreshPropertyPanels();
+    void refreshPropertyPanels(bool select_default_tab = true);
     void loadTransformControls();
     void loadSupportControls();
     void loadPcbControls();
-    void applyTransformLive();
+    void applyTransformLive(const QWidget *changed = nullptr);
+    void applyZOffsetLive();
     void applySupportsLive();
     void applyPcbLive();
-    void resetTransform();
     void centreSelection();
-    void placeSelectionOnBed();
     void snapArtworkSelection();
     void applySupportPreset(int index);
     void refreshSupportPresetCombo(const QString &selected_name = {});
     void addSupportPreset();
+    void chooseSupportScript();
+    bool importSupportScript(const QString &path, QString &error);
     void deleteCurrentSupportPreset();
     void applySupportSettingsToControls(const SupportSettings &support);
     void enforceSupportConstraints(QWidget *changed = nullptr);
     void updateSupportControlVisibility();
-    void updateSupportPreview();
-    void syncSupportPreviewVisibility();
-    void showSupportPreviewFor(QWidget *editor);
-    QString supportPreviewLabel(QWidget *editor) const;
+    double automaticSupportLift(const SceneObject &object) const;
+    void updateAutomaticSupportLift(SceneObject &object);
+    void scheduleLive();
+    void syncSupportPreview();
     int supportPresetIndexFor(const SupportSettings &support) const;
     void addManualSupport();
     void removeManualSupport();
@@ -126,6 +144,7 @@ private:
 
     void updateLayerControls();
     void updateLayerLabel(int layer);
+    void showInspectionLayers(const SceneObject &object);
     void exitSliceOverlay();
     void printingZoneChanged();
     void printSettingsChanged();
@@ -133,18 +152,26 @@ private:
     void syncPrintSettingsHistoryBaseline();
     void invalidateSlice();
     void updateActions();
-    bool sliceScene();
+    void sliceScene();
+    void cancelSlice();
+    void finishSlice(const QString &output, SceneData scene, const QString &command_output);
+    void togglePrinting();
     void runPrepared();
     bool uploadToCloud();
     void startPrinting();
 
     void browseCloudConfig();
     void loginToCloud();
-    bool connectToCloud(bool show_result);
+    void connectToCloud(bool show_result);
+    void finishCloudConnection(QProcess *process, bool show_result,
+                               const QString &forced_error = {});
+    void updatePrinterPrintCapabilities();
     bool validateCloudInputs(qulonglong &printer_id);
-    void pausePrinting();
-    void resumePrinting();
-    void stopPrinting();
+    void abortOperations();
+    void resetPrintStatus();
+    void pollPrintStatus();
+    void applyPrintOrderResult(const ProcessResult &result, PrintState expected,
+                               const QString &title);
     void requestPrinterStatus();
     void startBuiltinExposure();
     void stopBuiltinExposure();
@@ -154,7 +181,7 @@ private:
                           const QByteArray &standard_input = {});
     QString rustCli() const;
     QByteArray projectJson(const SceneObject *isolated = nullptr,
-                           bool expose_isolated_drill = false) const;
+                           bool expose_isolated_drill = false, bool include_hidden = false) const;
     QString makeTemporaryPath(const QString &suffix) const;
     bool writeTemporaryProject(QString &path, QString &error,
                                const SceneObject *isolated = nullptr,
@@ -172,6 +199,7 @@ private:
     PrintView *m_view = nullptr;
     QListWidget *m_object_list = nullptr;
     QTabWidget *m_tabs = nullptr;
+    QWidget *m_parts_panel = nullptr;
     QWidget *m_transform_panel = nullptr;
     QWidget *m_support_panel = nullptr;
     QWidget *m_pcb_panel = nullptr;
@@ -187,31 +215,116 @@ private:
     QDoubleSpinBox *m_move[3]{};
     QDoubleSpinBox *m_rotate[3]{};
     QDoubleSpinBox *m_scale[3]{};
+    QCheckBox *m_uniform_scaling = nullptr;
     QCheckBox *m_mirror[3]{};
 
     QComboBox *m_support_preset = nullptr;
     QCheckBox *m_support_enabled = nullptr;
     QCheckBox *m_support_auto = nullptr;
     QComboBox *m_support_shape = nullptr;
+    QComboBox *m_support_distribution = nullptr;
+    QSpinBox *m_support_seed = nullptr;
+    QComboBox *m_support_structure = nullptr;
     QDoubleSpinBox *m_support_angle = nullptr;
     QDoubleSpinBox *m_support_spacing = nullptr;
+    QDoubleSpinBox *m_support_min_spacing = nullptr;
+    QDoubleSpinBox *m_support_max_spacing = nullptr;
     QDoubleSpinBox *m_support_density = nullptr;
+    QCheckBox *m_support_auto_island = nullptr;
+    QDoubleSpinBox *m_support_island_area = nullptr;
+    QComboBox *m_support_tip_shape = nullptr;
     QDoubleSpinBox *m_support_tip = nullptr;
     QDoubleSpinBox *m_support_trunk = nullptr;
     QDoubleSpinBox *m_support_base = nullptr;
     QDoubleSpinBox *m_support_tip_height = nullptr;
+    QDoubleSpinBox *m_support_tip_angle = nullptr;
+    QDoubleSpinBox *m_support_contact_offset = nullptr;
+    QDoubleSpinBox *m_support_min_wall = nullptr;
     QDoubleSpinBox *m_support_base_height = nullptr;
+    QDoubleSpinBox *m_support_platform_thickness = nullptr;
+    QDoubleSpinBox *m_support_platform_outset = nullptr;
     QDoubleSpinBox *m_support_penetration = nullptr;
     QDoubleSpinBox *m_support_min_height = nullptr;
     QDoubleSpinBox *m_support_max_height = nullptr;
+    QDoubleSpinBox *m_support_max_unsupported = nullptr;
+    QDoubleSpinBox *m_support_pillar_angle = nullptr;
+    QDoubleSpinBox *m_support_pillar_taper = nullptr;
+    QDoubleSpinBox *m_support_collision_clearance = nullptr;
+    QCheckBox *m_support_tree_enabled = nullptr;
+    QDoubleSpinBox *m_support_branch_diameter = nullptr;
+    QDoubleSpinBox *m_support_branch_angle = nullptr;
+    QDoubleSpinBox *m_support_branch_max_length = nullptr;
+    QDoubleSpinBox *m_support_branch_merge_distance = nullptr;
+    QCheckBox *m_support_auto_trunk_scaling = nullptr;
     QDoubleSpinBox *m_support_branch_max_distance = nullptr;
     QSpinBox *m_support_branch_max_children = nullptr;
     QDoubleSpinBox *m_support_branch_max_trunk = nullptr;
+    QCheckBox *m_support_reinforcement = nullptr;
+    QComboBox *m_support_reinforcement_pattern = nullptr;
+    QDoubleSpinBox *m_support_reinforcement_interval = nullptr;
+    QDoubleSpinBox *m_support_reinforcement_max_span = nullptr;
+    QDoubleSpinBox *m_support_reinforcement_thickness = nullptr;
+    QDoubleSpinBox *m_support_bracing_angle = nullptr;
+    QDoubleSpinBox *m_support_min_bracing_height = nullptr;
+    QComboBox *m_support_base_type = nullptr;
+    QComboBox *m_support_raft_shape = nullptr;
+    QDoubleSpinBox *m_support_raft_bevel = nullptr;
+    QCheckBox *m_support_peel_estimation = nullptr;
+    QDoubleSpinBox *m_support_max_layer_area = nullptr;
+    QDoubleSpinBox *m_support_load_safety = nullptr;
+    QCheckBox *m_support_adaptive_density = nullptr;
+    QCheckBox *m_support_adaptive_diameter = nullptr;
+    QCheckBox *m_support_center_balance = nullptr;
+    QCheckBox *m_support_detect_thin = nullptr;
+    QCheckBox *m_support_detect_suction = nullptr;
+    QCheckBox *m_support_detect_bridges = nullptr;
+    QDoubleSpinBox *m_support_min_feature = nullptr;
+    QCheckBox *m_support_edge_reinforcement = nullptr;
+    QCheckBox *m_support_avoid_visible = nullptr;
+    QCheckBox *m_support_validate_printability = nullptr;
     QSpinBox *m_support_segments = nullptr;
+    // Photon Workshop 4.1.8 controls which have no one-to-one field in the
+    // legacy native support editor.
+    QDoubleSpinBox *m_ws_reinforce_radius = nullptr;
+    QDoubleSpinBox *m_ws_top_contact_width = nullptr;
+    QCheckBox *m_ws_top_ball_contact = nullptr;
+    QDoubleSpinBox *m_ws_top_ball_diameter = nullptr;
+    QComboBox *m_ws_top_tip_type = nullptr;
+    QDoubleSpinBox *m_ws_bottom_distance = nullptr;
+    QDoubleSpinBox *m_ws_bottom_top_width = nullptr;
+    QDoubleSpinBox *m_ws_bottom_contact_width = nullptr;
+    QCheckBox *m_ws_bottom_ball_contact = nullptr;
+    QDoubleSpinBox *m_ws_bottom_ball_diameter = nullptr;
+    QDoubleSpinBox *m_ws_bottom_length = nullptr;
+    QDoubleSpinBox *m_ws_bottom_min_surface_angle = nullptr;
+    QDoubleSpinBox *m_ws_bottom_max_vertical_angle = nullptr;
+    QDoubleSpinBox *m_ws_small_pillar_height = nullptr;
+    QDoubleSpinBox *m_ws_small_pillar_width = nullptr;
+    QCheckBox *m_ws_remove_short = nullptr;
+    QDoubleSpinBox *m_ws_short_length = nullptr;
+    QCheckBox *m_ws_platform_connection = nullptr;
+    QDoubleSpinBox *m_ws_platform_height = nullptr;
+    QDoubleSpinBox *m_ws_platform_radius = nullptr;
+    QDoubleSpinBox *m_ws_platform_slope = nullptr;
+    QDoubleSpinBox *m_ws_branch_bottom_width = nullptr;
+    QCheckBox *m_ws_base_enabled = nullptr;
+    QDoubleSpinBox *m_ws_base_slope = nullptr;
+    QCheckBox *m_ws_base_perforation = nullptr;
+    QDoubleSpinBox *m_ws_hole_radius = nullptr;
+    QDoubleSpinBox *m_ws_hole_interval = nullptr;
+    QSpinBox *m_ws_hole_edges = nullptr;
+    QCheckBox *m_ws_honeycomb = nullptr;
+    QDoubleSpinBox *m_ws_thin_wall_scale = nullptr;
+    QDoubleSpinBox *m_ws_thin_wall_min_distance = nullptr;
+    QDoubleSpinBox *m_ws_self_support_offset = nullptr;
+    QDoubleSpinBox *m_ws_lowest_surface_offset = nullptr;
+    QDoubleSpinBox *m_ws_min_line_length = nullptr;
+    QDoubleSpinBox *m_ws_min_lowest_surface = nullptr;
     QListWidget *m_manual_supports = nullptr;
     QFormLayout *m_support_form = nullptr;
-    SupportPreview *m_support_preview = nullptr;
+    std::vector<QFormLayout *> m_support_forms;
     std::vector<QWidget *> m_support_preview_controls;
+    SupportPreview *m_support_preview = nullptr;
 
     QDoubleSpinBox *m_pcb_exposure = nullptr;
     QComboBox *m_pcb_drill_mode = nullptr;
@@ -233,34 +346,79 @@ private:
     QLabel *m_output_label = nullptr;
 
     QLineEdit *m_cloud_config = nullptr;
+    QComboBox *m_printer_selector = nullptr;
     QLineEdit *m_printer_id = nullptr;
+    QLabel *m_printer_model = nullptr;
     QLabel *m_connection_status = nullptr;
     QPlainTextEdit *m_printer_response = nullptr;
+    QPushButton *m_cloud_connect_button = nullptr;
+    QProcess *m_cloud_status_process = nullptr;
     QLabel *m_cloud_file_label = nullptr;
+    QCheckBox *m_print_preheating = nullptr;
+    QCheckBox *m_print_automatic_feed = nullptr;
+    QCheckBox *m_print_stirring = nullptr;
+    QSpinBox *m_print_stirring_minutes = nullptr;
+    QCheckBox *m_print_intelligent_release = nullptr;
+    QCheckBox *m_print_failure_detection = nullptr;
+    QCheckBox *m_print_light_off_compensation = nullptr;
+    QCheckBox *m_print_smart_speed = nullptr;
+    QCheckBox *m_print_automatic_top_up = nullptr;
+    QCheckBox *m_print_platform_offset = nullptr;
+    QCheckBox *m_print_camera_timelapse = nullptr;
+    QCheckBox *m_print_ai_detection = nullptr;
+    QString m_cloud_printer_output;
+    QString m_selected_printer_model;
+    QString m_selected_printer_model_id;
     QComboBox *m_exposure_pattern = nullptr;
     QSpinBox *m_exposure_duration = nullptr;
 
     QAction *m_import_action = nullptr;
+    QAction *m_open_recent_action = nullptr;
     QAction *m_layout_action = nullptr;
     QAction *m_undo_action = nullptr;
     QAction *m_redo_action = nullptr;
     QAction *m_slice_action = nullptr;
-    QAction *m_run_action = nullptr;
-    QAction *m_pause_action = nullptr;
-    QAction *m_resume_action = nullptr;
-    QAction *m_stop_action = nullptr;
+    QAction *m_print_action = nullptr;
+    QAction *m_abort_action = nullptr;
     QAction *m_status_action = nullptr;
     QAction *m_fit_action = nullptr;
+    QAction *m_zoom_box_action = nullptr;
+    QAction *m_save_action = nullptr;
+    QAction *m_save_as_action = nullptr;
+    QString m_project_save_path;
+    std::vector<std::unique_ptr<QTemporaryDir>> m_workshop_source_backups;
     QTimer *m_history_timer = nullptr;
     QTimer *m_layer_timer = nullptr;
+    QTimer *m_print_status_timer = nullptr;
+    QProcess *m_print_status_process = nullptr;
+    PrintState m_print_state = PrintState::Unknown;
+    qulonglong m_print_project_id = 0;
+    std::optional<PrintState> m_pending_print_state;
+    qulonglong m_pending_print_project_id = 0;
+    QDeadlineTimer m_print_state_deadline;
+    quint64 m_print_status_revision = 0;
+    QProcess *m_slice_process = nullptr;
+    bool m_slice_running = false;
+    bool m_slice_cancelled = false;
+    bool m_slice_stale = false;
+    LiveSlicer *m_live = nullptr;
+    QLabel *m_live_status = nullptr;
+    bool m_live_suspended = false;
+    bool m_live_test = false;
 
     std::vector<std::unique_ptr<SceneObject>> m_objects;
+    std::size_t m_imported_sources = 0;
     std::vector<NamedSupportPreset> m_custom_support_presets;
     SupportSettings m_default_supports;
     PcbSettings m_default_pcb;
     QVector<LayerData> m_sliced_layers;
     QString m_last_pwsz;
     QString m_slice_output_path;
+    // An imported job remains the explicit Run target while editable objects
+    // are changed. Slice writes the new scene back to this same path.
+    QString m_imported_pwsz_path;
+    bool m_imported_pwsz_is_pcb = false;
+    double m_imported_pwsz_exposure = 0.0;
     std::optional<qulonglong> m_cloud_file_id;
     bool m_last_job_is_pcb = false;
     double m_last_pcb_exposure = 0.0;

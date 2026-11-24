@@ -7,8 +7,6 @@ use crate::{Error, Result};
 
 use super::mesh::{Mesh, Triangle};
 
-const MIN_SEGMENT_LENGTH_SQUARED: f64 = 1.0e-16;
-
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Vec2 {
     pub x: f64,
@@ -38,6 +36,7 @@ impl LayerSlice {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn slice_mesh(
     mesh: &Mesh,
     layer_height: f64,
@@ -50,15 +49,12 @@ pub(crate) fn slice_mesh(
         stitch_tolerance_mm,
         maximum_gap_mm,
         ContourOrientation::Nested,
+        &[],
+        true,
     )
 }
 
-/// Slices generated support primitives as a positive union. Supports are made
-/// from overlapping closed cylinders/cones/branches and do not contain
-/// intentional cavities. Treating a contour that happens to lie inside a
-/// neighbouring primitive as a model hole creates layer-dependent pinholes at
-/// branch joints.
-pub(crate) fn slice_support_mesh(
+pub(super) fn slice_model_contours(
     mesh: &Mesh,
     layer_height: f64,
     stitch_tolerance_mm: f64,
@@ -69,7 +65,49 @@ pub(crate) fn slice_support_mesh(
         layer_height,
         stitch_tolerance_mm,
         maximum_gap_mm,
+        ContourOrientation::Nested,
+        &[],
+        false,
+    )
+}
+
+/// Workshop rafts carry oriented walls, including opposing faces on internal
+/// seams. Their projections can coincide even when their subdivisions differ.
+pub(super) fn slice_support_base_contours(
+    mesh: &Mesh,
+    layer_height: f64,
+    stitch_tolerance_mm: f64,
+) -> Result<Vec<LayerSlice>> {
+    slice_mesh_with_orientation(
+        mesh,
+        layer_height,
+        stitch_tolerance_mm,
+        stitch_tolerance_mm,
+        ContourOrientation::MeshWinding,
+        &[],
+        false,
+    )
+}
+
+/// Slices generated support primitives as a positive union. Supports are made
+/// from overlapping closed cylinders/cones/branches. Treating a contour inside a
+/// neighbouring primitive as a model hole creates layer-dependent pinholes at
+/// branch joints.
+pub(crate) fn slice_support_mesh(
+    mesh: &Mesh,
+    layer_height: f64,
+    stitch_tolerance_mm: f64,
+    maximum_gap_mm: f64,
+    raft_holes: &[super::support::RaftHole],
+) -> Result<Vec<LayerSlice>> {
+    slice_mesh_with_orientation(
+        mesh,
+        layer_height,
+        stitch_tolerance_mm,
+        maximum_gap_mm,
         ContourOrientation::PositiveUnion,
+        raft_holes,
+        true,
     )
 }
 
@@ -77,6 +115,7 @@ pub(crate) fn slice_support_mesh(
 enum ContourOrientation {
     Nested,
     PositiveUnion,
+    MeshWinding,
 }
 
 fn slice_mesh_with_orientation(
@@ -85,6 +124,8 @@ fn slice_mesh_with_orientation(
     stitch_tolerance_mm: f64,
     maximum_gap_mm: f64,
     orientation: ContourOrientation,
+    raft_holes: &[super::support::RaftHole],
+    encode_segments: bool,
 ) -> Result<Vec<LayerSlice>> {
     if !layer_height.is_finite() || layer_height <= 0.0 {
         return Err(Error::InvalidModel(
@@ -116,7 +157,14 @@ fn slice_mesh_with_orientation(
     }
 
     let mut bins = vec![Vec::<usize>::new(); layer_count];
+    // Use the same offset for binning and intersecting. Otherwise a face whose
+    // lowest vertex lands between the nominal and actual plane can be omitted
+    // even when its mesh is closed.
+    let section_offset = stitch_tolerance_mm * 1.0e-4;
     for (triangle_index, triangle) in mesh.triangles.iter().enumerate() {
+        if triangle_index % 4096 == 0 {
+            super::live::check_cancelled()?;
+        }
         let min_z = triangle
             .0
             .iter()
@@ -127,8 +175,8 @@ fn slice_mesh_with_orientation(
             .iter()
             .map(|point| point.z)
             .fold(f64::NEG_INFINITY, f64::max);
-        let first_value = ((min_z / layer_height) - 0.5).ceil();
-        let last_value = ((max_z / layer_height) - 0.5).floor();
+        let first_value = (((min_z - section_offset) / layer_height) - 0.5 - 1.0e-9).ceil();
+        let last_value = (((max_z - section_offset) / layer_height) - 0.5 + 1.0e-9).floor();
         if last_value < 0.0 || first_value >= layer_count as f64 {
             continue;
         }
@@ -141,32 +189,95 @@ fn slice_mesh_with_orientation(
         }
     }
 
+    let cancelled = super::live::cancellation_probe();
+    let preserve_winding = matches!(orientation, ContourOrientation::MeshWinding);
     super::parallel::install(|| {
         bins.into_par_iter()
             .enumerate()
             .map(|(index, candidates)| {
+                cancelled()?;
                 let z = (index as f64 + 0.5) * layer_height;
                 // A mathematical section exactly through a mesh vertex or a
                 // coplanar triangle edge is ambiguous and can omit one incident
                 // segment. Select the infinitesimally higher side consistently;
                 // this is several orders below an LCD pixel and does not relax
                 // contour validation.
-                let section_z = z + stitch_tolerance_mm * 1.0e-4;
+                let section_z = z + section_offset;
                 let raw_segments = candidates
                     .into_iter()
-                    .filter_map(|triangle| intersect_triangle(mesh.triangles[triangle], section_z))
+                    .filter_map(|triangle| {
+                        intersect_triangle(mesh.triangles[triangle], section_z, preserve_winding)
+                    })
                     .collect::<Vec<_>>();
-                let mut contours =
-                    stitch_segments(&raw_segments, stitch_tolerance_mm, maximum_gap_mm).map_err(
-                        |message| {
-                            Error::InvalidModel(format!("layer {index} at z={z:.6} mm: {message}"))
-                        },
-                    )?;
+                let mut contours = if preserve_winding {
+                    // The indexed raft mesh was already welded on import. Keep
+                    // adjacent wall subdivisions distinct down to that scale.
+                    stitch_directed_segments(&raw_segments, stitch_tolerance_mm.min(0.000025))
+                } else {
+                    stitch_segments(&raw_segments, stitch_tolerance_mm, maximum_gap_mm)
+                }
+                .map_err(|message| {
+                    Error::InvalidModel(format!("layer {index} at z={z:.6} mm: {message}"))
+                })?;
                 match orientation {
                     ContourOrientation::Nested => orient_contours(&mut contours),
                     ContourOrientation::PositiveUnion => orient_positive(&mut contours),
+                    ContourOrientation::MeshWinding => {
+                        // A reflected base reverses all of its walls together.
+                        if contours
+                            .iter()
+                            .map(|contour| twice_area(contour))
+                            .sum::<f64>()
+                            < 0.0
+                        {
+                            for contour in &mut contours {
+                                contour.reverse();
+                            }
+                        }
+                    }
                 }
-                Ok(prepare_layer(index as u32, z, contours))
+                if !contours.is_empty() {
+                    contours.extend(
+                        raft_holes
+                            .iter()
+                            .filter(|hole| section_z < hole.height)
+                            .map(|hole| hole.contour.clone()),
+                    );
+                }
+                Ok(section_layer(index as u32, z, contours, encode_segments))
+            })
+            .collect()
+    })?
+}
+
+/// Concatenate already oriented contours and sort their encoded edges once.
+/// The input order is preserved, including ties in segment sort keys.
+pub(super) fn combine_layers(
+    streams: impl IntoIterator<Item = Vec<LayerSlice>>,
+    layer_height: f64,
+) -> Result<Vec<LayerSlice>> {
+    let mut layers = Vec::<Vec<Vec<Vec2>>>::new();
+    for stream in streams {
+        super::live::check_cancelled()?;
+        if stream.len() > layers.len() {
+            layers.resize_with(stream.len(), Vec::new);
+        }
+        for (layer, contours) in stream.into_iter().zip(&mut layers) {
+            contours.extend(layer.contours);
+        }
+    }
+    let cancelled = super::live::cancellation_probe();
+    super::parallel::install(|| {
+        layers
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, contours)| {
+                cancelled()?;
+                Ok(prepare_layer(
+                    index as u32,
+                    (index as f64 + 0.5) * layer_height,
+                    contours,
+                ))
             })
             .collect()
     })?
@@ -194,31 +305,35 @@ pub(crate) fn merge_layers(
     let pairs = (0..count)
         .map(|i| (i, model.next(), supports.next()))
         .collect::<Vec<_>>();
+    let cancelled = super::live::cancellation_probe();
     super::parallel::install(|| {
         pairs
             .into_par_iter()
-            .map(|(index, model, support)| match (model, support) {
-                (Some(mut model), Some(support)) => {
-                    model.contours.extend(support.contours);
-                    drop(model.segments);
-                    drop(support.segments);
-                    prepare_layer(
-                        index as u32,
-                        (index as f64 + 0.5) * layer_height,
-                        model.contours,
-                    )
-                }
-                (Some(layer), None) | (None, Some(layer)) => layer,
-                (None, None) => unreachable!("layer count is the maximum input length"),
+            .map(|(index, model, support)| {
+                cancelled()?;
+                Ok(match (model, support) {
+                    (Some(mut model), Some(support)) => {
+                        model.contours.extend(support.contours);
+                        drop(model.segments);
+                        drop(support.segments);
+                        prepare_layer(
+                            index as u32,
+                            (index as f64 + 0.5) * layer_height,
+                            model.contours,
+                        )
+                    }
+                    (Some(layer), None) | (None, Some(layer)) => layer,
+                    (None, None) => unreachable!("layer count is the maximum input length"),
+                })
             })
             .collect()
-    })
+    })?
 }
 
-fn intersect_triangle(triangle: Triangle, z: f64) -> Option<[Vec2; 2]> {
+fn intersect_triangle(triangle: Triangle, z: f64, directed: bool) -> Option<[Vec2; 2]> {
     // A plane intersects a triangle in at most two unique edge crossings.
     // Keep the original arithmetic/order without a heap allocation per test.
-    let mut intersections = [Vec2::default(); 3];
+    let mut intersections = [Vec2::default(); 2];
     let mut count = 0;
     for edge in [[0, 1], [1, 2], [2, 0]] {
         let first = triangle.0[edge[0]];
@@ -230,26 +345,31 @@ fn intersect_triangle(triangle: Triangle, z: f64) -> Option<[Vec2; 2]> {
         {
             continue;
         }
+        // Both incident faces must evaluate their shared edge identically,
+        // even when their winding traverses the edge in opposite directions.
+        let (first, second) = if first.z < second.z {
+            (first, second)
+        } else {
+            (second, first)
+        };
         let ratio = (z - first.z) / (second.z - first.z);
         let point = Vec2 {
             x: first.x + (second.x - first.x) * ratio,
             y: first.y + (second.y - first.y) * ratio,
         };
-        if !intersections[..count]
-            .iter()
-            .any(|existing| distance_squared(*existing, point) < MIN_SEGMENT_LENGTH_SQUARED)
-        {
-            intersections[count] = point;
-            count += 1;
-        }
+        // A section follows the downward crossing towards the upward crossing
+        // of the ordered face. An outward wall then bounds a CCW solid.
+        let index = if directed {
+            usize::from(first_delta <= 0.0)
+        } else {
+            count
+        };
+        intersections[index] = point;
+        count += 1;
     }
-    if count != 2
-        || distance_squared(intersections[0], intersections[1]) < MIN_SEGMENT_LENGTH_SQUARED
-    {
-        None
-    } else {
-        Some([intersections[0], intersections[1]])
-    }
+    // A tiny segment can join two longer segments. Keep it in the graph and
+    // let shared-node welding collapse it consistently with its neighbours.
+    (count == 2).then_some(intersections)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,18 +384,21 @@ impl GridCell {
     }
 }
 
-fn stitch_segments(
-    segments: &[[Vec2; 2]],
-    tolerance: f64,
-    maximum_gap: f64,
-) -> std::result::Result<Vec<Vec<Vec2>>, String> {
+fn weld_segment_endpoints(segments: &[[Vec2; 2]], tolerance: f64) -> (Vec<Vec2>, Vec<[usize; 2]>) {
     let tolerance_squared = tolerance * tolerance;
     let mut nodes = Vec::<Vec2>::with_capacity(segments.len());
     let mut cells = HashMap::<GridCell, SmallVec<[usize; 2]>>::with_capacity(segments.len());
+    let mut welded_points = HashMap::new();
     let mut endpoint_nodes = Vec::<[usize; 2]>::with_capacity(segments.len());
     for segment in segments {
         let mut endpoints = [0_usize; 2];
         for (endpoint_index, point) in segment.iter().copied().enumerate() {
+            let key =
+                [point.x, point.y].map(|value| if value == 0.0 { 0 } else { value.to_bits() });
+            if let Some(&node) = welded_points.get(&key) {
+                endpoints[endpoint_index] = node;
+                continue;
+            }
             let cell = GridCell::new(point, tolerance);
             let mut nearest = None::<(usize, f64)>;
             for x_offset in -1..=1 {
@@ -291,7 +414,13 @@ fn stitch_segments(
                     }
                 }
             }
-            endpoints[endpoint_index] = if let Some((node, _)) = nearest {
+            endpoints[endpoint_index] = if let Some((node, distance)) = nearest {
+                // A later node can be closer to this point than the current
+                // representative. Its other incident edge must still use the
+                // same node or an originally closed contour becomes open.
+                if distance != 0.0 {
+                    welded_points.insert(key, node);
+                }
                 node
             } else {
                 let node = nodes.len();
@@ -302,6 +431,56 @@ fn stitch_segments(
         }
         endpoint_nodes.push(endpoints);
     }
+    (nodes, endpoint_nodes)
+}
+
+fn stitch_directed_segments(
+    segments: &[[Vec2; 2]],
+    tolerance: f64,
+) -> std::result::Result<Vec<Vec<Vec2>>, String> {
+    let (nodes, edges) = weld_segment_endpoints(segments, tolerance);
+    let mut outgoing = vec![SmallVec::<[usize; 2]>::new(); nodes.len()];
+    let mut balance = vec![0_isize; nodes.len()];
+    for [start, end] in edges {
+        if start != end {
+            outgoing[start].push(end);
+            balance[start] += 1;
+            balance[end] -= 1;
+        }
+    }
+    if let Some(index) = balance.iter().position(|value| *value != 0) {
+        let point = nodes[index];
+        return Err(format!(
+            "open directed support-base contour near ({:.6}, {:.6})",
+            point.x, point.y
+        ));
+    }
+
+    let mut contours = Vec::new();
+    for start in 0..nodes.len() {
+        while let Some(mut current) = outgoing[start].pop() {
+            let mut contour = vec![nodes[start]];
+            while current != start {
+                contour.push(nodes[current]);
+                // Each node has as many incoming as outgoing edges, so the
+                // walk can only finish at its starting node.
+                current = outgoing[current].pop().unwrap();
+            }
+            if contour.len() >= 3 {
+                contours.push(contour);
+            }
+        }
+    }
+    Ok(contours)
+}
+
+fn stitch_segments(
+    segments: &[[Vec2; 2]],
+    tolerance: f64,
+    maximum_gap: f64,
+) -> std::result::Result<Vec<Vec<Vec2>>, String> {
+    let tolerance_squared = tolerance * tolerance;
+    let (mut nodes, mut endpoint_nodes) = weld_segment_endpoints(segments, tolerance);
 
     // CAD faces can be tessellated independently even when they share the
     // same topological edge. If the first resolution-sized clustering leaves
@@ -593,6 +772,15 @@ fn twice_area(contour: &[Vec2]) -> f64 {
 }
 
 fn prepare_layer(index: u32, z: f64, contours: Vec<Vec<Vec2>>) -> LayerSlice {
+    section_layer(index, z, contours, true)
+}
+
+fn section_layer(
+    index: u32,
+    z: f64,
+    contours: Vec<Vec<Vec2>>,
+    encode_segments: bool,
+) -> LayerSlice {
     let signed_twice_area = contours.iter().map(|contour| twice_area(contour)).sum();
     let bounds = contours
         .iter()
@@ -609,28 +797,32 @@ fn prepare_layer(index: u32, z: f64, contours: Vec<Vec<Vec2>>) -> LayerSlice {
             })
         })
         .unwrap_or([0.0; 4]);
-    let mut segments = contours
-        .iter()
-        .flat_map(|contour| {
-            (0..contour.len()).map(|index| {
-                let first = contour[index];
-                let second = contour[(index + 1) % contour.len()];
-                if first.y <= second.y {
-                    EncodedSegment {
-                        start: first,
-                        end: second,
-                        direction: true,
+    let mut segments = if encode_segments {
+        contours
+            .iter()
+            .flat_map(|contour| {
+                (0..contour.len()).map(|index| {
+                    let first = contour[index];
+                    let second = contour[(index + 1) % contour.len()];
+                    if first.y <= second.y {
+                        EncodedSegment {
+                            start: first,
+                            end: second,
+                            direction: true,
+                        }
+                    } else {
+                        EncodedSegment {
+                            start: second,
+                            end: first,
+                            direction: false,
+                        }
                     }
-                } else {
-                    EncodedSegment {
-                        start: second,
-                        end: first,
-                        direction: false,
-                    }
-                }
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     segments.sort_by(|left, right| {
         left.start
             .y
@@ -649,6 +841,89 @@ fn prepare_layer(index: u32, z: f64, contours: Vec<Vec<Vec2>>) -> LayerSlice {
 
 pub(crate) fn layer_from_contours(index: u32, z: f64, contours: Vec<Vec<Vec2>>) -> LayerSlice {
     prepare_layer(index, z, contours)
+}
+
+/// A layer generated from intersecting triangulated solids can carry a vertex
+/// at every triangle boundary along an otherwise straight edge. Only compact
+/// layers that exceed the encoder budget, with a sub-pixel error allowance.
+pub(crate) fn compact_over_budget(
+    layers: &mut [LayerSlice],
+    limit: usize,
+    tolerance: f64,
+) -> Result<()> {
+    let cancelled = super::live::cancellation_probe();
+    super::parallel::install(|| {
+        layers
+            .par_iter_mut()
+            .filter(|layer| layer.segments.len() > limit)
+            .try_for_each(|layer| {
+                cancelled()?;
+                let contours = std::mem::take(&mut layer.contours)
+                    .into_iter()
+                    .map(|contour| simplify_closed_contour(contour, tolerance))
+                    .collect();
+                *layer = prepare_layer(layer.index, layer.z, contours);
+                Ok(())
+            })
+    })?
+}
+
+fn simplify_closed_contour(contour: Vec<Vec2>, tolerance: f64) -> Vec<Vec2> {
+    if contour.len() < 4 {
+        return contour;
+    }
+    let n = contour.len();
+    let opposite = (1..n)
+        .max_by(|&a, &b| {
+            distance_squared(contour[0], contour[a])
+                .total_cmp(&distance_squared(contour[0], contour[b]))
+        })
+        .unwrap();
+    let mut retained = vec![false; n];
+    retained[0] = true;
+    retained[opposite] = true;
+    let mut spans = vec![(0, opposite), (opposite, n)];
+    let tolerance_squared = tolerance * tolerance;
+    while let Some((start, end)) = spans.pop() {
+        let a = contour[start];
+        let b = contour[end % n];
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length_squared = dx * dx + dy * dy;
+        let mut farthest = None;
+        let mut maximum = tolerance_squared;
+        for (offset, &point) in contour[start + 1..end].iter().enumerate() {
+            let t = if length_squared == 0.0 {
+                0.0
+            } else {
+                (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_squared).clamp(0.0, 1.0)
+            };
+            let gap = distance_squared(
+                point,
+                Vec2 {
+                    x: a.x + dx * t,
+                    y: a.y + dy * t,
+                },
+            );
+            if gap > maximum {
+                maximum = gap;
+                farthest = Some(start + 1 + offset);
+            }
+        }
+        if let Some(index) = farthest {
+            retained[index] = true;
+            spans.extend([(start, index), (index, end)]);
+        }
+    }
+    let simplified = contour
+        .iter()
+        .zip(retained)
+        .filter_map(|(&point, keep)| keep.then_some(point))
+        .collect::<Vec<_>>();
+    if simplified.len() < 3 || twice_area(&simplified).signum() != twice_area(&contour).signum() {
+        contour
+    } else {
+        simplified
+    }
 }
 
 fn distance_squared(first: Vec2, second: Vec2) -> f64 {
@@ -691,6 +966,27 @@ mod tests {
     }
 
     #[test]
+    fn budget_compaction_preserves_closed_outer_and_hole_winding() {
+        let points = [(0., 0.), (2., 0.), (4., 0.), (4., 4.), (0., 4.)];
+        let outer = points.map(|(x, y)| Vec2 { x, y }).to_vec();
+        let hole = points
+            .into_iter()
+            .rev()
+            .map(|(x, y)| Vec2 {
+                x: 1. + x * 0.5,
+                y: 1. + y * 0.5,
+            })
+            .collect();
+        let mut layers = [prepare_layer(0, 0.025, vec![outer, hole])];
+        assert_eq!(layers[0].segments.len(), 10);
+        compact_over_budget(&mut layers, 8, 0.0005).unwrap();
+        assert_eq!(layers[0].segments.len(), 8);
+        assert!(twice_area(&layers[0].contours[0]) > 0.0);
+        assert!(twice_area(&layers[0].contours[1]) < 0.0);
+        assert_eq!(layers[0].area(), 12.0);
+    }
+
+    #[test]
     fn slices_cube_at_layer_midpoints() {
         let layers = slice_mesh(&cube(), 0.25, 1.0e-5, 5.0e-5).unwrap();
         assert_eq!(layers.len(), 4);
@@ -720,7 +1016,7 @@ mod tests {
         assert_eq!(model_layer.contours.len(), 2);
         assert!((model_layer.area() - 3.0).abs() < 1.0e-9);
 
-        let support_layer = &slice_support_mesh(&supports, 0.25, 1.0e-5, 5.0e-5).unwrap()[0];
+        let support_layer = &slice_support_mesh(&supports, 0.25, 1.0e-5, 5.0e-5, &[]).unwrap()[0];
         assert_eq!(support_layer.contours.len(), 2);
         assert!(
             support_layer
@@ -729,6 +1025,61 @@ mod tests {
                 .all(|contour| twice_area(contour) > 0.0)
         );
         assert!((support_layer.area() - 5.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn workshop_base_cancels_coincident_walls_without_filling_its_hole() {
+        let mut base = scaled_translated_cube(4.0, Vec3::default());
+        for triangle in &mut base.triangles {
+            triangle.0.swap(1, 2);
+        }
+        let seam = scaled_translated_cube(
+            3.0,
+            Vec3 {
+                x: 0.5,
+                y: 0.5,
+                z: 0.0,
+            },
+        );
+        for face in seam.triangles.chunks_exact(2) {
+            let [a, b, c] = face[0].0;
+            let d = face[1].0[2];
+            base.triangles.extend_from_slice(face);
+            // Use the other diagonal on the opposite face, as in Workshop
+            // bases whose inner and outer shells share a vertical wall.
+            base.triangles
+                .extend([Triangle([b, d, c]), Triangle([b, a, d])]);
+        }
+        base.triangles.extend(
+            scaled_translated_cube(
+                1.0,
+                Vec3 {
+                    x: 1.5,
+                    y: 1.5,
+                    z: 0.0,
+                },
+            )
+            .triangles,
+        );
+
+        let layers = slice_support_base_contours(&base, 0.5, 0.0168).unwrap();
+        let layer = &layers[0];
+        let winding = |x, y| {
+            layer
+                .contours
+                .iter()
+                .flat_map(|contour| contour.iter().zip(contour.iter().cycle().skip(1)))
+                .filter(|(a, b)| {
+                    (a.y > y) != (b.y > y) && x < a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+                })
+                .map(|(a, b)| if b.y > a.y { 1 } else { -1 })
+                .sum::<i32>()
+        };
+        assert_eq!(winding(5.0, 2.0), 0);
+        assert_eq!(winding(0.25, 2.0), 1);
+        assert_eq!(winding(1.0, 2.0), 1);
+        assert_eq!(winding(2.0, 2.0), 0);
+        assert!((layer.area() - 15.0).abs() < 1.0e-9);
     }
 
     #[test]
@@ -744,6 +1095,28 @@ mod tests {
             1
         );
         assert!(stitch_segments(&almost_closed, 0.0001, 0.0005).is_err());
+    }
+
+    #[test]
+    fn a_welded_endpoint_keeps_its_node_when_a_closer_node_is_added() {
+        let p = |x, y| Vec2 { x, y };
+        let a = p(0.0, 0.0);
+        let shared = p(0.012, 0.0);
+        let b = p(0.02, 0.0);
+        let left1 = p(-1.0, 1.0);
+        let left2 = p(-1.0, -1.0);
+        let right1 = p(1.0, 1.0);
+        let right2 = p(1.0, -1.0);
+        let segments = [
+            [a, left1],
+            [shared, left1],
+            [b, right1],
+            [shared, left2],
+            [left2, a],
+            [right1, right2],
+            [right2, b],
+        ];
+        assert!(stitch_segments(&segments, 0.0168, 0.0168).is_ok());
     }
 
     #[test]
