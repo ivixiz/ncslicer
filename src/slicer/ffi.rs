@@ -60,7 +60,9 @@ pub unsafe extern "C" fn anycubic_live_calculate(
     }
     unsafe {
         live_json_request(session, request, |session, request: Request| {
-            session.calculate_changed(request.live, request.changed_object_ids.as_deref())
+            super::parallel::with_preview_pool(|| {
+                session.calculate_changed(request.live, request.changed_object_ids.as_deref())
+            })
         })
     }
 }
@@ -101,6 +103,17 @@ unsafe fn live_json_request<T: serde::de::DeserializeOwned>(
 #[unsafe(no_mangle)]
 pub extern "C" fn anycubic_support_presets_json() -> *const c_char {
     support_json_result(super::SupportConfig::presets_json())
+}
+
+/// Factory print profiles in the same JSON shape as a project's print settings.
+#[unsafe(no_mangle)]
+pub extern "C" fn anycubic_print_presets_json() -> *const c_char {
+    let result = crate::pwsz::workshop_factory_print_configs(super::writer::FACTORY_PROFILE)
+        .and_then(|profiles| Ok(serde_json::to_value(profiles)?));
+    support_json_result(match result {
+        Ok(profiles) => profiles,
+        Err(error) => serde_json::json!({"error":error.to_string()}),
+    })
 }
 
 /// Parses a byte span containing a Workshop support script. The returned JSON

@@ -17,6 +17,8 @@ pub struct SceneSaveRequest {
     pub project: SceneProject,
     #[serde(default)]
     pub names: Vec<String>,
+    #[serde(default)]
+    pub geometry_partitions: BTreeMap<u32, [u32; 2]>,
 }
 
 #[derive(Debug)]
@@ -38,6 +40,8 @@ pub(super) struct EditorState {
 pub(super) struct PartState {
     pub(super) visible: bool,
     pub(super) supports: SupportConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) geometry_partitions: Option<[u32; 2]>,
 }
 
 pub(super) fn read_editor_state(zip: &mut ZipArchive<File>) -> Result<Option<EditorState>> {
@@ -152,6 +156,12 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
         } else {
             object.load_model(&config.gmsh_path, slicer::tessellation_error_mm(&config))?
         };
+        let geometry_partitions = request.geometry_partitions.get(&id).copied();
+        if geometry_partitions.is_some_and(|[cavity, lattice]| {
+            cavity == 0 || cavity > lattice || lattice as usize > model.triangles.len()
+        }) {
+            return Err(invalid(format!("{name}: invalid hollow mesh ranges")));
+        }
         let source_min = model.bounds().0;
         let placement = model.apply_transform_matrix(&config.transform)?;
         let minimum = model.bounds().0;
@@ -241,14 +251,16 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
         member(&mut zip, &format!("mainnodes/node_{id}.nd"), &node)?;
 
         let mut supports = object.supports.clone();
-        if let Some(yaw) = object.support_rotation_z_deg
-            && yaw != config.transform.rotation_deg[2]
-            && !supports.manual_points.is_empty()
-        {
+        let yaw = object.support_rotation_z_deg.unwrap_or(config.transform.rotation_deg[2]);
+        if !supports.manual_points.is_empty()
+            && (yaw != config.transform.rotation_deg[2] || object.support_source_xy_mm.is_some()) {
             let mut reference =
                 object.load_model(&config.gmsh_path, slicer::tessellation_error_mm(&config))?;
             let mut pose = config.transform.clone();
             pose.rotation_deg[2] = yaw;
+            if let Some(source) = object.support_source_xy_mm {
+                pose.translation_mm[..2].copy_from_slice(&source);
+            }
             let reference = reference.apply_transform_matrix(&pose)?;
             let delta = multiply(&placement, &invert_affine(&reference)?);
             for point in &mut supports.manual_points {
@@ -263,6 +275,7 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
             PartState {
                 visible: object.visible,
                 supports,
+                geometry_partitions,
             },
         );
     }
@@ -558,6 +571,7 @@ mod tests {
             workshop_node: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
+            support_source_xy_mm: None,
             source_type: SceneObjectType::Model,
             visible: false,
             transform: Transform {
@@ -584,6 +598,7 @@ mod tests {
                 objects: vec![object],
             },
             names: vec!["Деталь".into()],
+            geometry_partitions: BTreeMap::from([(0, [12, 24])]),
         };
         let output = std::env::temp_dir().join(format!(
             "anycubic-save-test-{}.pwscene",
@@ -594,6 +609,7 @@ mod tests {
         assert_eq!((report.models, report.meshes, report.contacts), (1, 1, 0));
         let reopened = import_scene(&output.0).unwrap();
         assert_eq!(reopened.names, request.names);
+        assert_eq!(reopened.geometry_partitions, request.geometry_partitions);
         assert!(!reopened.project.objects[0].visible);
         assert!(!reopened.project.objects[0].supports.enabled);
         assert_eq!(reopened.project.config.machine.build_volume_mm[2], 210.0);

@@ -4,6 +4,7 @@
 //! Photon Workshop 4.1.8 file contract. STEP/IGES tessellation is delegated to
 //! Gmsh; STL and the mesh subset of 3MF are decoded directly by this crate.
 
+pub(crate) mod estimate;
 mod ffi;
 mod geometry;
 pub mod live;
@@ -14,7 +15,7 @@ mod render;
 mod spatial;
 mod support;
 mod timing;
-mod viewer_scene;
+pub(crate) mod viewer_scene;
 mod viewport_mesh;
 pub mod workshop;
 mod workshop_runner;
@@ -30,7 +31,7 @@ use self::{
     mesh::Mesh,
     render::RenderedImage,
     support::generate_supports_with_layers,
-    viewer_scene::write_viewer_scene,
+    viewer_scene::{write_sliced_viewer_scene, write_viewer_scene},
     writer::{write_pwsz, write_pwsz_with_previews},
 };
 
@@ -58,7 +59,15 @@ impl MachineConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionStep {
+    pub height: f64,
+    pub up_speed: f64,
+    pub down_speed: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrintConfig {
     pub layer_height_mm: f64,
     pub bottom_layers: u32,
@@ -67,6 +76,23 @@ pub struct PrintConfig {
     pub lift_height_mm: f64,
     pub lift_speed_mm_s: f64,
     pub off_time_s: f64,
+    pub retract_speed_mm_s: Option<f64>,
+    pub wait_before_lift_s: f64,
+    pub wait_after_lift_s: f64,
+    pub bottom_off_time_s: Option<f64>,
+    pub bottom_wait_before_lift_s: f64,
+    pub bottom_wait_after_lift_s: f64,
+    pub two_stage_motion: bool,
+    pub normal_motion: [MotionStep; 2],
+    pub bottom_motion: [MotionStep; 2],
+    pub transition_layers: u32,
+    pub anti_alias: u32,
+    pub random_erode_shell: bool,
+    pub shrinkage_scale: [f64; 3],
+    pub release_film: String,
+    pub setting_name: String,
+    pub resin_brand: String,
+    pub resin_name: String,
     pub resin_density_g_ml: f64,
     pub resin_price: f64,
     pub resin_volume_ml: f64,
@@ -75,6 +101,11 @@ pub struct PrintConfig {
 
 impl Default for PrintConfig {
     fn default() -> Self {
+        let step = |height, speed| MotionStep {
+            height,
+            up_speed: speed,
+            down_speed: speed,
+        };
         Self {
             layer_height_mm: 0.05,
             bottom_layers: 5,
@@ -83,11 +114,51 @@ impl Default for PrintConfig {
             lift_height_mm: 8.0,
             lift_speed_mm_s: 6.0,
             off_time_s: 0.5,
+            retract_speed_mm_s: None,
+            wait_before_lift_s: 0.0,
+            wait_after_lift_s: 0.0,
+            bottom_off_time_s: None,
+            bottom_wait_before_lift_s: 0.0,
+            bottom_wait_after_lift_s: 0.0,
+            two_stage_motion: false,
+            normal_motion: [step(3.0, 3.0), step(4.0, 6.0)],
+            bottom_motion: [step(5.0, 3.0), step(3.0, 3.0)],
+            transition_layers: 0,
+            anti_alias: 1,
+            random_erode_shell: false,
+            shrinkage_scale: [1.0; 3],
+            release_film: "ACF".into(),
+            setting_name: "normal_print".into(),
+            resin_brand: "Anycubic".into(),
+            resin_name: "abs_like_resin_v2".into(),
             resin_density_g_ml: 1.2,
             resin_price: 220.0,
             resin_volume_ml: 1000.0,
             currency: "$".into(),
         }
+    }
+}
+
+impl PrintConfig {
+    fn retract_speed(&self) -> f64 {
+        self.retract_speed_mm_s.unwrap_or(self.lift_speed_mm_s)
+    }
+
+    fn bottom_off_time(&self) -> f64 {
+        self.bottom_off_time_s.unwrap_or(self.off_time_s)
+    }
+
+    fn disable_resin_processing(&mut self) {
+        self.wait_before_lift_s = 0.0;
+        self.wait_after_lift_s = 0.0;
+        self.bottom_off_time_s = Some(0.0);
+        self.bottom_wait_before_lift_s = 0.0;
+        self.bottom_wait_after_lift_s = 0.0;
+        self.two_stage_motion = false;
+        self.transition_layers = 0;
+        self.anti_alias = 1;
+        self.random_erode_shell = false;
+        self.shrinkage_scale = [1.0; 3];
     }
 }
 
@@ -1213,6 +1284,9 @@ pub struct SceneObjectConfig {
     /// Keep generating supports in this orientation and place them with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_rotation_z_deg: Option<f64>,
+    /// Plate position at which a copied set of supports was generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_source_xy_mm: Option<[f64; 2]>,
     pub source_type: SceneObjectType,
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -1232,11 +1306,18 @@ pub enum WorkshopSupportSource {
 
 impl SceneObjectConfig {
     fn support_geometry_config<'a>(&self, config: &'a SlicerConfig) -> std::borrow::Cow<'a, SlicerConfig> {
-        if let Some(yaw) = self.support_rotation_z_deg
-            && config.supports.enabled && yaw != config.transform.rotation_deg[2]
+        let yaw = self.support_rotation_z_deg.unwrap_or(config.transform.rotation_deg[2]);
+        let position = self.support_source_xy_mm.unwrap_or([
+            config.transform.translation_mm[0],
+            config.transform.translation_mm[1],
+        ]);
+        if config.supports.enabled
+            && (yaw != config.transform.rotation_deg[2]
+                || position != config.transform.translation_mm[..2])
         {
             let mut support_config = config.clone();
             support_config.transform.rotation_deg[2] = yaw;
+            support_config.transform.translation_mm[..2].copy_from_slice(&position);
             return std::borrow::Cow::Owned(support_config);
         }
         std::borrow::Cow::Borrowed(config)
@@ -1328,25 +1409,15 @@ pub fn slice_file(
     let input = input.as_ref();
     let output = output.as_ref();
     let scene = prepare_scene(input, config)?;
-    write_pwsz(
+    let estimates = write_pwsz(
         output,
         input,
-        config,
+        &scene.config,
         &scene.model,
         &scene.supports,
         &scene.layers,
-        scene.volume_mm3,
     )?;
-    Ok(SliceReport {
-        triangle_count: scene.model.triangles.len() + scene.supports.triangles.len(),
-        model_triangle_count: scene.model.triangles.len(),
-        support_triangle_count: scene.supports.triangles.len(),
-        support_count: scene.support_count,
-        layer_count: scene.layers.len() as u32,
-        bounds_mm: scene.bounds,
-        estimated_volume_ml: scene.volume_mm3 / 1000.0,
-        output_bytes: std::fs::metadata(output)?.len(),
-    })
+    slice_report(&scene, output, estimates.resin_ml.unwrap_or_default())
 }
 
 /// Slices every visible object in a GUI/project plate into one PWSZ job.
@@ -1359,7 +1430,7 @@ pub fn slice_project(project: &SceneProject, output: impl AsRef<Path>) -> Result
         .find(|object| object.visible)
         .ok_or_else(|| Error::InvalidModel("scene project contains no visible objects".into()))?
         .input;
-    if let Some(previews) = &scene.previews {
+    let estimates = if let Some(previews) = &scene.previews {
         write_pwsz_with_previews(
             output,
             input,
@@ -1367,10 +1438,9 @@ pub fn slice_project(project: &SceneProject, output: impl AsRef<Path>) -> Result
             &scene.model,
             &scene.supports,
             &scene.layers,
-            scene.volume_mm3,
             previews,
-            scene.pcb_only,
-        )?;
+            scene.pcb_only.then_some(scene.volume_mm3),
+        )?
     } else {
         write_pwsz(
             output,
@@ -1379,10 +1449,9 @@ pub fn slice_project(project: &SceneProject, output: impl AsRef<Path>) -> Result
             &scene.model,
             &scene.supports,
             &scene.layers,
-            scene.volume_mm3,
-        )?;
-    }
-    slice_report(&scene, output)
+        )?
+    };
+    slice_report(&scene, output, estimates.resin_ml.unwrap_or_default())
 }
 
 /// Slices a project and writes the matching viewer scene from the very same
@@ -1413,7 +1482,7 @@ fn write_project_with_viewer(
         .find(|object| object.visible)
         .ok_or_else(|| Error::InvalidModel("scene project contains no visible objects".into()))?
         .input;
-    if let Some(previews) = &scene.previews {
+    let estimates = if let Some(previews) = &scene.previews {
         write_pwsz_with_previews(
             output,
             input,
@@ -1421,10 +1490,9 @@ fn write_project_with_viewer(
             &scene.model,
             &scene.supports,
             &scene.layers,
-            scene.volume_mm3,
             previews,
-            scene.pcb_only,
-        )?;
+            scene.pcb_only.then_some(scene.volume_mm3),
+        )?
     } else {
         write_pwsz(
             output,
@@ -1433,13 +1501,12 @@ fn write_project_with_viewer(
             &scene.model,
             &scene.supports,
             &scene.layers,
-            scene.volume_mm3,
-        )?;
-    }
+        )?
+    };
     let empty_model = Mesh {
         triangles: Vec::new(),
     };
-    write_viewer_scene(
+    write_sliced_viewer_scene(
         viewer_output,
         &scene.config,
         if include_viewer_models {
@@ -1449,9 +1516,10 @@ fn write_project_with_viewer(
         },
         &scene.supports,
         &scene.layers,
+        &estimates,
     )?;
     Ok((
-        slice_report(scene, output)?,
+        slice_report(scene, output, estimates.resin_ml.unwrap_or_default())?,
         viewer_report(scene, viewer_output)?,
     ))
 }
@@ -1465,7 +1533,7 @@ pub fn export_viewer_scene(
 ) -> Result<ViewerSceneReport> {
     let output = output.as_ref();
     let scene = prepare_scene(input.as_ref(), config)?;
-    write_viewer_scene(output, config, &scene.model, &scene.supports, &scene.layers)?;
+    write_viewer_scene(output, &scene.config, &scene.model, &scene.supports, &scene.layers)?;
     Ok(ViewerSceneReport {
         model_triangle_count: scene.model.triangles.len(),
         support_triangle_count: scene.supports.triangles.len(),
@@ -1585,7 +1653,7 @@ pub fn export_project_model_viewer_scene(
     })
 }
 
-fn slice_report(scene: &PreparedScene, output: &Path) -> Result<SliceReport> {
+fn slice_report(scene: &PreparedScene, output: &Path, estimated_volume_ml: f64) -> Result<SliceReport> {
     Ok(SliceReport {
         triangle_count: scene.model.triangles.len() + scene.supports.triangles.len(),
         model_triangle_count: scene.model.triangles.len(),
@@ -1593,7 +1661,7 @@ fn slice_report(scene: &PreparedScene, output: &Path) -> Result<SliceReport> {
         support_count: scene.support_count,
         layer_count: scene.layers.len() as u32,
         bounds_mm: scene.bounds,
-        estimated_volume_ml: scene.volume_mm3 / 1000.0,
+        estimated_volume_ml,
         output_bytes: std::fs::metadata(output)?.len(),
     })
 }
@@ -1625,6 +1693,7 @@ fn prepare_scene(input: &Path, config: &SlicerConfig) -> Result<PreparedScene> {
             workshop_node: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
+            support_source_xy_mm: None,
             source_type,
             visible: true,
             transform: config.transform.clone(),
@@ -1657,6 +1726,12 @@ fn instance_config(config: &SlicerConfig, instance: &SceneObjectConfig) -> Resul
     config.supports = instance.supports.with_workshop_parameters();
     if instance.support_rotation_z_deg.is_some_and(|yaw| !yaw.is_finite()) {
         return Err(Error::InvalidModel("support rotation must be finite".into()));
+    }
+    if instance
+        .support_source_xy_mm
+        .is_some_and(|xy| xy.iter().any(|value| !value.is_finite()))
+    {
+        return Err(Error::InvalidModel("support source position must be finite".into()));
     }
     validate_config(&config)?;
     Ok(config)
@@ -1860,8 +1935,20 @@ fn prepare_project_using(
         effective_config.print.exposure_s = exposure;
         effective_config.print.lift_height_mm = 0.0;
         effective_config.print.off_time_s = 0.0;
+        effective_config.print.disable_resin_processing();
     }
     validate_config(&effective_config)?;
+    let print_config = effective_config.clone();
+    let scale = print_config.print.shrinkage_scale;
+    if scale != [1.0; 3] {
+        // Slice in the model's original coordinates, sampling Z at the
+        // inverse-scaled step. Scale the assembled plate (including support
+        // tips and holes) exactly once into printer coordinates afterwards.
+        effective_config.print.layer_height_mm /= scale[2];
+        for (size, factor) in effective_config.machine.build_volume_mm.iter_mut().zip(scale) {
+            *size /= factor;
+        }
+    }
     let mut model_mesh = Mesh {
         triangles: Vec::new(),
     };
@@ -2003,6 +2090,28 @@ fn prepare_project_using(
             .map(|layer| layer.area() * effective_config.print.layer_height_mm)
             .sum();
     }
+    if scale != [1.0; 3] {
+        for triangle in scene
+            .model
+            .triangles
+            .iter_mut()
+            .chain(&mut scene.supports.triangles)
+        {
+            for point in &mut triangle.0 {
+                point.x *= scale[0];
+                point.y *= scale[1];
+                point.z *= scale[2];
+            }
+        }
+        for layer in &mut scene.layers {
+            layer.scale_to_plate(scale);
+        }
+        for (bound, factor) in scene.bounds.iter_mut().zip(scale.into_iter().cycle()) {
+            *bound *= factor;
+        }
+        scene.volume_mm3 *= scale.iter().product::<f64>();
+    }
+    scene.config = print_config;
     scene.warnings = warnings;
     Ok(scene)
 }
@@ -2480,10 +2589,57 @@ fn validate_config(config: &SlicerConfig) -> Result<()> {
         ("lift height", print.lift_height_mm, true),
         ("lift speed", print.lift_speed_mm_s, false),
         ("off time", print.off_time_s, true),
+        ("retract speed", print.retract_speed(), false),
+        ("wait before lift", print.wait_before_lift_s, true),
+        ("wait after lift", print.wait_after_lift_s, true),
+        ("bottom off time", print.bottom_off_time(), true),
+        ("bottom wait before lift", print.bottom_wait_before_lift_s, true),
+        ("bottom wait after lift", print.bottom_wait_after_lift_s, true),
     ] {
         if !value.is_finite() || value < 0.0 || (!allow_zero && value == 0.0) {
             return Err(Error::InvalidModel(format!("invalid {name}: {value}")));
         }
+    }
+    for step in print.normal_motion.iter().chain(&print.bottom_motion) {
+        if !step.height.is_finite()
+            || step.height < 0.0
+            || [step.up_speed, step.down_speed].into_iter().any(|speed| {
+                !speed.is_finite()
+                    || speed < 0.0
+                    || (print.two_stage_motion && step.height > 0.0 && speed == 0.0)
+            })
+        {
+            return Err(Error::InvalidModel(
+                "invalid two-stage lift or retract motion".into(),
+            ));
+        }
+    }
+    if !(1..=4).contains(&print.anti_alias) {
+        return Err(Error::InvalidModel(
+            "anti-alias level must be between 1 and 4".into(),
+        ));
+    }
+    if print
+        .shrinkage_scale
+        .iter()
+        .any(|factor| !(0.000_01..=9.99).contains(factor))
+    {
+        return Err(Error::InvalidModel(
+            "shrinkage compensation must be between 0.001% and 999%".into(),
+        ));
+    }
+    if [
+        &print.release_film,
+        &print.setting_name,
+        &print.resin_brand,
+        &print.resin_name,
+    ]
+    .into_iter()
+    .any(|name| name.trim().is_empty() || name.contains('@'))
+    {
+        return Err(Error::InvalidModel(
+            "invalid print profile name, resin or film".into(),
+        ));
     }
     Ok(())
 }
@@ -2504,6 +2660,7 @@ mod scene_tests {
             workshop_node: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
+            support_source_xy_mm: None,
             source_type,
             visible: true,
             transform: Transform::default(),
@@ -2513,6 +2670,31 @@ mod scene_tests {
                 ..pcb::PcbObjectConfig::default()
             },
         }
+    }
+
+    #[test]
+    fn material_shrinkage_scales_plate_geometry_at_fixed_output_layer_height() {
+        let mut project = SceneProject {
+            config: SlicerConfig::default(),
+            objects: vec![object(fixture("test.stl"), SceneObjectType::Model)],
+        };
+        project.objects[0].supports.enabled = false;
+        project.config.print.layer_height_mm = 0.05 / 1.25;
+        let base = prepare_project(&project).unwrap();
+        project.config.print.layer_height_mm = 0.05;
+        project.config.print.shrinkage_scale = [1.10, 0.90, 1.25];
+        let compensated = prepare_project(&project).unwrap();
+
+        for ((source, output), scale) in base.bounds.into_iter()
+            .zip(compensated.bounds)
+            .zip(project.config.print.shrinkage_scale.into_iter().cycle())
+        {
+            assert!((source * scale - output).abs() < 1.0e-7);
+        }
+        assert_eq!(compensated.config.print.layer_height_mm, 0.05);
+        assert_eq!(compensated.layers.len(), base.layers.len());
+        assert!((compensated.layers[0].z - base.layers[0].z * 1.25).abs() < 1.0e-9);
+        assert!((compensated.volume_mm3 - base.volume_mm3 * (1.10 * 0.90 * 1.25)).abs() < 1.0e-6);
     }
 
     #[test]
@@ -2651,7 +2833,6 @@ mod scene_tests {
                     &scene.model,
                     &scene.supports,
                     &scene.layers,
-                    scene.volume_mm3,
                 )
                 .unwrap();
                 let mut archive = crate::pwsz::PwszArchive::open(&output).unwrap();

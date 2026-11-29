@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             workshop_node: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
+            support_source_xy_mm: None,
             source_type: SceneObjectType::Model,
             visible: true,
             transform: Transform::default(),

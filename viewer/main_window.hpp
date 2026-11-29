@@ -3,11 +3,15 @@
 #include "scene.hpp"
 
 #include <QDeadlineTimer>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QMainWindow>
+#include <QSet>
 
 #include <array>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 class QAction;
@@ -66,23 +70,22 @@ private:
     std::vector<NamedSupportPreset> m_builtin_support_presets;
 
     struct EditorSnapshot {
+        quint64 support_buffer_generation = 0;
         std::vector<SceneObject> objects;
         SupportSettings default_supports;
         PcbSettings default_pcb;
         std::array<double, 3> zone{};
-        double layer_height = 0.05;
-        int bottom_layers = 5;
-        double bottom_exposure = 28.0;
-        double exposure = 1.8;
-        double lift_height = 8.0;
-        double lift_speed = 6.0;
-        double off_time = 0.5;
+        QJsonObject print;
     };
 
     void buildInterface();
     QWidget *buildCentre();
     QWidget *buildLayersPanel();
     QWidget *buildTransformPanel();
+    QWidget *buildHollowPanel(QWidget *parent);
+    void updateHollowPanel();
+    void applyHollow();
+    void punchAt(int index, const QVector3D &contact, const QVector3D &normal);
     QWidget *buildSupportPanel();
     QWidget *buildPcbPanel();
     QWidget *buildPrintPanel();
@@ -90,6 +93,10 @@ private:
     void connectActions();
     void loadSettings();
     void saveSettings() const;
+    QJsonObject printSettingsJson() const;
+    void setPrintSettings(const QJsonObject &print);
+    void updatePrintPresetChoices();
+    void applyFactoryPrintPreset(bool film_changed);
 
     void importDialog();
     void importPaths(const QStringList &paths);
@@ -97,10 +104,15 @@ private:
     bool importWorkshopScene(const QString &path);
     void saveProject(bool choose_path);
     bool writeWorkshopProject(const QString &output, QString &error);
-    void deleteSelection();
+    void deleteSelection(bool clipboard_cut = false);
+    void copySelectedObjects(bool cut);
+    void pasteObjects(const QPointF &position);
+    QStringList pcbSources() const;
     void autoLayout();
     void selectionFromList();
     void showPartsMenu(const QPoint &position);
+    void renameSelectedPart();
+    void applyPartNames(const QSet<quint64> &ids, const QString &name);
     void setSelectedPartsVisible(bool visible);
     void selectionFromView(int index, Qt::KeyboardModifiers modifiers);
     void selectionFromBox(const std::vector<int> &indices, Qt::KeyboardModifiers modifiers);
@@ -116,6 +128,8 @@ private:
     void loadPcbControls();
     void applyTransformLive(const QWidget *changed = nullptr);
     void applyZOffsetLive();
+    bool constrainModelZ(SceneObject &object);
+    bool constrainPlateZ(bool record_history = false);
     void applySupportsLive();
     void applyPcbLive();
     void centreSelection();
@@ -137,9 +151,12 @@ private:
     void addManualSupport();
     void removeManualSupport();
     void refreshManualSupports();
-    void gizmoTransform(int mode, const QVector3D &delta);
-    void transformVisual(SceneObject &object, int mode, const QVector3D &delta);
-    void rebuildArtworkPreviews();
+    void gizmoTransform(int mode, const QVector3D &direction, float amount, const QVector3D &pivot);
+    void updateGizmoScaleLimits();
+    void transformVisual(SceneObject &object, int mode, const QVector3D &delta,
+                         const std::optional<QVector3D> &pivot = std::nullopt);
+    void rebuildArtworkPreviews(bool registered_layers_only = false);
+    void updateArtworkPreviews(bool registered_layers_only);
     bool rebuildObject(SceneObject &object, bool show_error = true);
 
     void updateLayerControls();
@@ -150,11 +167,12 @@ private:
     void printSettingsChanged();
     void recordPrintSettingsHistory();
     void syncPrintSettingsHistoryBaseline();
-    void invalidateSlice();
+    void invalidateSlice(bool update_live = true);
     void updateActions();
     void sliceScene();
     void cancelSlice();
     void finishSlice(const QString &output, SceneData scene, const QString &command_output);
+    void setOutputStatus(const QString &text, const QString &path = {}, const QString &detail = {});
     void togglePrinting();
     void runPrepared();
     bool uploadToCloud();
@@ -207,6 +225,8 @@ private:
     QSlider *m_layer_slider = nullptr;
     QSpinBox *m_layer_number = nullptr;
     QLabel *m_layer_label = nullptr;
+    QLabel *m_printing_time_label = nullptr;
+    QLabel *m_resin_usage_label = nullptr;
     QSlider *m_support_opacity = nullptr;
     QSlider *m_model_opacity = nullptr;
     QDockWidget *m_layer_dock = nullptr;
@@ -215,6 +235,22 @@ private:
     QDoubleSpinBox *m_move[3]{};
     QDoubleSpinBox *m_rotate[3]{};
     QDoubleSpinBox *m_scale[3]{};
+    QWidget *m_hollow_panel = nullptr;
+    QDoubleSpinBox *m_hollow_thickness = nullptr;
+    QDoubleSpinBox *m_hollow_accuracy = nullptr;
+    QComboBox *m_hollow_filter = nullptr;
+    QSpinBox *m_hollow_cavities = nullptr;
+    QDoubleSpinBox *m_hollow_volume = nullptr;
+    QComboBox *m_hollow_lattice = nullptr;
+    QDoubleSpinBox *m_hollow_cell = nullptr;
+    QDoubleSpinBox *m_hollow_radius = nullptr;
+    QPushButton *m_punch_mode = nullptr;
+    QDoubleSpinBox *m_punch_outer = nullptr;
+    QDoubleSpinBox *m_punch_inner = nullptr;
+    QDoubleSpinBox *m_punch_extension = nullptr;
+    QDoubleSpinBox *m_punch_depth = nullptr;
+    QCheckBox *m_punch_keep = nullptr;
+    QCheckBox *m_constrain_positive_z = nullptr;
     QCheckBox *m_uniform_scaling = nullptr;
     QCheckBox *m_mirror[3]{};
 
@@ -343,6 +379,25 @@ private:
     QDoubleSpinBox *m_lift_height = nullptr;
     QDoubleSpinBox *m_lift_speed = nullptr;
     QDoubleSpinBox *m_off_time = nullptr;
+    QDoubleSpinBox *m_bottom_off_time = nullptr;
+    QDoubleSpinBox *m_wait_before_lift[2]{};
+    QDoubleSpinBox *m_wait_after_lift[2]{};
+    QDoubleSpinBox *m_retract_speed = nullptr;
+    QCheckBox *m_two_stage_motion = nullptr;
+    QSpinBox *m_transition_layers = nullptr;
+    struct MotionStepControls {
+        QDoubleSpinBox *height = nullptr;
+        QDoubleSpinBox *lift = nullptr;
+        QDoubleSpinBox *retract = nullptr;
+    };
+    MotionStepControls m_motion[2][2]{};
+    QComboBox *m_anti_alias = nullptr;
+    QCheckBox *m_random_erode = nullptr;
+    QDoubleSpinBox *m_shrinkage[3]{};
+    QComboBox *m_release_film = nullptr;
+    QComboBox *m_print_setting = nullptr;
+    QJsonObject m_print_profile;
+    QJsonArray m_factory_print_presets;
     QLabel *m_output_label = nullptr;
 
     QLineEdit *m_cloud_config = nullptr;
@@ -382,6 +437,7 @@ private:
     QAction *m_abort_action = nullptr;
     QAction *m_status_action = nullptr;
     QAction *m_fit_action = nullptr;
+    QAction *m_move_action = nullptr;
     QAction *m_zoom_box_action = nullptr;
     QAction *m_save_action = nullptr;
     QAction *m_save_as_action = nullptr;
@@ -412,6 +468,7 @@ private:
     SupportSettings m_default_supports;
     PcbSettings m_default_pcb;
     QVector<LayerData> m_sliced_layers;
+    std::optional<PrintEstimates> m_print_estimates;
     QString m_last_pwsz;
     QString m_slice_output_path;
     // An imported job remains the explicit Run target while editable objects
@@ -428,17 +485,15 @@ private:
     bool m_restoring_history = false;
     bool m_history_coalescing = false;
     bool m_gizmo_history_recorded = false;
+    std::unordered_map<quint64, float> m_gizmo_z_corrections;
     bool m_slice_overlay_active = false;
     int m_busy_depth = 0;
     std::vector<EditorSnapshot> m_undo_history;
     std::vector<EditorSnapshot> m_redo_history;
     std::array<double, 3> m_history_zone{};
-    double m_history_layer_height = 0.05;
-    int m_history_bottom_layers = 5;
-    double m_history_bottom_exposure = 28.0;
-    double m_history_exposure = 1.8;
-    double m_history_lift_height = 8.0;
-    double m_history_lift_speed = 6.0;
-    double m_history_off_time = 0.5;
+    QJsonObject m_history_print;
     quint64 m_next_object_id = 1;
+    quint64 m_next_support_settings_revision = 1;
+    std::vector<SceneObject> m_object_clipboard;
+    QStringList m_clipboard_pcb_sources;
 };

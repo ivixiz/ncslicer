@@ -29,6 +29,95 @@ fn effective_tip_length(config: &SupportConfig) -> f64 {
     config.tip_height_mm + (-config.penetration_mm).max(0.0)
 }
 
+fn preview_bounds(points: impl IntoIterator<Item = Vec3>) -> Option<[f64; 6]> {
+    let mut points = points.into_iter();
+    let first = points.next()?;
+    let (lo, hi) = points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    Some([lo.x, lo.y, lo.z, hi.x, hi.y, hi.z])
+}
+
+fn preview_box(center: Vec3, radius: f64, bottom: f64, top: f64) -> [f64; 6] {
+    [
+        center.x - radius,
+        center.y - radius,
+        bottom,
+        center.x + radius,
+        center.y + radius,
+        top,
+    ]
+}
+
+fn preview_vertices(triangles: &[Triangle]) -> Vec<f64> {
+    triangles
+        .iter()
+        .flat_map(|t| t.0)
+        .flat_map(|p| [p.x, p.y, p.z])
+        .collect()
+}
+
+fn preview_model_connection(config: &SupportConfig) -> Option<serde_json::Value> {
+    let workshop = config.workshop.as_ref()?;
+    // The main sample only has roots on the plate. Add a short model-to-model
+    // example using the same routing and contact emitter as the real supports.
+    let base = foundation_top(config) + 2.0;
+    let height = base + 6.0;
+    let mut solids = Vec::new();
+    for z in [base - 1.0, height] {
+        append_box_solid(
+            &mut solids,
+            Vec3 {
+                x: -4.0,
+                y: -4.0,
+                z,
+            },
+            Vec3 {
+                x: 4.0,
+                y: 4.0,
+                z: z + 1.0,
+            },
+        );
+    }
+    let model = Mesh { triangles: solids };
+    let contact = Vec3 {
+        z: height,
+        ..Vec3::default()
+    };
+    let anchor = SupportAnchor {
+        contact,
+        surface_normal: downward_normal(),
+        base_z: base,
+        automatic: true,
+        mandatory: false,
+        risk: 1.0,
+    };
+    let mut triangles = Vec::new();
+    append_workshop_model_root(
+        &mut triangles,
+        anchor,
+        config,
+        &CollisionIndex::new(&model),
+        base - 1.0,
+        &mut SupportObstacles::default(),
+    );
+    let transition = (base + workshop.bottom_length_mm + 0.7).min(height);
+    let bounds = preview_bounds(
+        triangles
+            .iter()
+            .flat_map(|t| t.0)
+            .filter(|p| p.z <= transition),
+    )
+    .unwrap_or_else(|| preview_box(contact, 1.0, base - 0.5, transition));
+    Some(serde_json::json!({
+        "vertices": preview_vertices(&triangles),
+        "height": height,
+        "base": base,
+        "regions": {
+            "bottom": bounds,
+            "short": preview_box(contact, 1.6, base - 0.5, height + 0.5),
+        }
+    }))
+}
+
 /// A small, measured fixture using the production mesh emitters/routing.
 /// Used by the Qt preview and integration tests, with no model slicing.
 pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
@@ -123,9 +212,83 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
             top_z: c.z - effective_tip_length(&config),
         });
     }
+    if triangles.is_empty()
+        && config
+            .workshop
+            .as_ref()
+            .is_some_and(|w| w.platform_connection_enabled)
+    {
+        // A wide foot can prevent routing this compact group. A single
+        // vertical member still shows the platform profile at its real size.
+        let shoulder = contact_shoulder(anchors[0].contact, anchors[0].surface_normal, &config);
+        let ground = foundation_top(&config);
+        if shoulder.z > ground + config.base_height_mm {
+            push_tree_route(
+                &mut triangles,
+                &TreeRoute {
+                    root: Vec3 {
+                        z: ground,
+                        ..shoulder
+                    },
+                    paths: vec![vec![shoulder]],
+                    contact_indices: vec![0],
+                    load: 1.0,
+                },
+                &anchors,
+                &config,
+                &mut columns,
+                &CollisionIndex::new(&model),
+            );
+        }
+    }
     if triangles.is_empty() {
         return serde_json::json!({"error":"No legal support for this sample: check tip length, clearance, height and routing limits."});
     }
+    let ground = foundation_top(&config);
+    let contact = selected[0].0;
+    let root = columns.first().map_or(contact, |column| column.center);
+    let anchor_radius = (config.spacing_mm * 1.45).clamp(3.0, 14.0);
+    let border = contacts
+        .iter()
+        .map(|c| c.point.contact_mm)
+        .min_by(|a, b| {
+            (10.0 - a[1])
+                .hypot(a[0] * 0.2)
+                .total_cmp(&(10.0 - b[1]).hypot(b[0] * 0.2))
+        })
+        .map_or(Vec3 { y: 10.0, ..contact }, |p| Vec3 {
+            x: p[0],
+            y: 10.0,
+            z: height,
+        });
+    let foot_z = ground + config.base_height_mm;
+    let stem_z = columns.first().map_or((foot_z + height) * 0.5, |column| {
+        (column.bottom_z + column.top_z) * 0.5
+    });
+    let tip_lower = height - effective_tip_length(&config) - 0.6;
+    let tip_radius = config
+        .trunk_diameter_mm
+        .max(config.tip_diameter_mm)
+        .max(
+            config
+                .workshop
+                .as_ref()
+                .map_or(0.0, |w| w.top_ball_diameter_mm),
+        )
+        .max(1.0);
+    let foot = preview_box(
+        root,
+        (config.base_diameter_mm * 0.5).max(1.5),
+        ground,
+        foot_z + 1.0,
+    );
+    let branch_lower = height - config.branch_merge_distance_mm.clamp(6.0, 14.0);
+    let branches = preview_bounds(
+        triangles
+            .iter()
+            .flat_map(|t| t.0)
+            .filter(|p| p.z >= branch_lower),
+    );
     let shift = if config.reinforcement_enabled {
         config
             .reinforcement_max_span_mm
@@ -134,6 +297,7 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
     } else {
         0.0
     };
+    let mut bracing = None;
     if shift > 0.0 {
         let copy = triangles
             .iter()
@@ -156,8 +320,14 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
             })
             .collect::<Vec<_>>();
         columns.extend(copy);
+        let first_brace = triangles.len();
         append_reinforcements(&mut triangles, &model, &columns, &config);
+        bracing = preview_bounds(triangles[first_brace..].iter().flat_map(|t| t.0));
     }
+    let mut base = None;
+    let mut base_edge = None;
+    let mut hole = None;
+    let mut hole_spacing = None;
     if config.base_type == SupportBaseType::Raft {
         let mut platform_model = model.clone();
         if shift > 0.0 {
@@ -170,6 +340,7 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
                     }))
                 }));
         }
+        let first_base = triangles.len();
         match append_support_platform(
             &mut triangles,
             &platform_model,
@@ -178,19 +349,89 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
             [200.0, 200.0, 1000.0],
         ) {
             Ok(holes) => {
-                for hole in holes {
-                    hole.append_walls(&mut triangles);
+                // Size and shape use a single perforation; spacing needs two.
+                let hole_bounds = |hole: &RaftHole| {
+                    preview_bounds(hole.contour.iter().flat_map(|point| {
+                        [0.0, hole.height].map(|z| Vec3 {
+                            x: point.x,
+                            y: point.y,
+                            z,
+                        })
+                    }))
+                };
+                if let Some(first) = holes.iter().min_by(|a, b| {
+                    let distance = |hole: &RaftHole| {
+                        hole.contour
+                            .first()
+                            .map_or(f64::INFINITY, |p| p.x.hypot(p.y))
+                    };
+                    distance(a).total_cmp(&distance(b))
+                }) {
+                    hole = hole_bounds(first);
+                    if let Some(origin) = first.contour.first() {
+                        let neighbor =
+                            holes
+                                .iter()
+                                .filter(|h| !std::ptr::eq(*h, first))
+                                .min_by(|a, b| {
+                                    let distance = |hole: &RaftHole| {
+                                        hole.contour.first().map_or(f64::INFINITY, |p| {
+                                            (p.x - origin.x).hypot(p.y - origin.y)
+                                        })
+                                    };
+                                    distance(a).total_cmp(&distance(b))
+                                });
+                        hole_spacing = neighbor.and_then(|other| hole.zip(hole_bounds(other))).map(
+                            |(a, b)| {
+                                [
+                                    a[0].min(b[0]),
+                                    a[1].min(b[1]),
+                                    a[2].min(b[2]),
+                                    a[3].max(b[3]),
+                                    a[4].max(b[4]),
+                                    a[5].max(b[5]),
+                                ]
+                            },
+                        );
+                    }
+                }
+                for perforation in holes {
+                    perforation.append_walls(&mut triangles);
                 }
             }
             Err(error) => return serde_json::json!({"error": error.to_string()}),
         }
+        let base_points = || triangles[first_base..].iter().flat_map(|t| t.0);
+        base = preview_bounds(base_points());
+        base_edge = base_points()
+            .max_by(|a, b| (a.x * 0.32 + a.y * 0.88).total_cmp(&(b.x * 0.32 + b.y * 0.88)))
+            .map(|edge| preview_box(edge, 3.0, 0.0, ground));
     }
+    let brace_start = (ground + config.minimum_bracing_height_mm).min(height - 2.0);
     serde_json::json!({
-        "vertices":triangles.iter().flat_map(|t|t.0).flat_map(|p|[p.x,p.y,p.z]).collect::<Vec<_>>(),
+        "vertices":preview_vertices(&triangles),
         "contacts":contacts.iter().map(|c|c.point.contact_mm).collect::<Vec<_>>(),
         "height":height,"shift":shift,"density":config.density_per_cm2,
         "structure":if uses_tree(&config){"branch"}else{"straight"},
-        "shape":config.shape,"depth":config.penetration_mm
+        "shape":config.shape,"depth":config.penetration_mm,
+        "regions": {
+            "anchors": preview_box(contact, anchor_radius, height - 2.0, height + 0.5),
+            "border": preview_box(border, anchor_radius, height - 2.0, height + 0.5),
+            "tip": preview_box(contact, tip_radius, tip_lower, height + config.penetration_mm.max(0.0)),
+            "foot": foot,
+            "branch": branches.unwrap_or_else(|| preview_box(contact, 3.0, branch_lower, height)),
+            "trunk": preview_box(root, (config.branch_max_trunk_diameter_mm * 0.7).max(1.5),
+                                  stem_z - 3.0, stem_z + 3.0),
+            "bracing": bracing.unwrap_or_else(|| preview_box(
+                Vec3 { x: root.x + shift * 0.5, ..root }, (shift * 0.55).max(3.0),
+                brace_start - 1.0, (brace_start + 8.0).min(height)
+            )),
+            "base": base.unwrap_or(foot),
+            "base_edge": base_edge.unwrap_or(foot),
+            "hole": hole,
+            "hole_spacing": hole_spacing.or(hole),
+        },
+        "model_connection": preview_model_connection(&config),
     })
 }
 
@@ -6078,6 +6319,40 @@ mod tests {
                 }),
                 "empty branch core at layer {}",
                 layer.index
+            );
+        }
+    }
+
+    #[test]
+    fn close_branches_stay_exposed_where_they_leave_a_rounded_joint() {
+        let joint = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 2.0,
+        };
+        let mut triangles = Vec::new();
+        for y in [0.0, 0.02] {
+            let end = Vec3 { x: 2.0, y, z: 4.0 };
+            append_workshop_strut(&mut triangles, joint, end, 0.6, 0.5, 6);
+        }
+        append_sphere(&mut triangles, joint, 0.5, 16);
+        let layers = super::super::geometry::slice_support_mesh(
+            &Mesh { triangles },
+            0.05,
+            0.0168,
+            0.1984,
+            &[],
+        )
+        .unwrap();
+        for layer in &layers[47..53] {
+            let branch = Vec2 {
+                x: layer.z - joint.z,
+                y: 0.003,
+            };
+            assert!(
+                layer.contours.iter().any(|contour| point_in_polygon(branch, contour)),
+                "unexposed branch at z={:.3} mm",
+                layer.z,
             );
         }
     }

@@ -404,6 +404,7 @@ fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<V
         instance.input.extension().and_then(|ext| ext.to_str()),
         instance.workshop_node,
         instance.workshop_supports,
+        instance.support_source_xy_mm,
         metadata.len(),
         modified,
         shape,
@@ -553,7 +554,7 @@ impl LiveSession {
                 let analysis = entry.geometry.as_ref().map(|geometry| &geometry.analysis);
                 Ok(
                     json!({"id":id,"path":output,"lift_mm":if result.count > 0 { cached.lift } else { 0.0 },
-                    "translated":translated,"planar_origin_mm":origin,
+                    "translated":translated,"planar_origin_mm":origin,"support_source_xy_mm":cached.xy,
                     "entry_bytes":entry.bytes(),"count":result.count,
                     "triangles":result.mesh.triangles.len() + raft_walls.len(),
                     "layers":cached.layer_count,
@@ -641,18 +642,21 @@ impl LiveSession {
                 Ok((model?, generated))
             })?
         };
+        let include_viewer_models = request.include_viewer_models
+            || scene.config.print.shrinkage_scale != [1.0; 3];
         let (report, _) = super::write_project_with_viewer(
             &request.project,
             &scene,
             &request.output,
             &request.viewer_output,
-            request.include_viewer_models,
+            include_viewer_models,
         )?;
         check_cancelled()?;
         Ok(
             json!({"revision":request.revision,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,
             "reused_supports":reused_supports,"generated_supports":generated_supports,
             "reused_models":reused_models,"warnings":scene.warnings,"model_lifts":model_lifts,
+            "viewer_models_included":include_viewer_models,
             "support_count":report.support_count,"layer_count":report.layer_count,
             "model_triangles":report.model_triangle_count,"output_bytes":report.output_bytes}),
         )
@@ -683,6 +687,7 @@ mod tests {
                         workshop_node: None,
                         workshop_supports: None,
                         support_rotation_z_deg: None,
+                        support_source_xy_mm: None,
                         source_type: SceneObjectType::Model,
                         visible: true,
                         transform: Transform {
@@ -945,6 +950,66 @@ mod tests {
         let cold = f.directory.join("rotated-cold.pwsz");
         super::super::slice_project(&f.project, &cold).unwrap();
         assert_eq!(std::fs::read(cached).unwrap(), std::fs::read(cold).unwrap());
+    }
+
+    #[test]
+    fn copied_manual_supports_keep_their_source_geometry_in_preview_and_slice() {
+        let mut f = Fixture::new();
+        let object = &mut f.project.objects[0];
+        object.supports.auto_generate = false;
+        object.supports.auto_island_detection = false;
+        object.supports.add_manual_point([1.0, 2.0, 14.9], None);
+        let source = f.run(&LiveSession::default(), 1);
+        assert_eq!(source["objects"][0]["count"], 1);
+        let original = Fixture::bytes(&source);
+
+        let offset = [37.0, -9.0, 0.0];
+        let copy = &mut f.project.objects[0];
+        copy.support_source_xy_mm = Some([0.0, 0.0]);
+        copy.transform.translation_mm[..2].copy_from_slice(&offset[..2]);
+        let live = LiveSession::default();
+        let placed = f.run(&live, 2);
+        assert_eq!(placed["objects"][0]["count"], 1);
+        let check_geometry = |bytes: &[u8]| {
+            let points = &bytes[36..original.len()];
+            for (source, target) in original[36..].chunks_exact(12).zip(points.chunks_exact(12)) {
+                for (axis, shift) in offset.iter().enumerate() {
+                    let read = |point: &[u8]| {
+                        let start = axis * 4;
+                        f64::from(f32::from_le_bytes(point[start..start + 4].try_into().unwrap()))
+                    };
+                    assert!((read(target) - read(source) - shift).abs() < 1.0e-5);
+                }
+            }
+        };
+        let preview = Fixture::bytes(&placed);
+        assert_eq!(preview.len(), original.len());
+        check_geometry(&preview);
+
+        let output = f.directory.join("copy.pwsz");
+        let viewer = f.directory.join("copy.acv");
+        live.set_revision(3);
+        let report = live
+            .slice(LiveSliceRequest {
+                revision: 3,
+                project: f.project.clone(),
+                object_ids: vec![7],
+                output,
+                viewer_output: viewer.clone(),
+                include_viewer_models: false,
+            })
+            .unwrap();
+        assert_eq!(report["support_count"], 1);
+        assert_eq!(report["reused_supports"], 1);
+        check_geometry(&std::fs::read(viewer).unwrap());
+
+        let (report, _) = super::super::slice_project_with_viewer(
+            &f.project,
+            f.directory.join("cold-copy.pwsz"),
+            f.directory.join("cold-copy.acv"),
+        )
+        .unwrap();
+        assert_eq!(report.support_count, 1);
     }
 
     #[test]

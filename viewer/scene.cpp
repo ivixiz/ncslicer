@@ -181,25 +181,56 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
         error = "Viewer scene is truncated";
         return false;
     }
+    if (file.read(8) == QByteArray("ACVSTAT1", 8)) {
+        double resin_ml;
+        quint32 count;
+        stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
+        stream >> resin_ml >> count;
+        if (stream.status() != QDataStream::Ok || count != layer_count) {
+            error = "Invalid viewer print estimates";
+            return false;
+        }
+        PrintEstimates estimates;
+        if (std::isfinite(resin_ml) && resin_ml >= 0.0)
+            estimates.resin_ml = resin_ml;
+        estimates.layer_seconds.resize(count);
+        for (quint64 &seconds : estimates.layer_seconds)
+            stream >> seconds;
+        if (stream.status() != QDataStream::Ok) {
+            error = "Viewer print estimates are truncated";
+            return false;
+        }
+        scene.print_estimates = std::move(estimates);
+    }
     if (has_point) {
         scene.minimum = minimum;
         scene.maximum = maximum;
     }
+    scene.source_minimum = scene.minimum;
+    scene.source_maximum = scene.maximum;
     return true;
 }
 
+QVector2D SceneObject::supportReferenceOrigin(const QVector2D &position) const {
+    auto origin = display_transform.column(3).toVector2D();
+    if (rotate.z() != support_rotation_z) {
+        SceneObject reference = *this;
+        reference.rotate.setZ(support_rotation_z);
+        reference.updateModelTransform();
+        origin = reference.display_transform.column(3).toVector2D();
+    }
+    return origin + (position - move.toVector2D());
+}
+
 QMatrix4x4 SceneObject::manualSupportTransform() const {
-    if (rotate.z() == support_rotation_z)
+    if (rotate.z() == support_rotation_z && !support_source_xy)
         return {};
-    SceneObject reference = *this;
-    reference.rotate.setZ(support_rotation_z);
-    reference.updateModelTransform();
     return supportPlacementTransform(
-        {reference.display_transform(0, 3), reference.display_transform(1, 3)},
+        supportReferenceOrigin(support_source_xy.value_or(move.toVector2D())),
         support_rotation_z);
 }
 
-void SceneObject::updateModelTransform() {
+void SceneObject::updateModelTransform(float uniform_scale_ratio) {
     if (visual.model_vertices.isEmpty())
         return;
 
@@ -212,7 +243,12 @@ void SceneObject::updateModelTransform() {
     linear.scale(mirror_x ? -scale.x() : scale.x(),
                  mirror_y ? -scale.y() : scale.y(),
                  mirror_z ? -scale.z() : scale.z());
-    if (!model_linear_transform || *model_linear_transform != linear) {
+    if (model_linear_transform && uniform_scale_ratio > 0.0f) {
+        // A positive uniform scale preserves which vertices are extrema.
+        model_linear_minimum *= uniform_scale_ratio;
+        model_linear_maximum *= uniform_scale_ratio;
+        model_linear_transform = linear;
+    } else if (!model_linear_transform || *model_linear_transform != linear) {
         const QMatrix4x4 &matrix = linear;
         const float *vertices = visual.model_vertices.constData();
         model_linear_minimum = model_linear_maximum =

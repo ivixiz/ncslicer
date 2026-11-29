@@ -447,7 +447,7 @@ target/release/anycubicstudio workshop-support-reference test/test1.pwscene
 cargo test --release --offline --lib slicer::workshop -- --include-ignored
 
 cmake --build viewer/build -j 2
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer \
   --smoke-live test/test.stl
 
 target/release/anycubicstudio workshop-scene-import \

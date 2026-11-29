@@ -162,6 +162,10 @@ fn run(installation: &Path, request: &[u8]) -> Result<Output> {
         .current_dir(&directory.0)
         .env("ANYCUBIC_WORKSHOP_WINDOWS_DIR", windows_dir)
         .env("WINEDEBUG", "-all")
+        // The runner is a console process. Keep Wine's window driver away
+        // from the display that the editor uses for frame presentation.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(File::create(&log_path)?)

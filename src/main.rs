@@ -301,7 +301,7 @@ async fn main() -> anyhow::Result<()> {
             .chain(arguments);
         let (_, _, config) = parse_slice_arguments(parse_arguments)?;
         let scene_path = std::env::temp_dir().join(format!(
-            "anycubic-viewer-{}.acv",
+            "ncslicer-{}.acv",
             uuid::Uuid::new_v4().simple()
         ));
         let report = anycubicstudio::slicer::export_viewer_scene(&input, &scene_path, &config)?;
@@ -895,7 +895,8 @@ async fn main() -> anyhow::Result<()> {
                 "usage: anycubicstudio pwsz-viewer-scene <file.pwsz> <output.acv>"
             ));
         }
-        let report = anycubicstudio::pwsz::export_viewer_scene(input, output)?;
+        let (report, print_config) =
+            anycubicstudio::pwsz::export_viewer_scene_with_print_config(input, output)?;
         println!(
             "Created PWSZ viewer scene: {} layers, {} contours / {} segments, {} bytes",
             report.layer_count, report.contour_count, report.segment_count, report.output_bytes
@@ -911,6 +912,7 @@ async fn main() -> anyhow::Result<()> {
                 "lift_height_mm": report.lift_height_mm,
                 "lift_speed_mm_s": report.lift_speed_mm_s,
                 "off_time_s": report.off_time_s,
+                "print": print_config,
                 "single_layer_job": report.single_layer_job,
             })
         );
@@ -1517,22 +1519,22 @@ fn locate_viewer() -> anyhow::Result<std::path::PathBuf> {
         return Ok(path.into());
     }
     let current = std::env::current_exe()?;
-    let sibling = current
-        .parent()
-        .map(|directory| directory.join("anycubic-viewer"));
-    for candidate in [
-        sibling,
-        Some(std::path::PathBuf::from("target/release/anycubic-viewer")),
-        Some(std::path::PathBuf::from("viewer/build/anycubic-viewer")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if candidate.is_file() {
-            return Ok(candidate);
+    for name in ["NCSlicer", "anycubic-viewer"] {
+        let sibling = current.parent().map(|directory| directory.join(name));
+        for candidate in [
+            sibling,
+            Some(std::path::Path::new("target/release").join(name)),
+            Some(std::path::Path::new("viewer/build").join(name)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
     Err(anyhow::anyhow!(
-        "anycubic-viewer was not found; build it with: cmake -S viewer -B viewer/build && cmake --build viewer/build"
+        "NCSlicer was not found; build it with: cmake -S viewer -B viewer/build && cmake --build viewer/build"
     ))
 }

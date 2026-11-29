@@ -16,6 +16,11 @@ use serde_json::{Map, Value};
 use zip::ZipArchive;
 
 use crate::error::{Error, Result};
+use crate::slicer::{
+    PrintConfig,
+    estimate::{PrintEstimates, layer_exposure, layer_overhead},
+    viewer_scene::write_print_estimates,
+};
 
 const MACHINE_PROFILE: &str = "anycubic_photon_resins.pwsp";
 const PRINT_INFO: &str = "print_info.json";
@@ -104,21 +109,18 @@ struct ArchivedPrintSettings {
     off_time_s: Option<f64>,
 }
 
-fn active_resin_settings(machine: &MachineExtern) -> ArchivedPrintSettings {
-    let Some(active_name) = machine.active_resins.first() else {
-        return ArchivedPrintSettings::default();
-    };
-    let Some(parameters) = machine
+fn active_resin(machine: &MachineExtern) -> Option<&Value> {
+    let active_name = machine.active_resins.first()?;
+    machine
         .user_resins
         .iter()
         .chain(&machine.factory_resins)
         .find(|resin| {
             resin.pointer("/property/name").and_then(Value::as_str) == Some(active_name.as_str())
         })
-        .and_then(|resin| resin.get("slicepara"))
-    else {
-        return ArchivedPrintSettings::default();
-    };
+}
+
+fn archived_print_settings(parameters: &Value) -> ArchivedPrintSettings {
     let finite = |name: &str| {
         parameters
             .get(name)
@@ -141,9 +143,61 @@ fn active_resin_settings(machine: &MachineExtern) -> ArchivedPrintSettings {
 
 pub(crate) fn workshop_print_config(profile: &[u8]) -> Result<crate::slicer::PrintConfig> {
     let machine: MachineProfile = serde_json::from_slice(profile)?;
-    let stored = active_resin_settings(&machine.machine_extern);
+    Ok(active_resin(&machine.machine_extern)
+        .map(resin_print_config)
+        .unwrap_or_default())
+}
+
+pub(crate) fn workshop_factory_print_configs(
+    profile: &str,
+) -> Result<Vec<crate::slicer::PrintConfig>> {
+    let machine: MachineProfile = serde_json::from_str(profile)?;
+    Ok(machine
+        .machine_extern
+        .factory_resins
+        .iter()
+        .map(resin_print_config)
+        .collect())
+}
+
+fn resin_print_config(resin: &Value) -> crate::slicer::PrintConfig {
+    let slice = &resin["slicepara"];
+    let ext = &resin["slice_extpara"];
+    let property = &resin["property"];
+    let stored = archived_print_settings(slice);
     let defaults = crate::slicer::PrintConfig::default();
-    Ok(crate::slicer::PrintConfig {
+    let nonnegative =
+        |object: &Value, key: &str| object[key].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    let integer =
+        |object: &Value, key: &str| object[key].as_u64().and_then(|v| u32::try_from(v).ok());
+    let enabled = |object: &Value, key: &str| {
+        object[key]
+            .as_bool()
+            .unwrap_or_else(|| integer(object, key).is_some_and(|v| v != 0))
+    };
+    let name = |key: &str, default: String| {
+        property[key]
+            .as_str()
+            .filter(|v| !v.trim().is_empty() && !v.contains('@'))
+            .map(str::to_owned)
+            .unwrap_or(default)
+    };
+    let motion = |prefix: &str, fallback: [crate::slicer::MotionStep; 2]| {
+        std::array::from_fn(|i| {
+            let stage = &ext["multi_state_paras"][format!("{prefix}_{i}")];
+            crate::slicer::MotionStep {
+                height: nonnegative(stage, "height").unwrap_or(fallback[i].height),
+                up_speed: nonnegative(stage, "up_speed").unwrap_or(fallback[i].up_speed),
+                down_speed: nonnegative(stage, "down_speed").unwrap_or(fallback[i].down_speed),
+            }
+        })
+    };
+    let shrinkage_scale = ["x", "y", "z"].map(|axis| {
+        nonnegative(&ext["material_scale_xyz"], axis)
+            .filter(|v| (0.000_01..=9.99).contains(v))
+            .unwrap_or(1.0)
+    });
+    crate::slicer::PrintConfig {
         layer_height_mm: stored.layer_height_mm.unwrap_or(defaults.layer_height_mm),
         bottom_layers: stored.bottom_layers.unwrap_or(defaults.bottom_layers),
         bottom_exposure_s: stored
@@ -153,8 +207,30 @@ pub(crate) fn workshop_print_config(profile: &[u8]) -> Result<crate::slicer::Pri
         lift_height_mm: stored.lift_height_mm.unwrap_or(defaults.lift_height_mm),
         lift_speed_mm_s: stored.lift_speed_mm_s.unwrap_or(defaults.lift_speed_mm_s),
         off_time_s: stored.off_time_s.unwrap_or(defaults.off_time_s),
-        ..defaults
-    })
+        retract_speed_mm_s: nonnegative(slice, "zdown_speed").filter(|v| *v > 0.0),
+        wait_before_lift_s: nonnegative(slice, "wait_before_lift").unwrap_or(0.0),
+        wait_after_lift_s: nonnegative(slice, "wait_after_lift").unwrap_or(0.0),
+        bottom_off_time_s: nonnegative(slice, "bott_off_time"),
+        bottom_wait_before_lift_s: nonnegative(slice, "bott_wait_before_lift").unwrap_or(0.0),
+        bottom_wait_after_lift_s: nonnegative(slice, "bott_wait_after_lift").unwrap_or(0.0),
+        two_stage_motion: enabled(ext, "multi_state_used"),
+        normal_motion: motion("normal", defaults.normal_motion),
+        bottom_motion: motion("bott", defaults.bottom_motion),
+        transition_layers: integer(ext, "transition_layercount").unwrap_or(0),
+        anti_alias: integer(slice, "anti_count")
+            .filter(|v| (1..=4).contains(v))
+            .unwrap_or(1),
+        random_erode_shell: enabled(slice, "use_random_erode"),
+        shrinkage_scale,
+        release_film: name("film_name", defaults.release_film),
+        setting_name: name("setting_name", defaults.setting_name),
+        resin_brand: name("brand_name", defaults.resin_brand),
+        resin_name: name("resin_name", defaults.resin_name),
+        resin_density_g_ml: nonnegative(property, "density").unwrap_or(defaults.resin_density_g_ml),
+        resin_price: nonnegative(property, "price").unwrap_or(defaults.resin_price),
+        resin_volume_ml: nonnegative(property, "volume").unwrap_or(defaults.resin_volume_ml),
+        currency: name("currency", defaults.currency),
+    }
 }
 
 /// Converts a sliced PWSZ job into the lightweight ACV scene consumed by the
@@ -164,10 +240,23 @@ pub fn export_viewer_scene(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
 ) -> Result<PwszViewerReport> {
+    export_viewer_scene_with_print_config(input, output).map(|(report, _)| report)
+}
+
+/// Also returns the complete active print profile when present in the archive.
+pub fn export_viewer_scene_with_print_config(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<(PwszViewerReport, Option<crate::slicer::PrintConfig>)> {
     let output = output.as_ref();
     let mut job = PwszArchive::open(input)?;
     let machine = job.metadata.machine.clone();
-    let archived_settings = active_resin_settings(&job.metadata.machine_extern);
+    let resin = active_resin(&job.metadata.machine_extern);
+    let archived_settings = resin
+        .and_then(|value| value.get("slicepara"))
+        .map(archived_print_settings)
+        .unwrap_or_default();
+    let print_config = resin.map(resin_print_config);
     let indices = job.metadata.layer_indices.clone();
     let parameters = job
         .metadata
@@ -191,7 +280,7 @@ pub fn export_viewer_scene(
     write_u32(&mut file, indices.len() as u32)?;
     let mut contour_count = 0_u64;
     let mut segment_count = 0_u64;
-    for index in indices {
+    for &index in &indices {
         let parameter = parameters.get(&index).ok_or(Error::Protocol(
             "PWSZ layer image has no matching layer parameters",
         ))?;
@@ -212,6 +301,12 @@ pub fn export_viewer_scene(
         contour_count += contours.len() as u64;
         segment_count += segments.len() as u64;
     }
+    let estimates = archived_estimates(
+        &job.metadata.print_info,
+        print_config.as_ref(),
+        indices.iter().map(|index| &parameters[index]),
+    );
+    write_print_estimates(&mut file, &estimates)?;
     file.flush()?;
     let first = job
         .metadata
@@ -233,7 +328,7 @@ pub fn export_viewer_scene(
         .iter()
         .take_while(|parameter| (parameter.exposure_time - normal_exposure).abs() > f64::EPSILON)
         .count() as u32;
-    Ok(PwszViewerReport {
+    let report = PwszViewerReport {
         layer_count: job.metadata.layers.count,
         contour_count,
         segment_count,
@@ -259,7 +354,80 @@ pub fn export_viewer_scene(
             .unwrap_or_else(|| first.zup_speed.unwrap_or(0.0)),
         off_time_s: archived_settings.off_time_s,
         single_layer_job: job.metadata.layers.count == 1,
-    })
+    };
+    Ok((report, print_config))
+}
+
+fn archived_estimates<'a>(
+    info: &PrintInfo,
+    print: Option<&PrintConfig>,
+    layers: impl ExactSizeIterator<Item = &'a LayerParameters>,
+) -> PrintEstimates {
+    let archived_time = info.print_time.or_else(|| {
+        info.sub_estimated_infos
+            .iter()
+            .filter_map(|item| item.estimated_time)
+            .max()
+    });
+    let resin_ml = info.volume.or_else(|| {
+        let mut amounts = info
+            .sub_estimated_infos
+            .iter()
+            .filter_map(|item| item.estimated_volume);
+        amounts.next().map(|first| first + amounts.sum::<f64>())
+    });
+    let count = layers.len();
+    let mut elapsed = 0.0;
+    let mut cumulative = layers
+        .map(|layer| {
+            let mut exposure = layer.exposure_time;
+            let overhead = if let Some(print) = print {
+                let bottom = layer.layer_index < print.bottom_layers;
+                // The controller stores the base exposure when firmware
+                // handles the transition. Preserve explicit per-layer values.
+                if !bottom && (exposure - print.exposure_s).abs() < 1e-5 {
+                    exposure = layer_exposure(print, layer.layer_index);
+                }
+                layer_overhead(print, bottom)
+            } else if let (Some(height), Some(speed)) = (layer.zup_height, layer.zup_speed) {
+                if speed > 0.0 {
+                    2.0 * height / speed
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let duration = exposure + overhead;
+            if duration.is_finite() {
+                elapsed += duration.max(0.0);
+            }
+            elapsed
+        })
+        .collect::<Vec<_>>();
+    // Preserve the archived total, which can include printer-specific
+    // timing. Apportion it using the duration of each layer.
+    if let Some(total) = archived_time {
+        for (i, seconds) in cumulative.iter_mut().enumerate() {
+            let fraction = if elapsed > 0.0 {
+                *seconds / elapsed
+            } else {
+                (i + 1) as f64 / count as f64
+            };
+            *seconds = fraction * total as f64;
+        }
+    }
+    let mut layer_seconds = cumulative
+        .into_iter()
+        .map(|seconds| seconds.round() as u64)
+        .collect::<Vec<_>>();
+    if let (Some(last), Some(total)) = (layer_seconds.last_mut(), archived_time) {
+        *last = total;
+    }
+    PrintEstimates {
+        layer_seconds,
+        resin_ml,
+    }
 }
 
 fn coordinate_key(value: f32) -> u32 {

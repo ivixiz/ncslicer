@@ -650,6 +650,8 @@ pub struct SceneImport {
     pub project: SceneProject,
     pub names: Vec<String>,
     pub plate_id: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub geometry_partitions: BTreeMap<u32, [u32; 2]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1273,6 +1275,7 @@ pub fn import_scene_plate(
         project.config.print = crate::pwsz::workshop_print_config(&profile)?;
     }
     let mut names = Vec::new();
+    let mut geometry_partitions = BTreeMap::new();
     let mut meshes = BTreeMap::new();
     let mut viewport_meshes = BTreeMap::new();
     let mut mesh_budget = MAX_TOTAL_BYTES / 12;
@@ -1354,6 +1357,17 @@ pub fn import_scene_plate(
         }
         let group = tree_group_from_node(&data)?;
         let state = editor.as_ref().and_then(|state| state.parts.get(&id));
+        if let Some(ranges @ [cavity, lattice]) = state.and_then(|part| part.geometry_partitions) {
+            let faces = node
+                .mesh_ids
+                .iter()
+                .map(|mesh| meshes[mesh].faces.len())
+                .sum::<usize>();
+            if cavity == 0 || cavity > lattice || lattice as usize > faces {
+                return Err(invalid(format!("invalid hollow mesh ranges for mainnode {id}")));
+            }
+            geometry_partitions.insert(id, ranges);
+        }
         let supports = match state {
             Some(state) => state.supports.clone(),
             None => group.support_settings()?,
@@ -1367,6 +1381,7 @@ pub fn import_scene_plate(
                 WorkshopSupportSource::Regenerate
             }),
             support_rotation_z_deg: None,
+            support_source_xy_mm: None,
             source_type: SceneObjectType::Model,
             visible: state.map_or(node.mask != 0, |part| part.visible),
             transform: Transform {
@@ -1389,6 +1404,7 @@ pub fn import_scene_plate(
         project,
         names,
         plate_id: selected.map(|plate| plate.id),
+        geometry_partitions,
     })
 }
 

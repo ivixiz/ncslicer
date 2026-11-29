@@ -4,6 +4,9 @@
 
 Unofficial async Rust library and diagnostic CLI for interacting with Anycubic resin 3D printers. The protocol was reverse-engineered from Anycubic Photon Workshop 4.1.8 and tested on an Anycubic Photon Mono M7 Pro. 
 
+NCSlicer is the Qt desktop application. It uses the `anycubicstudio` CLI and
+Rust library for Anycubic slicing and printer integration.
+
 The project supports two independent communication paths:
 
 * **Anycubic Cloud:** printer and file listing, status retrieval, PWSZ upload, print start, pause, resume, and cancellation;
@@ -85,6 +88,16 @@ cmake --build viewer/build --parallel
 target/release/anycubicstudio gui
 ```
 
+**Hollow/Punching** is under **Settings → Transform → Scale**. Apply creates an
+inner shell with optional cavity filtering and BCC or FCC infill. In Punching
+mode, click a selected model to cut a round hole and press Esc to leave the
+mode. The edited mesh is used for slicing and saved inside the PWSCENE.
+
+On x86-64 Linux, these operations use Photon Workshop 4.1.8 geometry DLLs
+through Wine. CMake builds the helper when `clang`, `llvm-dlltool`, and
+`lld-link` are available. Set `ANYCUBIC_WORKSHOP_DIR` to the installation
+directory if it differs from `/mnt/C/Program Files/AnycubicPhotonWorkshop`.
+
 Objects may also be supplied together at startup:
 
 ```bash
@@ -97,7 +110,7 @@ the viewer's non-interactive regression mode. It runs each real importer and
 returns a non-zero status unless every supplied source becomes a scene object:
 
 ```bash
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer --smoke-import \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer --smoke-import \
   test/test.step test/test.3mf test/test.svg test/testRGB.svg test/test.pwsz
 ```
 
@@ -107,7 +120,7 @@ errors and the command that caused them are written to the terminal.
 The same mode can exercise snapshot history after a real import:
 
 ```bash
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer --smoke-history test/test.stl
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer --smoke-history test/test.stl
 ```
 
 It verifies both transform and print-setting Undo/Redo.
@@ -115,7 +128,7 @@ It verifies both transform and print-setting Undo/Redo.
 The support popup has its own focus/redraw regression check:
 
 ```bash
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer \
   --smoke-support-preview test/test.stl
 ```
 
@@ -127,7 +140,7 @@ The combined imported-PWSZ/model priority and drag acceptance have a separate
 order-independent check:
 
 ```bash
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer \
   --smoke-pwsz-workflow test/test.pwsz test/test.stl
 ```
 
@@ -569,7 +582,7 @@ target/release/anycubicstudio pcb-viewer-scene \
   --drill board-PTH.drl \
   --exposure 60 --drill-mode clear
 
-target/release/anycubic-viewer board.acv
+target/release/NCSlicer board.acv
 
 target/release/anycubicstudio pcb-slice \
   board-F_Cu.gbr board-photoresist.pwsz \
@@ -654,9 +667,11 @@ The choice is stored with the scene object.
 Every PCB object's 3D preview is exported separately for selection, but uses
 the complete PCB set to calculate the common KiCad source centre. Therefore
 the pre-slice Gerber and drill display uses the same coordinates as final
-slicing. `Align PCB layers` copies the anchor Gerber's exact translation, Z
-rotation, uniform scale and effective mirror to all selected PCB layers; with
-only one PCB layer selected it aligns every visible PCB layer to that anchor.
+slicing. `Align PCB layers` uses the layer at the lowest Z in the group as its
+reference. It copies that layer's translation, Z rotation, uniform XY scale
+and effective mirror, then regenerates the layer previews in the shared PCB
+coordinate frame. With one PCB layer selected, the group is all visible PCB
+layers.
 
 Press `Slice` to compose the exact UV layer. The viewer overlays its cyan
 cross-section at the real Z height over translucent 3D objects. Press `Run`
@@ -812,7 +827,7 @@ available without the GUI:
 
 ```bash
 target/release/anycubicstudio pwsz-viewer-scene job.pwsz job.acv
-target/release/anycubic-viewer job.acv
+target/release/NCSlicer job.acv
 ```
 
 Each generated PWSZ contains three rendered model previews, per-layer vector
@@ -862,7 +877,7 @@ that can be opened later or by another process:
 ```bash
 target/release/anycubicstudio viewer-scene \
   model.stl model.acv --supports medium
-target/release/anycubic-viewer model.acv
+target/release/NCSlicer model.acv
 ```
 
 The `.acv` file is an internal inspection format, not a printer format and not
@@ -892,7 +907,7 @@ Run it on an OpenGL-enabled desktop.
 ```bash
 OPENCASCADE_ROOT=/home/dima/Documents/Code/C/opencascade cargo build --release --offline --lib --bins
 cmake --build viewer/build --parallel 2
-target/release/anycubic-viewer --smoke-navigation test/16.11.pwscene
+target/release/NCSlicer --smoke-navigation test/16.11.pwscene
 ```
 
 OpenCascade supplies B-Rep tessellation for STEP and IGES. PWSCENE already
@@ -1480,9 +1495,10 @@ either the matching SDK headers/import library, or a separately validated
 Windows bridge around these three exported APIs plus deterministic reference
 outputs for Light/Medium/Heavy and tree support.
 
-If `viewer` cannot find its executable, set `ANYCUBIC_VIEWER` to an absolute
-path. The default search checks the slicer binary's directory,
-`target/release/anycubic-viewer`, and `viewer/build/anycubic-viewer`. The viewer
+If `anycubicstudio viewer` cannot find NCSlicer, set `ANYCUBIC_VIEWER` to its
+absolute path. The default search checks the slicer binary's directory,
+`target/release/NCSlicer`, and `viewer/build/NCSlicer`. On Linux, the build
+also links the old `anycubic-viewer` launch path to NCSlicer. NCSlicer
 requires a graphical session and OpenGL 3.3; it is not intended for headless
 servers. PWSZ generation itself is headless and does not depend on Qt/OpenGL.
 
@@ -2254,7 +2270,7 @@ on the same thread; the caller must not free it.
 cargo test --lib -- --test-threads=2
 cargo build --release -j 2
 cmake --build viewer/build --parallel 2
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer \
   --smoke-support-preview test/test.stl
 ```
 
@@ -2317,7 +2333,7 @@ another Viewer window.
 Use **File → Save project** to save the active 3D plate as an editable PWSCENE.
 The archive embeds the meshes, part visibility and placement, printer settings,
 and compatible Workshop support graphs. Custom support settings are retained
-for Anycubic Studio. PCB artwork is outside the native 3D project format.
+for NCSlicer. PCB artwork is outside the native 3D project format.
 
 ```bash
 ref='/mnt/C/Users/amper/Desktop/Final_Print/9.11.pwscene'
@@ -2427,7 +2443,7 @@ replace checking every contact and collision in the actual model.
 
 ```bash
 cmake --build viewer/build -j 2
-QT_QPA_PLATFORM=offscreen target/release/anycubic-viewer \
+QT_QPA_PLATFORM=offscreen target/release/NCSlicer \
   --smoke-live test/test.stl
 ```
 

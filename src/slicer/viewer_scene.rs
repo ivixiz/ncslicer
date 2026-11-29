@@ -8,6 +8,7 @@ use crate::Result;
 
 use super::{
     SlicerConfig,
+    estimate::PrintEstimates,
     geometry::LayerSlice,
     mesh::{Mesh, Triangle, Vec3},
 };
@@ -25,6 +26,26 @@ pub(crate) fn write_viewer_scene(
     write_viewer_scene_with_support_parts(output, config, model, &supports.triangles, &[], layers)
 }
 
+pub(super) fn write_sliced_viewer_scene(
+    output: &Path,
+    config: &SlicerConfig,
+    model: &Mesh,
+    supports: &Mesh,
+    layers: &[LayerSlice],
+    estimates: &PrintEstimates,
+) -> Result<()> {
+    write_scene(
+        output,
+        config,
+        model,
+        None,
+        &supports.triangles,
+        &[],
+        layers,
+        Some(estimates),
+    )
+}
+
 pub(super) fn write_viewer_scene_with_support_parts(
     output: &Path,
     config: &SlicerConfig,
@@ -33,7 +54,9 @@ pub(super) fn write_viewer_scene_with_support_parts(
     raft_walls: &[Triangle],
     layers: &[LayerSlice],
 ) -> Result<()> {
-    write_scene(output, config, model, None, supports, raft_walls, layers)
+    write_scene(
+        output, config, model, None, supports, raft_walls, layers, None,
+    )
 }
 
 /// Version 2 interleaves corner normals with the model positions. Other
@@ -45,9 +68,10 @@ pub(super) fn write_viewer_model_with_normals(
     normals: &[[Vec3; 3]],
 ) -> Result<()> {
     debug_assert_eq!(model.triangles.len(), normals.len());
-    write_scene(output, config, model, Some(normals), &[], &[], &[])
+    write_scene(output, config, model, Some(normals), &[], &[], &[], None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_scene(
     output: &Path,
     config: &SlicerConfig,
@@ -56,6 +80,7 @@ fn write_scene(
     supports: &[Triangle],
     raft_walls: &[Triangle],
     layers: &[LayerSlice],
+    estimates: Option<&PrintEstimates>,
 ) -> Result<()> {
     let mut timings = super::timing::Timings::new("ACV");
     let mut file = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
@@ -98,8 +123,26 @@ fn write_scene(
             }
         }
     }
+    if let Some(estimates) = estimates {
+        write_print_estimates(&mut file, estimates)?;
+    }
     file.flush()?;
     timings.lap("buffered scene export");
+    Ok(())
+}
+
+/// Optional trailer shared by final slices and PWSZ inspection scenes.
+/// Older ACV files end immediately after the layer contours.
+pub(crate) fn write_print_estimates(
+    file: &mut impl Write,
+    estimates: &PrintEstimates,
+) -> std::io::Result<()> {
+    file.write_all(b"ACVSTAT1")?;
+    file.write_all(&estimates.resin_ml.unwrap_or(-1.0).to_le_bytes())?;
+    write_u32(file, estimates.layer_seconds.len() as u32)?;
+    for seconds in &estimates.layer_seconds {
+        file.write_all(&seconds.to_le_bytes())?;
+    }
     Ok(())
 }
 

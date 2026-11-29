@@ -34,6 +34,25 @@ impl LayerSlice {
     pub fn area(&self) -> f64 {
         self.signed_twice_area.abs() * 0.5
     }
+
+    pub(super) fn scale_to_plate(&mut self, [x, y, z]: [f64; 3]) {
+        let scale_point = |point: &mut Vec2| {
+            point.x *= x;
+            point.y *= y;
+        };
+        for point in self.contours.iter_mut().flatten() {
+            scale_point(point);
+        }
+        for segment in &mut self.segments {
+            scale_point(&mut segment.start);
+            scale_point(&mut segment.end);
+        }
+        for (bound, factor) in self.bounds.iter_mut().zip([x, y, x, y]) {
+            *bound *= factor;
+        }
+        self.z *= z;
+        self.signed_twice_area *= x * y;
+    }
 }
 
 #[cfg(test)]
@@ -190,7 +209,8 @@ fn slice_mesh_with_orientation(
     }
 
     let cancelled = super::live::cancellation_probe();
-    let preserve_winding = matches!(orientation, ContourOrientation::MeshWinding);
+    let directed = !matches!(orientation, ContourOrientation::Nested);
+    let directed_tolerance = stitch_tolerance_mm.min(0.000025);
     super::parallel::install(|| {
         bins.into_par_iter()
             .enumerate()
@@ -206,15 +226,27 @@ fn slice_mesh_with_orientation(
                 let raw_segments = candidates
                     .into_iter()
                     .filter_map(|triangle| {
-                        intersect_triangle(mesh.triangles[triangle], section_z, preserve_winding)
+                        intersect_triangle(mesh.triangles[triangle], section_z, directed)
                     })
                     .collect::<Vec<_>>();
-                let mut contours = if preserve_winding {
-                    // The indexed raft mesh was already welded on import. Keep
-                    // adjacent wall subdivisions distinct down to that scale.
-                    stitch_directed_segments(&raw_segments, stitch_tolerance_mm.min(0.000025))
-                } else {
-                    stitch_segments(&raw_segments, stitch_tolerance_mm, maximum_gap_mm)
+                let mut contours = match orientation {
+                    ContourOrientation::Nested => {
+                        stitch_segments(&raw_segments, stitch_tolerance_mm, maximum_gap_mm)
+                    }
+                    ContourOrientation::PositiveUnion => {
+                        // Nearby branch and joint edges can weld to the same
+                        // endpoints. The directed walk preserves both solids
+                        // and avoids cancelling their boundary by parity.
+                        stitch_directed_segments(&raw_segments, directed_tolerance).or_else(|_| {
+                            // Imported supports can have gaps or mixed face
+                            // directions. Keep the repair path for those meshes.
+                            stitch_segments(&raw_segments, stitch_tolerance_mm, maximum_gap_mm)
+                        })
+                    }
+                    ContourOrientation::MeshWinding => {
+                        // The indexed raft mesh was already welded on import.
+                        stitch_directed_segments(&raw_segments, directed_tolerance)
+                    }
                 }
                 .map_err(|message| {
                     Error::InvalidModel(format!("layer {index} at z={z:.6} mm: {message}"))
@@ -451,7 +483,7 @@ fn stitch_directed_segments(
     if let Some(index) = balance.iter().position(|value| *value != 0) {
         let point = nodes[index];
         return Err(format!(
-            "open directed support-base contour near ({:.6}, {:.6})",
+            "open directed support contour near ({:.6}, {:.6})",
             point.x, point.y
         ));
     }

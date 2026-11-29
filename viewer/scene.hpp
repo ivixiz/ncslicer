@@ -6,10 +6,14 @@
 #include <QVector2D>
 #include <QVector3D>
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+class QTemporaryDir;
 
 constexpr double M7_BUILD_X = 223.64199829101563;
 constexpr double M7_BUILD_Y = 126.4800033569336;
@@ -27,6 +31,11 @@ struct ModelBoundsBlock {
     QVector3D maximum;
 };
 
+struct PrintEstimates {
+    QVector<quint64> layer_seconds;
+    std::optional<double> resin_ml;
+};
+
 struct SceneData {
     std::vector<std::pair<quint64, double>> prepared_model_lifts;
     QVector<float> model_vertices;
@@ -34,10 +43,13 @@ struct SceneData {
     QVector<float> model_motion_vertices;
     QVector<float> support_vertices;
     QVector<LayerData> layers;
+    std::optional<PrintEstimates> print_estimates;
     QVector<ModelBoundsBlock> model_bounds_blocks;
     QVector3D build_volume{M7_BUILD_X, M7_BUILD_Y, M7_BUILD_Z};
     QVector3D minimum{-1.0f, -1.0f, 0.0f};
     QVector3D maximum{1.0f, 1.0f, 1.0f};
+    QVector3D source_minimum = minimum;
+    QVector3D source_maximum = maximum;
 };
 
 struct ManualSupport {
@@ -201,6 +213,26 @@ struct SupportSettings {
 
 enum class SceneObjectType { Model, Gerber, Drill, Svg, ViewerScene, PrintJob };
 
+struct LiveShapeKey {
+    QString input;
+    std::optional<quint32> workshop_node;
+    bool saved_supports;
+    QVector3D rotation;
+    QVector3D scale;
+    float z;
+    std::array<double, 3> build_volume;
+    double layer_height;
+    quint64 settings_revision;
+
+    bool operator==(const LiveShapeKey &other) const {
+        return std::tie(input, workshop_node, saved_supports, rotation, scale, z,
+                        build_volume, layer_height, settings_revision) ==
+               std::tie(other.input, other.workshop_node, other.saved_supports,
+                        other.rotation, other.scale, other.z, other.build_volume,
+                        other.layer_height, other.settings_revision);
+    }
+};
+
 struct PcbSettings {
     double exposure = 60.0;
     QString drill_mode = "clear";
@@ -216,9 +248,16 @@ struct SceneObject {
     QString path;
     // Keep imported mesh references stable when Save replaces their archive.
     QString workshop_source_backup;
+    // Shared by clipboard copies and undo snapshots until the last reference is gone.
+    std::shared_ptr<QTemporaryDir> edited_mesh_directory;
+    QString edited_mesh_path;
+    // The preview orders triangles by exterior, cavity and lattice.
+    qsizetype cavity_first = 0;
+    qsizetype lattice_first = 0;
     std::optional<quint32> workshop_node;
     bool workshop_saved_supports = false;
     float support_rotation_z = 0.0f;
+    std::optional<QVector2D> support_source_xy;
     QString display_name;
     bool visible = true;
     bool selected = false;
@@ -245,17 +284,20 @@ struct SceneObject {
     qint64 visual_source_modified = 0;
     // Transient production geometry; never serialized as a printable job.
     QVector<float> live_supports;
-    QByteArray live_key;
+    quint64 support_settings_revision = 0;
+    std::optional<LiveShapeKey> live_key;
     QVector2D live_requested_xy;
+    std::optional<QVector2D> live_source_xy;
     QVector2D live_support_origin;
     float live_support_rotation_z = 0.0f;
-    QVector2D live_support_minimum;
-    QVector2D live_support_maximum;
+    QVector3D live_support_minimum;
+    QVector3D live_support_maximum;
     double live_lift = 0.0;
     int live_support_count = 0;
     bool live_dirty = true;
     bool live_valid = false;
 
+    QVector2D supportReferenceOrigin(const QVector2D &position) const;
     QMatrix4x4 supportPlacementTransform(const QVector2D &source_origin, float source_yaw) const {
         QMatrix4x4 transform;
         transform.translate(display_transform(0, 3), display_transform(1, 3), 0);
@@ -279,9 +321,11 @@ struct SceneObject {
 
     bool isModel() const { return type == SceneObjectType::Model; }
     const QString &sourcePath() const {
+        if (!edited_mesh_path.isEmpty())
+            return edited_mesh_path;
         return workshop_source_backup.isEmpty() ? path : workshop_source_backup;
     }
-    void updateModelTransform();
+    void updateModelTransform(float uniform_scale_ratio = 0.0f);
     bool isArtwork() const {
         return type == SceneObjectType::Gerber || type == SceneObjectType::Drill ||
                type == SceneObjectType::Svg;

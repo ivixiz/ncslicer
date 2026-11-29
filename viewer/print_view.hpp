@@ -16,9 +16,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 class QMouseEvent;
+class QPainter;
 class QWheelEvent;
 
 class PrintView final : public QOpenGLWidget, protected QOpenGLFunctions {
@@ -27,8 +29,9 @@ public:
     using SelectionHandler = std::function<void(int, Qt::KeyboardModifiers)>;
     using BoxSelectionHandler =
         std::function<void(const std::vector<int> &, Qt::KeyboardModifiers)>;
-    using TransformHandler = std::function<void(GizmoMode, QVector3D)>;
+    using TransformHandler = std::function<void(GizmoMode, QVector3D, float, const QVector3D &)>;
     using TransformFinishedHandler = std::function<void()>;
+    using PunchHandler = std::function<void(int, const QVector3D &, const QVector3D &)>;
 
     explicit PrintView(QWidget *parent = nullptr);
     ~PrintView() override;
@@ -48,23 +51,36 @@ public:
     void setSlicedSupports(const QVector<float> &vertices);
     void setLiveSupports(const std::vector<std::unique_ptr<SceneObject>> &objects);
     void setObjects(const std::vector<std::unique_ptr<SceneObject>> &objects);
+    void setArtwork(const std::vector<std::unique_ptr<SceneObject>> &objects);
+    void cacheClipboardRanges(const std::vector<int> &indices);
+    bool appendClipboardInstances(const std::vector<std::unique_ptr<SceneObject>> &objects);
+    void removeObjectInstances(const std::vector<int> &index_map);
+    bool restoreObjectInstances(const std::vector<std::unique_ptr<SceneObject>> &previous,
+                                const std::vector<std::unique_ptr<SceneObject>> &objects);
+    quint64 supportBufferGeneration() const { return m_support_generation; }
+    std::optional<QVector<float>> cachedSupports(quint64 id, quint64 generation) const;
     void updateObjectTransforms(const std::vector<std::unique_ptr<SceneObject>> &objects);
+    void updateLiveSupportVisibility(const std::vector<std::unique_ptr<SceneObject>> &objects);
     void setGizmoMode(GizmoMode mode);
     void setRotationZOnly(bool enabled);
-    void setMinimumSelectedScale(float scale);
+    void setGizmoScaleLimits(float minimum, float maximum);
     void setSelectionHandler(SelectionHandler handler);
     void setBoxSelectionHandler(BoxSelectionHandler handler);
     void setTransformHandler(TransformHandler handler);
     void setTransformFinishedHandler(TransformFinishedHandler handler);
+    void setPunchHandler(PunchHandler handler);
     void resetCamera();
     void zoomToFit();
     void setZoomBoxEnabled(bool enabled);
+    std::optional<QPointF> platePositionAt(const QPointF &position) const;
     bool runNavigationSmokeTest(QString &error);
 
 protected:
     void initializeGL() override;
     void resizeGL(int width, int height) override;
     void paintGL() override;
+    bool event(QEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -83,12 +99,25 @@ private:
         int motion_count = 0;
         QVector3D minimum{};
         QVector3D maximum{};
+        QVector<float> live_vertices{};
     };
     struct PickBounds {
         QVector3D minimum;
         QVector3D maximum;
         bool valid = false;
         bool selected = false;
+    };
+    struct ClipboardRanges {
+        Range model;
+        Range supports;
+        Range artwork;
+    };
+    struct PackedInstance {
+        ClipboardRanges ranges;
+        QVector<float> preview_vertices;
+        QVector<float> motion_vertices;
+        QVector<float> support_vertices;
+        QVector<LayerData> artwork_layers;
     };
     struct TriangleBlock {
         int first = 0;
@@ -101,6 +130,11 @@ private:
     struct DrawSpan {
         int first = 0;
         int count = 0;
+    };
+    struct RingHit {
+        int axis;
+        QPointF tangent;
+        float degrees_per_pixel;
     };
     struct ModelDraw {
         const Range *range;
@@ -115,6 +149,13 @@ private:
         quint64 last_used = 0;
         int uploaded = 0;
     };
+    struct LiveSupportBuffer {
+        QVector<float> vertices;
+        GLuint buffer = 0;
+        int uploaded = 0;
+        bool failed = false;
+        bool retained = false;
+    };
     class DetailUploader;
 
     void uploadIfReady();
@@ -123,8 +164,21 @@ private:
     void uploadBuffers();
     void appendLineVertex(QVector<float> &target, const QVector3D &point);
     void appendLine(QVector<float> &target, const QVector3D &first, const QVector3D &second);
+    void appendArtwork(const SceneObject &object, int index);
+    void cachePackedInstance(const SceneObject &object);
+    void remapDetailModels(const std::vector<int> &index_map);
     void makePlatform();
     void makeGizmo();
+    void updateGizmoGeometry(const std::vector<std::unique_ptr<SceneObject>> &objects);
+    bool showRotationRings() const;
+    const QVector3D &rotationRingCenter() const;
+    float rotationRingRadius() const;
+    std::optional<QPointF> projectRingPoint(const QVector4D &clip) const;
+    void drawRotationRings(QPainter &painter, const QMatrix4x4 &mvp) const;
+    std::optional<RingHit> pickRotationRing(const QPointF &position) const;
+    void beginObjectDrag(const QPointF &position, const std::optional<RingHit> &ring);
+    void updateObjectDrag(const QPointF &position);
+    void finishObjectDrag();
     void makeSliceOverlay();
     bool inspectingSupports() const;
     static constexpr int camera_settle_ms = 140;
@@ -134,9 +188,13 @@ private:
     void zoomToRectangle(const QRectF &rectangle);
     std::vector<ModelDraw> modelDraws(const QMatrix4x4 &mvp, std::vector<int> &details) const;
     void updateDetailModels(const std::vector<int> &details, std::vector<ModelDraw> &draws);
+    void updateLiveSupportBuffers(std::vector<const Range *> &draws);
+    bool uploadMeshChunk(GLuint &buffer, const QVector<float> &vertices, int &uploaded);
     void clearDetailModels();
+    void clearLiveSupportBuffers();
     void releaseDetailContext();
     static void setRangeBounds(Range &range, const float *vertices);
+    static Range liveSupportRange(const SceneObject &object, int index);
     static void appendPreparedGeometry(std::vector<Range> &ranges, QVector<float> &buffer,
                                        const QVector<float> &vertices, bool selected = false);
     void drawRange(QOpenGLBuffer &buffer, int first, int count, const QVector3D &colour,
@@ -160,7 +218,8 @@ private:
     bool screenRay(const QPointF &position, const QMatrix4x4 &mvp,
                    QVector3D &origin, QVector3D &direction) const;
     int pickModel(const QPointF &position, const QMatrix4x4 &mvp, QVector3D *hit = nullptr) const;
-    int pickModel(const QVector3D &origin, const QVector3D &direction, QVector3D *hit) const;
+    int pickModel(const QVector3D &origin, const QVector3D &direction, QVector3D *hit,
+                  QVector3D *normal = nullptr) const;
     QVector3D orbitPivot(const QPointF &position) const;
     int pickObject(const QPointF &position) const;
     std::vector<int> objectsInScreenRect(const QRectF &rect, bool crossing) const;
@@ -168,6 +227,7 @@ private:
     QVector<float> m_model_cpu;
     QVector<float> m_motion_model_cpu;
     std::vector<QVector<float>> m_exact_models;
+    PunchHandler m_punch_handler;
     QVector<float> m_sliced_model_cpu;
     QVector<float> m_support_cpu;
     QVector<float> m_sliced_support_cpu;
@@ -179,6 +239,9 @@ private:
     std::vector<Range> m_model_ranges;
     std::vector<Range> m_support_ranges;
     std::vector<Range> m_artwork_ranges;
+    std::vector<ClipboardRanges> m_clipboard_ranges;
+    std::unordered_map<quint64, PackedInstance> m_packed_instances;
+    quint64 m_support_generation = 0;
     std::vector<TriangleBlock> m_model_pick_blocks;
     std::vector<DrawSpan> m_slice_fill_ranges;
     std::vector<PickBounds> m_pick_bounds;
@@ -187,6 +250,7 @@ private:
     QVector3D m_minimum{-1.0f, -1.0f, 0.0f};
     QVector3D m_maximum{1.0f, 1.0f, 1.0f};
     QVector3D m_gizmo_center;
+    float m_gizmo_radius = 0.0f;
     QOpenGLShaderProgram m_program;
     QOpenGLVertexArrayObject m_vao;
     QOpenGLBuffer m_model_vbo{QOpenGLBuffer::VertexBuffer};
@@ -194,6 +258,7 @@ private:
     GLuint m_bound_buffer = 0;
     std::unique_ptr<DetailUploader> m_detail_uploader;
     std::vector<DetailModel> m_detail_models;
+    std::unordered_map<const float *, LiveSupportBuffer> m_live_support_buffers;
     quint64 m_model_generation = 0;
     quint64 m_detail_generation = 0;
     quint64 m_detail_frame = 0;
@@ -232,9 +297,10 @@ private:
     bool m_zoom_box_dragging = false;
     bool m_dragging_object = false;
     bool m_drag_unproject_valid = false;
+    bool m_drag_screen_rotation = false;
     bool m_rotation_z_only = false;
     bool m_moved = false;
-    int m_pressed_object = -1;
+    bool m_pick_on_rotate_click = false;
     int m_layer = 0;
     int m_slice_fill_quad_first = 0;
     QRectF m_selection_rect;
@@ -245,12 +311,19 @@ private:
     QVector3D m_drag_start_world;
     QVector3D m_drag_emitted_move;
     QVector3D m_drag_rotation_axis{0.0f, 0.0f, 1.0f};
+    std::optional<RingHit> m_drag_ring;
+    float m_drag_ring_radius = 0.0f;
+    int m_hovered_ring = -1;
     float m_drag_last_angle = 0.0f;
     float m_drag_angle_total = 0.0f;
-    float m_drag_emitted_angle = 0.0f;
-    float m_drag_start_radius = 0.0f;
-    int m_drag_emitted_scale_steps = 0;
-    int m_minimum_selected_scale = 1;
+    float m_drag_scale = 1.0f;
+    float m_drag_scale_reference = 32.0f;
+    QPointF m_drag_scale_direction;
+    float m_minimum_scale_factor = 0.05f;
+    float m_maximum_scale_factor = 8.0f;
+    float m_drag_minimum_scale = 0.05f;
+    float m_drag_maximum_scale = 8.0f;
+    GizmoMode m_drag_mode = GizmoMode::Move;
     GizmoMode m_gizmo_mode = GizmoMode::Move;
     SelectionHandler m_selection_handler;
     BoxSelectionHandler m_box_selection_handler;

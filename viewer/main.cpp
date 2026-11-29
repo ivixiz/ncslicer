@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QOpenGLContext>
 #include <QPixmap>
+#include <QSettings>
 #include <QSurfaceFormat>
 
 int main(int argc, char *argv[]) {
@@ -21,8 +22,16 @@ int main(int argc, char *argv[]) {
     QSurfaceFormat::setDefaultFormat(format);
 
     QApplication application(argc, argv);
-    QCoreApplication::setApplicationName("Anycubic Studio");
-    QCoreApplication::setOrganizationName("AnycubicStudioCommunity");
+    QCoreApplication::setApplicationName("NCSlicer");
+    QCoreApplication::setOrganizationName("NCSlicer");
+    {
+        QSettings settings;
+        if (settings.allKeys().isEmpty()) {
+            const QSettings previous("AnycubicStudioCommunity", "Anycubic Studio");
+            for (const auto &key : previous.allKeys())
+                settings.setValue(key, previous.value(key));
+        }
+    }
     const QStringList required_icons = {
         ":/icons/abort.png",  ":/icons/redo.png",   ":/icons/undo.png",
         ":/icons/scale.png",  ":/icons/move.png",   ":/icons/pause.png",

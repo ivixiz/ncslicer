@@ -17,6 +17,14 @@
         <file alias="recent.png">icons/recentFolder_40.png</file>
         <file alias="rotate.png">icons/rotate_40.png</file>
         <file alias="layout.png">icons/autoLayout_40.png</file>
+        <file alias="part.png">icons/part_40.png</file>
+        <file alias="part2D.png">icons/part2D_40.png</file>
+        <file alias="supports.png">icons/supports_40.png</file>
+        <file alias="settings.png">icons/settings_40.png</file>
+        <file alias="zoneSize.png">icons/zoneSize_40.png</file>
+        <file alias="cloud.png">icons/cloud_40.png</file>
+        <file alias="supportsOpacity.png">icons/supportsOpacity_40.png</file>
+        <file alias="partVisibility.png">icons/partVisibility_40.png</file>
         <file>icons/dimDeltaX_40.png</file>
         <file>icons/dimDeltaY_40.png</file>
         <file>icons/dimDeltaZ_40.png</file>
@@ -31,5 +39,13 @@
         <file>icons/dimScaleZ_40.png</file>
         <file>icons/center_40.png</file>
         <file>icons/alignLayers_40.png</file>
+        <file>icons/featureShell_40.png</file>
+        <file>icons/wallThickness_40.png</file>
+        <file>icons/accuracy_40.png</file>
+        <file>icons/number_40.png</file>
+        <file>icons/shadedEdges_40.png</file>
+        <file>icons/none_40.png</file>
+        <file>icons/bodyCenteredCubic_40.png</file>
+        <file>icons/faceCenteredCubic_40.png</file>
     </qresource>
 </RCC>

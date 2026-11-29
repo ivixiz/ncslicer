@@ -14,6 +14,7 @@ use crate::{Error, Result};
 
 use super::{
     SlicerConfig,
+    estimate::{PrintEstimates, VOLUME_STEP_MM, VolumeGroup, layer_motion, resin_ml, volume_groups},
     geometry::LayerSlice,
     mesh::{Mesh, Vec3},
     render::{RenderedImage, render_previews},
@@ -26,6 +27,8 @@ const INNER_FOOTER: u32 = 0x005d_2d2d; // "--]\0"
 const SCENE_LAYERS_MAGIC: u32 = 0x2d2d_2d3c; // "<---"
 const SCENE_LAYERS_FOOTER: u32 = 0x3e2d_2d2d; // "--->"
 
+pub(super) const FACTORY_PROFILE: &str = include_str!("../../assets/m7_pro_factory_profile.pwsp");
+
 pub(crate) fn write_pwsz(
     output: &Path,
     input: &Path,
@@ -33,13 +36,12 @@ pub(crate) fn write_pwsz(
     model: &Mesh,
     supports: &Mesh,
     layers: &[LayerSlice],
-    volume_mm3: f64,
-) -> Result<()> {
+) -> Result<PrintEstimates> {
     let mut timings = super::timing::Timings::new("output");
     let previews = render_previews(model, supports)?;
     timings.lap("preview rendering");
     write_pwsz_with_previews(
-        output, input, config, model, supports, layers, volume_mm3, &previews, false,
+        output, input, config, model, supports, layers, &previews, None,
     )
 }
 
@@ -51,12 +53,16 @@ pub(crate) fn write_pwsz_with_previews(
     model: &Mesh,
     supports: &Mesh,
     layers: &[LayerSlice],
-    volume_mm3: f64,
     previews: &[RenderedImage],
-    pcb_mode: bool,
-) -> Result<()> {
+    pcb_volume_mm3: Option<f64>,
+) -> Result<PrintEstimates> {
     let mut timings = super::timing::Timings::new("PWSZ");
     super::live::check_cancelled()?;
+    let pcb_mode = pcb_volume_mm3.is_some();
+    let volumes = volume_groups(config, layers, pcb_mode)?;
+    let volume_ml = pcb_volume_mm3.map_or_else(|| resin_ml(&volumes), |volume| volume / 1000.0);
+    let estimates = PrintEstimates::for_slice(&config.print, layers.len(), volume_ml);
+    timings.lap("print estimates");
     let mut archive = ZipWriter::new(BufWriter::with_capacity(256 * 1024, File::create(output)?));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     write_json(
@@ -68,7 +74,7 @@ pub(crate) fn write_pwsz_with_previews(
     write_json(
         &mut archive,
         "print_info.json",
-        &print_info(config, layers, volume_mm3),
+        &print_info(config, &estimates),
         options,
     )?;
     write_json(
@@ -139,7 +145,7 @@ pub(crate) fn write_pwsz_with_previews(
     write_member(
         &mut archive,
         "calc_layer_volumes.data",
-        &encode_layer_volumes(config, layers),
+        &encode_layer_volumes(&volumes),
         options,
     )?;
     write_member(
@@ -150,7 +156,7 @@ pub(crate) fn write_pwsz_with_previews(
     )?;
     archive.finish()?.flush()?;
     timings.lap("scene and finish");
-    Ok(())
+    Ok(estimates)
 }
 
 pub(super) fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<Value> {
@@ -162,8 +168,7 @@ pub(super) fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<V
     // belong to this slice.  In particular, the resin catalogue and firmware
     // timing tables are not optional even though the printer consumes neither
     // of them directly from an already-rasterised PWSZ.
-    let mut profile: Value =
-        serde_json::from_str(include_str!("../../assets/m7_pro_factory_profile.pwsp"))?;
+    let mut profile: Value = serde_json::from_str(FACTORY_PROFILE)?;
 
     set_profile_value(&mut profile, "/machine_type/name", json!(machine.name))?;
     set_profile_value(
@@ -218,7 +223,49 @@ pub(super) fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<V
     )?;
     set_profile_value(&mut profile, "/machine_extern/alias", json!(machine.name))?;
 
+    let name = format!(
+        "{}@{}@{}@{}",
+        print.resin_brand, print.resin_name, print.release_film, print.setting_name
+    );
+    let factory = profile
+        .pointer("/machine_extern/factory_resins")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol(
+            "bundled M7 Pro profile is missing its resin catalogue",
+        ))?;
+    let template = factory
+        .iter()
+        .find(|resin| {
+            resin.pointer("/property/name").and_then(Value::as_str) == Some(name.as_str())
+        })
+        .or_else(|| {
+            factory.iter().find(|resin| {
+                resin
+                    .pointer("/property/brand_name")
+                    .and_then(Value::as_str)
+                    == Some(&print.resin_brand)
+                    && resin
+                        .pointer("/property/resin_name")
+                        .and_then(Value::as_str)
+                        == Some(&print.resin_name)
+                    && resin.pointer("/property/film_name").and_then(Value::as_str)
+                        == Some(&print.release_film)
+            })
+        });
+    if let Some(template) = template.cloned() {
+        set_profile_value(&mut profile, "/machine_extern/user_resins/0", template)?;
+    }
+    set_profile_value(&mut profile, "/machine_extern/active_resins", json!([name]))?;
     let property = "/machine_extern/user_resins/0/property";
+    for (field, value) in [
+        ("name", json!(name)),
+        ("brand_name", json!(print.resin_brand)),
+        ("resin_name", json!(print.resin_name)),
+        ("film_name", json!(print.release_film)),
+        ("setting_name", json!(print.setting_name)),
+    ] {
+        set_profile_value(&mut profile, &format!("{property}/{field}"), value)?;
+    }
     set_profile_value(
         &mut profile,
         &format!("{property}/currency"),
@@ -245,17 +292,46 @@ pub(super) fn machine_profile(config: &SlicerConfig, pcb_mode: bool) -> Result<V
         ("bott_layers", json!(print.bottom_layers)),
         ("bott_time", json!(print.bottom_exposure_s)),
         ("bott_time_dual", json!(print.bottom_exposure_s)),
-        ("bott_off_time", json!(print.off_time_s)),
-        ("bott_wait_before_lift", json!(0.0)),
-        ("bott_wait_after_lift", json!(0.0)),
+        ("bott_off_time", json!(print.bottom_off_time())),
+        (
+            "bott_wait_before_lift",
+            json!(print.bottom_wait_before_lift_s),
+        ),
+        (
+            "bott_wait_after_lift",
+            json!(print.bottom_wait_after_lift_s),
+        ),
         ("exposure_time", json!(print.exposure_s)),
         ("off_time", json!(print.off_time_s)),
-        ("zdown_speed", json!(print.lift_speed_mm_s)),
+        ("wait_before_lift", json!(print.wait_before_lift_s)),
+        ("wait_after_lift", json!(print.wait_after_lift_s)),
+        ("zdown_speed", json!(print.retract_speed())),
         ("zthick", json!(print.layer_height_mm)),
         ("zup_height", json!(print.lift_height_mm)),
         ("zup_speed", json!(print.lift_speed_mm_s)),
+        ("anti_count", json!(print.anti_alias)),
+        (
+            "use_random_erode",
+            json!(u8::from(print.random_erode_shell)),
+        ),
     ] {
         set_profile_value(&mut profile, &format!("{slice}/{field}"), value)?;
+    }
+    let extended = "/machine_extern/user_resins/0/slice_extpara";
+    let [x, y, z] = print.shrinkage_scale;
+    for (field, value) in [
+        ("multi_state_used", json!(u8::from(print.two_stage_motion))),
+        ("transition_layercount", json!(print.transition_layers)),
+        (
+            "multi_state_paras",
+            json!({
+                "bott_0": print.bottom_motion[0], "bott_1": print.bottom_motion[1],
+                "normal_0": print.normal_motion[0], "normal_1": print.normal_motion[1],
+            }),
+        ),
+        ("material_scale_xyz", json!({"x": x, "y": y, "z": z})),
+    ] {
+        set_profile_value(&mut profile, &format!("{extended}/{field}"), value)?;
     }
 
     if pcb_mode {
@@ -280,52 +356,46 @@ fn set_profile_value(profile: &mut Value, pointer: &str, value: Value) -> Result
     Ok(())
 }
 
-fn print_info(config: &SlicerConfig, layers: &[LayerSlice], volume_mm3: f64) -> Value {
-    let volume = volume_mm3 / 1000.0;
+fn print_info(config: &SlicerConfig, estimates: &PrintEstimates) -> Value {
+    let volume = estimates.resin_ml.unwrap_or_default();
     let weight = volume * config.print.resin_density_g_ml;
     let cost = if config.print.resin_volume_ml > 0.0 {
         volume * config.print.resin_price / config.print.resin_volume_ml
     } else {
         0.0
     };
-    let print_time = estimated_print_time(config, layers.len());
+    let print_time = estimates.total_seconds();
+    let model_layers_count = estimates.layer_seconds.len();
     json!({
         "cost":cost, "currency":config.print.currency,
-        "model_layers_count":layers.len(), "print_time":print_time,
+        "model_layers_count":model_layers_count, "print_time":print_time,
         "sub_estimated_infos":[{
             "estimated_cost":cost, "estimated_cost_currency":config.print.currency,
             "estimated_time":print_time, "estimated_volume":volume,
-            "estimated_weight":weight, "model_layers_count":layers.len()
+            "estimated_weight":weight, "model_layers_count":model_layers_count
         }],
         "volume":volume, "weight":weight
     })
-}
-
-fn estimated_print_time(config: &SlicerConfig, layer_count: usize) -> u64 {
-    let bottom = config.print.bottom_layers.min(layer_count as u32) as usize;
-    let exposure = bottom as f64 * config.print.bottom_exposure_s
-        + (layer_count - bottom) as f64 * config.print.exposure_s;
-    let movement = layer_count as f64
-        * (2.0 * config.print.lift_height_mm / config.print.lift_speed_mm_s
-            + config.print.off_time_s);
-    (exposure + movement).round() as u64
 }
 
 fn layers_controller(config: &SlicerConfig, layers: &[LayerSlice]) -> Value {
     let parameters = layers
         .iter()
         .map(|layer| {
+            let bottom = layer.index < config.print.bottom_layers;
+            let (lift_time, _, height) = layer_motion(&config.print, bottom);
             json!({
-                "exposure_time": if layer.index < config.print.bottom_layers {
+                "exposure_time": if bottom {
                     config.print.bottom_exposure_s
                 } else {
                     config.print.exposure_s
                 },
                 "layer_index":layer.index,
-                "layer_minheight":layer.index as f64 * config.print.layer_height_mm,
+                "layer_minheight":layer.index as f32 * config.print.layer_height_mm as f32,
                 "layer_thickness":config.print.layer_height_mm,
-                "zup_height":config.print.lift_height_mm,
-                "zup_speed":config.print.lift_speed_mm_s
+                "zup_height":height,
+                "zup_speed":if lift_time > 0.0 { height / lift_time }
+                            else { config.print.lift_speed_mm_s }
             })
         })
         .collect::<Vec<_>>();
@@ -473,33 +543,20 @@ fn encode_scene(model: &Mesh, supports: &Mesh, layers: &[LayerSlice]) -> Vec<u8>
     output
 }
 
-/// The container layout is confirmed, while the M7 firmware's adaptive
-/// sampling policy is not. We emit deterministic four-layer volume groups.
-fn encode_layer_volumes(config: &SlicerConfig, layers: &[LayerSlice]) -> Vec<u8> {
-    let groups = layers.chunks(4).collect::<Vec<_>>();
+fn encode_layer_volumes(groups: &[VolumeGroup]) -> Vec<u8> {
     let mut output = Vec::with_capacity(16 + groups.len() * 48);
     push_u32(&mut output, 0x2025_1024);
-    push_f32(&mut output, 0.2);
+    push_f32(&mut output, VOLUME_STEP_MM);
     push_u32(&mut output, 1);
     push_u32(&mut output, groups.len() as u32);
     for group in groups {
-        push_u32(&mut output, group[0].index);
-        push_f32(
-            &mut output,
-            (group[0].index as f64 * config.print.layer_height_mm) as f32,
-        );
-        push_f32(
-            &mut output,
-            (group.len() as f64 * config.print.layer_height_mm) as f32,
-        );
+        push_u32(&mut output, group.index);
+        push_f32(&mut output, group.start_z);
+        push_f32(&mut output, group.thickness);
         for _ in 0..8 {
             push_u32(&mut output, 0);
         }
-        let volume = group
-            .iter()
-            .map(|layer| layer.area() * config.print.layer_height_mm)
-            .sum::<f64>();
-        push_f32(&mut output, volume as f32);
+        push_f32(&mut output, group.volume_mm3);
     }
     output
 }
@@ -567,7 +624,52 @@ fn png_chunk(output: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slicer::{MotionStep, PrintConfig};
     use crate::slicer::geometry::{EncodedSegment, Vec2};
+
+    #[test]
+    fn advanced_print_settings_round_trip_through_active_resin_and_time() {
+        let mut config = SlicerConfig::default();
+        let step = |height, up_speed, down_speed| MotionStep {
+            height,
+            up_speed,
+            down_speed,
+        };
+        config.print = PrintConfig {
+            release_film: "NFEP".into(),
+            setting_name: "high_quality_print".into(),
+            bottom_layers: 2,
+            bottom_exposure_s: 20.0,
+            exposure_s: 2.0,
+            off_time_s: 1.0,
+            wait_before_lift_s: 0.4,
+            wait_after_lift_s: 0.6,
+            bottom_off_time_s: Some(3.0),
+            bottom_wait_before_lift_s: 4.0,
+            bottom_wait_after_lift_s: 5.0,
+            retract_speed_mm_s: Some(3.5),
+            two_stage_motion: true,
+            normal_motion: [step(2.0, 2.0, 4.0), step(6.0, 3.0, 2.0)],
+            bottom_motion: [step(3.0, 1.0, 3.0), step(0.0, 0.0, 0.0)],
+            transition_layers: 2,
+            anti_alias: 4,
+            random_erode_shell: true,
+            shrinkage_scale: [1.12, 0.98, 1.05],
+            ..PrintConfig::default()
+        };
+        let profile = machine_profile(&config, false).unwrap();
+        assert_eq!(
+            profile["machine_extern"]["active_resins"][0],
+            "Anycubic@abs_like_resin_v2@NFEP@high_quality_print"
+        );
+        let parsed =
+            crate::pwsz::workshop_print_config(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert_eq!(parsed, config.print);
+        assert_eq!(layer_motion(&config.print, false), (3.0, 3.5, 8.0));
+        assert_eq!(layer_motion(&config.print, true), (3.0, 1.0, 3.0));
+        let estimates = PrintEstimates::for_slice(&config.print, 6, 0.0);
+        assert_eq!(estimates.total_seconds(), 132);
+    }
 
     #[test]
     fn pwsz_layer_matches_recovered_binary_layout() {

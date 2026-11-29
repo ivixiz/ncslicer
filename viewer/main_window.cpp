@@ -16,6 +16,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDebug>
@@ -31,6 +32,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QGridLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -48,6 +50,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -81,6 +84,7 @@
 #include <functional>
 #include <limits>
 #include <utility>
+#include <tuple>
 
 #ifdef Q_OS_UNIX
 #include <signal.h>
@@ -93,9 +97,42 @@ constexpr auto recent_imports_key = "import/recentFiles";
 constexpr qsizetype recent_imports_limit = 12;
 constexpr int minimum_right_dock_width = 256;
 
+class PartsList final : public QListWidget {
+protected:
+    QItemSelectionModel::SelectionFlags selectionCommand(const QModelIndex &index,
+                                                        const QEvent *event) const override {
+        if (event && (event->type() == QEvent::MouseButtonPress ||
+                      event->type() == QEvent::MouseButtonRelease) &&
+            static_cast<const QMouseEvent *>(event)->button() == Qt::RightButton)
+            return QItemSelectionModel::NoUpdate;
+        return QListWidget::selectionCommand(index, event);
+    }
+};
+
 class PartListDelegate final : public QStyledItemDelegate {
 public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    using RenameHandler = std::function<void(const QSet<quint64> &, const QString &)>;
+
+    PartListDelegate(QListWidget *list, RenameHandler rename)
+        : QStyledItemDelegate(list), m_list(list), m_rename(std::move(rename)) {}
+
+    void clearRenameHandler() { m_rename = {}; }
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &,
+                          const QModelIndex &) const override {
+        auto *editor = new NameEditor(parent);
+        // Focus loss can change the selection. Apply to the parts that were
+        // selected when this editor opened.
+        for (const auto *item : m_list->selectedItems())
+            editor->part_ids.insert(item->data(Qt::UserRole).toULongLong());
+        return editor;
+    }
+
+    void setModelData(QWidget *widget, QAbstractItemModel *, const QModelIndex &) const override {
+        const auto *editor = static_cast<const NameEditor *>(widget);
+        if (m_rename)
+            m_rename(editor->part_ids, editor->text());
+    }
 
 protected:
     void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override {
@@ -104,6 +141,16 @@ protected:
         if (foreground.isValid())
             option->palette.setBrush(QPalette::HighlightedText, foreground.value<QBrush>());
     }
+
+private:
+    class NameEditor final : public QLineEdit {
+    public:
+        using QLineEdit::QLineEdit;
+        QSet<quint64> part_ids;
+    };
+
+    QListWidget *m_list;
+    RenameHandler m_rename;
 };
 
 void stopBackgroundCli(QProcess *process) {
@@ -167,6 +214,34 @@ protected:
         event->setAccepted(step.isAccepted());
     }
 };
+
+void scrollSpinBoxPrecisely(QAbstractSpinBox &spinbox, QWheelEvent &wheel) {
+    auto *decimal = qobject_cast<QDoubleSpinBox *>(&spinbox);
+    const double original_step = decimal ? decimal->singleStep() : 0.0;
+    const auto restore = qScopeGuard([decimal, original_step] {
+        if (decimal)
+            decimal->setSingleStep(original_step);
+    });
+    QPoint angle = wheel.angleDelta();
+    QPoint pixels = wheel.pixelDelta();
+    if (decimal) {
+        const double fine_step = original_step / 10.0;
+        const double digits = fine_step * std::pow(10.0, decimal->decimals());
+        if (std::abs(digits - std::round(digits)) > 1.0e-8)
+            decimal->setDecimals(decimal->decimals() + 1);
+        decimal->setSingleStep(fine_step);
+    } else {
+        // Counts and layer numbers advance only when a whole step accumulates.
+        const QPoint total = angle + spinbox.property("fineWheelRemainder").toPoint();
+        angle = {total.x() / 10, total.y() / 10};
+        spinbox.setProperty("fineWheelRemainder", total - angle * 10);
+        pixels /= 10.0;
+    }
+    QWheelEvent precise(spinbox.mapFromGlobal(wheel.globalPosition()), wheel.globalPosition(),
+                        pixels, angle, wheel.buttons(), Qt::NoModifier,
+                        wheel.phase(), wheel.inverted(), wheel.source(), wheel.pointingDevice());
+    QApplication::sendEvent(&spinbox, &precise);
+}
 
 template<class SpinBox = QDoubleSpinBox>
 QDoubleSpinBox *spin(double minimum, double maximum, double value, int decimals = 3,
@@ -259,6 +334,13 @@ QWidget *settingsPage(QWidget *content) {
     return scroll;
 }
 
+void setContextTabAvailable(QTabWidget *tabs, QWidget *page, bool available) {
+    const int index = tabs->indexOf(page);
+    // Qt's wheel navigation skips disabled tabs, including hidden pages.
+    tabs->setTabEnabled(index, available);
+    tabs->setTabVisible(index, available);
+}
+
 struct PrintFunctionCapabilities {
     bool preheating = true;
     bool automatic_feed = true;
@@ -328,6 +410,42 @@ bool usesAutomaticFrontMirror(const SceneObject &object, bool gerber_front_group
                : gerber_front_group;
 }
 
+bool usesSharedPcbOrigin(const SceneObject &object) {
+    return object.type == SceneObjectType::Gerber || object.type == SceneObjectType::Drill;
+}
+
+QVector3D rotateInWorld(const QVector3D &previous, const QVector3D &axis, float degrees) {
+    if (axis.x() == 0.0f && axis.y() == 0.0f)
+        return {previous.x(), previous.y(), std::remainder(previous.z() + axis.z() * degrees, 360.0f)};
+
+    // The project stores Rz * Ry * Rx. Pre-multiply the increment to rotate
+    // about the actual world axis, including when the model is already tilted.
+    QMatrix4x4 matrix;
+    matrix.rotate(degrees, axis);
+    matrix.rotate(previous.z(), 0, 0, 1);
+    matrix.rotate(previous.y(), 0, 1, 0);
+    matrix.rotate(previous.x(), 1, 0, 0);
+    const float cos_y = std::hypot(matrix(0, 0), matrix(1, 0));
+    const float y = qRadiansToDegrees(std::atan2(-matrix(2, 0), cos_y));
+    const float x = cos_y > 1.0e-6f
+        ? qRadiansToDegrees(std::atan2(matrix(2, 1), matrix(2, 2))) : previous.x();
+    const float z = cos_y > 1.0e-6f
+        ? qRadiansToDegrees(std::atan2(matrix(1, 0), matrix(0, 0)))
+        : qRadiansToDegrees(std::atan2(-matrix(0, 1), matrix(1, 1))) + (y >= 0.0f ? x : -x);
+    // Use the equivalent Euler representation nearest the previous one so
+    // that a small drag across 90° does not flip the other controls by 180°.
+    QVector3D primary(x, y, z);
+    QVector3D alternate(x + 180.0f, 180.0f - y, z + 180.0f);
+    for (int coordinate = 0; coordinate < 3; ++coordinate) {
+        primary[coordinate] = std::remainder(primary[coordinate] - previous[coordinate], 360.0f);
+        alternate[coordinate] = std::remainder(alternate[coordinate] - previous[coordinate], 360.0f);
+    }
+    QVector3D result = previous + (primary.lengthSquared() <= alternate.lengthSquared() ? primary : alternate);
+    for (int coordinate = 0; coordinate < 3; ++coordinate)
+        result[coordinate] = std::remainder(result[coordinate], 360.0f);
+    return result;
+}
+
 QString typeName(SceneObjectType type) {
     switch (type) {
     case SceneObjectType::Model:
@@ -359,15 +477,14 @@ QString sourceTypeJson(SceneObjectType type) {
     }
 }
 
+QVector3D signedScale(const SceneObject &object, bool automatic_front = false) {
+    return {object.mirror_x || automatic_front ? -object.scale.x() : object.scale.x(),
+            object.mirror_y ? -object.scale.y() : object.scale.y(),
+            object.mirror_z ? -object.scale.z() : object.scale.z()};
+}
+
 QJsonObject transformJson(const SceneObject &object, bool gerber_front_group) {
-    QVector3D scale = object.scale;
-    const bool automatic_front = usesAutomaticFrontMirror(object, gerber_front_group);
-    if (object.mirror_x || automatic_front)
-        scale.setX(-scale.x());
-    if (object.mirror_y)
-        scale.setY(-scale.y());
-    if (object.mirror_z)
-        scale.setZ(-scale.z());
+    QVector3D scale = signedScale(object, usesAutomaticFrontMirror(object, gerber_front_group));
     if (object.isArtwork()) {
         const float uniform = std::abs(scale.x());
         scale.setY(std::copysign(uniform, scale.y()));
@@ -592,6 +709,68 @@ QJsonObject supportJson(const SupportSettings &support) {
     if (support.workshop_enabled)
         value["workshop"] = workshopSupportJson(support.workshop);
     return value;
+}
+
+const QJsonObject &defaultProjectTransform() {
+    static const QJsonObject transform{{"translation_mm", QJsonArray{0.0, 0.0, 0.0}},
+                                       {"rotation_deg", QJsonArray{0.0, 0.0, 0.0}},
+                                       {"scale", QJsonArray{1.0, 1.0, 1.0}},
+                                       {"auto_center_xy", true}, {"place_on_bed", true}};
+    return transform;
+}
+
+QJsonObject projectConfigJson(const std::array<double, 3> &zone, const QJsonObject &print) {
+    const QJsonObject machine{{"name", "Anycubic Photon Mono M7 Pro"},
+        {"resolution", QJsonArray{13312, 5120}}, {"build_volume_mm", QJsonArray{zone[0], zone[1], zone[2]}},
+        {"pixel_size_um", QJsonArray{16.799999237060547, 24.799999237060547}},
+        {"max_segments_per_layer", 100000}};
+    static const QJsonObject no_supports = supportJson(SupportSettings{});
+    return {{"machine", machine}, {"print", print}, {"transform", defaultProjectTransform()},
+            {"supports", no_supports}, {"xy_offset_mm", 0.0}, {"hollow", false}, {"gmsh_path", "gmsh"}};
+}
+
+QJsonObject projectObjectJson(const SceneObject &object, const QJsonObject &transform,
+                              const SupportSettings &supports, const QString &drill_mode, bool visible) {
+    const QJsonObject pcb{{"exposure_s", object.pcb.exposure}, {"auto_mirror_front_layers", false},
+                         {"invert", object.pcb.invert}, {"drill_mode", drill_mode},
+                         {"invert_margin_mm", object.pcb.invert_margin},
+                         {"simplify_tolerance_mm", object.pcb.simplify}};
+    QJsonObject data{{"input", object.sourcePath()}, {"source_type", sourceTypeJson(object.type)},
+                     {"visible", visible}, {"transform", transform},
+                     {"supports", supportJson(supports)}, {"pcb", pcb}};
+    if (object.workshop_node)
+        data["workshop_node"] = qint64(*object.workshop_node);
+    if (object.isModel()) {
+        data["workshop_supports"] = object.workshop_saved_supports ? "saved" : "regenerate";
+        data["support_rotation_z_deg"] = object.support_rotation_z;
+        if (object.support_source_xy) {
+            const auto source = *object.support_source_xy;
+            data["support_source_xy_mm"] = QJsonArray{source.x(), source.y()};
+        }
+    }
+    return data;
+}
+
+QJsonObject liveProjectJson(const std::vector<quint64> &ids, const std::vector<SceneObject> &models,
+                            const std::array<double, 3> &zone, double height) {
+    QJsonArray objects;
+    auto next = models.begin();
+    const QJsonObject unchanged{{"input", QString()}, {"source_type", "model"}, {"visible", false},
+                                 {"transform", defaultProjectTransform()}};
+    for (quint64 id : ids) {
+        // Keep the complete ID list for cache pruning. Only dirty models
+        // need input paths and support parameters in a Live calculation.
+        if (next != models.end() && next->id == id) {
+            auto transform = transformJson(*next, false);
+            transform["rotation_deg"] = QJsonArray{next->rotate.x(), next->rotate.y(), next->support_rotation_z};
+            objects.append(projectObjectJson(*next, transform, next->supports, next->pcb.drill_mode, true));
+            ++next;
+        } else {
+            objects.append(unchanged);
+        }
+    }
+    return {{"config", projectConfigJson(zone, QJsonObject{{"layer_height_mm", height}})},
+            {"objects", objects}};
 }
 
 WorkshopSupportSettings workshopSupportFromJson(const QJsonObject &object,
@@ -823,15 +1002,14 @@ SupportSettings supportFromJson(const QJsonObject &object) {
 }
 
 bool sameSupportSettings(const SupportSettings &left, const SupportSettings &right) {
-    return QJsonDocument(supportJson(left)).toJson(QJsonDocument::Compact) ==
-           QJsonDocument(supportJson(right)).toJson(QJsonDocument::Compact);
+    return supportJson(left) == supportJson(right);
 }
 
 } // namespace
 
 MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool non_interactive)
     : QMainWindow(parent), m_non_interactive(non_interactive) {
-    setWindowTitle("Anycubic Studio — unified plate editor");
+    setWindowTitle("NCSlicer");
     resize(1500, 900);
     setAcceptDrops(true);
     buildInterface();
@@ -852,6 +1030,11 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
     connect(m_cloud_config, &QLineEdit::textChanged, this, [this] { resetPrintStatus(); });
     connect(m_printer_id, &QLineEdit::textChanged, this, [this] { resetPrintStatus(); });
     m_live = new LiveSlicer(this);
+    m_output_label = new QLabel;
+    m_output_label->setTextFormat(Qt::PlainText);
+    m_output_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusBar()->addWidget(m_output_label, 1);
+    setOutputStatus("No prepared PWSZ. Press Slice.");
     m_live_status = new QLabel("Live supports: ready", this);
     statusBar()->addPermanentWidget(m_live_status);
     m_live->status = [this](const QString &text) { m_live_status->setText(text); };
@@ -870,11 +1053,12 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
             object.live_supports = item.supports;
             object.live_support_minimum = item.minimum;
             object.live_support_maximum = item.maximum;
-            const auto origin = item.metadata.value("planar_origin_mm").toArray();
-            object.live_support_origin = origin.size() == 2
-                ? QVector2D(origin.at(0).toDouble(), origin.at(1).toDouble())
-                : object.live_requested_xy;
-            object.live_support_rotation_z = object.support_rotation_z;
+            if (item.reference_origin)
+                object.live_support_origin = *item.reference_origin;
+            const auto source_xy = item.metadata.value("support_source_xy_mm").toArray();
+            object.live_source_xy = source_xy.size() == 2
+                ? std::optional(QVector2D(source_xy[0].toDouble(), source_xy[1].toDouble()))
+                : std::nullopt;
             // A failed/superseded background job must not drop the model back
             // onto the plate.  Auto lift is deterministic and is applied by
             // the UI before the expensive support calculation starts.
@@ -915,6 +1099,9 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
 }
 
 MainWindow::~MainWindow() {
+    // Qt can close editors and release the mouse grab during destruction.
+    static_cast<PartListDelegate *>(m_object_list->itemDelegate())->clearRenameHandler();
+    m_view->setTransformFinishedHandler({});
     if (m_slice_process)
         stopBackgroundCli(m_slice_process);
     // Destroy controller before widgets: a queued result must never access a
@@ -937,6 +1124,7 @@ void MainWindow::syncSupportPreview() {
     if (!isVisible() || !m_support_panel->isVisible() || !editor ||
         !editor->isVisible() || !model) {
         m_support_preview->hide();
+        m_support_preview->setFocusedParameter(nullptr, {}, {});
         return;
     }
     SupportSettings settings = model->supports;
@@ -945,7 +1133,10 @@ void MainWindow::syncSupportPreview() {
     QString label;
     for (QFormLayout *form : m_support_forms)
         if (auto *text = qobject_cast<QLabel *>(form->labelForField(editor))) label = text->text();
-    m_support_preview->setFocusedParameter(label);
+    if (label.isEmpty())
+        if (const auto *checkbox = qobject_cast<const QCheckBox *>(editor))
+            label = checkbox->text();
+    m_support_preview->setFocusedParameter(editor, label, editor->property("supportPreviewRegion").toString());
     // Leave the focused field AND its label unobscured. Fit to the current
     // monitor; the tool window must never activate itself or steal wheel focus.
     QPoint position = editor->mapToGlobal(QPoint(editor->width() + 12, editor->height() + 8));
@@ -961,47 +1152,32 @@ void MainWindow::syncSupportPreview() {
 void MainWindow::scheduleLive() {
     if (!m_live || (m_non_interactive && !m_live_test) || m_live_suspended || m_slice_overlay_active)
         return;
-    auto project = QJsonDocument::fromJson(projectJson()).object();
-    auto config = project.value("config").toObject();
-    // Exposure and motion settings do not change support geometry.
-    auto print = config.value("print").toObject();
-    const auto height = print.value("layer_height_mm");
-    print = QJsonObject{{"layer_height_mm", height}, {"bottom_layers", 5}, {"bottom_exposure_s", 28.0},
-        {"exposure_s", 1.8}, {"lift_height_mm", 8.0}, {"lift_speed_mm_s", 6.0}, {"off_time_s", 0.5},
-        {"resin_density_g_ml", 1.2}, {"resin_price", 220.0}, {"resin_volume_ml", 1000.0}, {"currency", "$"}};
-    config["print"] = print;
-    project["config"] = config;
-    QJsonArray ids, changed_ids;
-    auto serialized = project.value("objects").toArray();
-    int i = 0;
-    bool changed = false;
+    const std::array<double, 3> zone{m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()};
+    const double height = m_layer_height->value();
+    std::vector<quint64> ids;
+    std::vector<LiveTarget> targets;
+    std::vector<SceneObject> models;
+    bool visibility_changed = false;
+    bool lift_changed = false;
     for (auto &object : m_objects) {
-        if (!object->editable || !object->visible) continue;
-        ids.append(qint64(object->id));
-        const int index = i++;
-        auto data = serialized.at(index).toObject();
-        if (!object->isModel()) continue;
-        auto transform = data.value("transform").toObject();
-        auto rotation = transform.value("rotation_deg").toArray();
-        rotation.replace(2, object->support_rotation_z);
-        transform["rotation_deg"] = rotation;
-        data["transform"] = transform;
-        serialized.replace(index, data);
-        const auto offsets = transform.value("translation_mm").toArray();
-        transform["translation_mm"] = QJsonArray{0.0, 0.0, offsets.at(2)};
-        data["transform"] = transform;
-        const auto key = QJsonDocument(QJsonArray{config, data}).toJson(QJsonDocument::Compact);
-        const bool shape_changed = object->live_key != key;
+        if (!object->editable || !object->visible || !object->isModel())
+            continue;
+        ids.push_back(object->id);
+        const LiveShapeKey key{object->sourcePath(), object->workshop_node, object->workshop_saved_supports,
+                               {object->rotate.x(), object->rotate.y(), object->support_rotation_z},
+                               signedScale(*object), object->move.z(), zone, height,
+                               object->support_settings_revision};
+        const bool shape_changed = !object->live_key || !(*object->live_key == key);
         const auto position = object->move.toVector2D();
         bool moved_needs_work = false;
-        if (position != object->live_requested_xy) {
+        if (!object->support_source_xy && position != object->live_requested_xy) {
             moved_needs_work = !object->live_valid || !object->supports.manual.empty();
             if (!moved_needs_work && !object->live_supports.isEmpty()) {
                 const auto placement = object->liveSupportTransform();
                 const auto lo = object->live_support_minimum;
                 const auto hi = object->live_support_maximum;
-                const double half_x = m_zone[0]->value() * 0.5;
-                const double half_y = m_zone[1]->value() * 0.5;
+                const double half_x = zone[0] * 0.5;
+                const double half_y = zone[1] * 0.5;
                 for (float x : {lo.x(), hi.x()}) {
                     for (float y : {lo.y(), hi.y()}) {
                         const auto point = placement.map(QVector3D(x, y, 0));
@@ -1013,19 +1189,34 @@ void MainWindow::scheduleLive() {
         if (shape_changed || moved_needs_work) {
             object->live_key = key;
             object->live_dirty = true;
+            visibility_changed |= object->live_valid;
             object->live_valid = false;
-            if (shape_changed)
+            if (shape_changed) {
+                const double previous_lift = object->live_lift;
                 updateAutomaticSupportLift(*object);
-            changed = true;
+                lift_changed |= previous_lift != object->live_lift;
+            }
         }
         if (object->live_dirty) {
             object->live_requested_xy = position;
-            changed_ids.append(qint64(object->id));
+            // Live returns plate-space triangles at the requested XY and yaw.
+            // Match that pose using the preview mesh's origin, which can differ
+            // from the origin of the raw 3MF/STL mesh used by the backend.
+            if (object->rotate.z() == object->support_rotation_z)
+                object->live_support_origin = object->display_transform.column(3).toVector2D();
+            object->live_support_rotation_z = object->support_rotation_z;
+            targets.push_back({object->id, key, position, object->support_source_xy});
+            models.push_back(*object);
         }
     }
-    if (changed) m_view->updateObjectTransforms(m_objects); // Hide stale ranges, no VBO rebuild.
-    project["objects"] = serialized;
-    m_live->submit(project, ids, changed_ids);
+    if (lift_changed)
+        m_view->updateObjectTransforms(m_objects);
+    else if (visibility_changed)
+        m_view->updateLiveSupportVisibility(m_objects);
+    m_live->submit(std::move(ids), std::move(targets), std::move(models),
+                   [zone, height](const auto &active, const auto &dirty) {
+                       return liveProjectJson(active, dirty, zone, height);
+                   });
 }
 
 void MainWindow::buildInterface() {
@@ -1093,14 +1284,14 @@ void MainWindow::buildInterface() {
     toolbar->addSeparator();
     auto *gizmo_group = new QActionGroup(this);
     gizmo_group->setExclusive(true);
-    QAction *move = toolbar->addAction(QIcon(":/icons/move.png"), "Move");
+    m_move_action = toolbar->addAction(QIcon(":/icons/move.png"), "Move");
     QAction *rotate = toolbar->addAction(QIcon(":/icons/rotate.png"), "Rotate");
     QAction *scale = toolbar->addAction(QIcon(":/icons/scale.png"), "Scale");
-    for (QAction *action : {move, rotate, scale}) {
+    for (QAction *action : {m_move_action, rotate, scale}) {
         action->setCheckable(true);
         gizmo_group->addAction(action);
     }
-    move->setChecked(true);
+    m_move_action->setChecked(true);
     m_fit_action = toolbar->addAction(QIcon(":/icons/fit.png"), "Zoom to Fit");
     m_zoom_box_action = toolbar->addAction(QIcon(":/icons/zoomBox.png"), "Zoom Box");
     m_zoom_box_action->setCheckable(true);
@@ -1121,7 +1312,7 @@ void MainWindow::buildInterface() {
     connect(m_slice_action, &QAction::triggered, this, [this] { sliceScene(); });
     connect(m_print_action, &QAction::triggered, this, [this] { togglePrinting(); });
     connect(m_abort_action, &QAction::triggered, this, [this] { abortOperations(); });
-    connect(move, &QAction::triggered, this,
+    connect(m_move_action, &QAction::triggered, this,
             [this] { m_view->setGizmoMode(PrintView::GizmoMode::Move); });
     connect(rotate, &QAction::triggered, this,
             [this] { m_view->setGizmoMode(PrintView::GizmoMode::Rotate); });
@@ -1142,12 +1333,15 @@ void MainWindow::buildInterface() {
 
     m_parts_panel = new QWidget;
     auto *object_layout = new QVBoxLayout(m_parts_panel);
-    m_object_list = new QListWidget;
+    m_object_list = new PartsList;
+    m_object_list->setIconSize(QSize(20, 20));
     m_object_list->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_object_list->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_object_list->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_object_list->setItemDelegate(new PartListDelegate(m_object_list));
+    m_object_list->setItemDelegate(new PartListDelegate(m_object_list,
+        [this](const QSet<quint64> &ids, const QString &name) { applyPartNames(ids, name); }));
     object_layout->addWidget(m_object_list, 1);
-    auto *hint = new QLabel("Right-click selected parts to hide or show them. "
+    auto *hint = new QLabel("Right-click to manage parts. "
                             "Double-click a part to open Transform.");
     hint->setWordWrap(true);
     hint->setStyleSheet("color: #8e9bad;");
@@ -1155,26 +1349,43 @@ void MainWindow::buildInterface() {
     m_tabs = new QTabWidget;
     m_tabs->setUsesScrollButtons(true);
     m_transform_panel = buildTransformPanel();
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this] {
+        if (m_tabs->currentWidget() != m_transform_panel)
+            m_punch_mode->setChecked(false);
+    });
     m_support_panel = buildSupportPanel();
     m_pcb_panel = buildPcbPanel();
-    m_tabs->addTab(m_parts_panel, "Parts");
-    m_tabs->addTab(m_transform_panel, "Transform");
-    m_tabs->addTab(m_support_panel, "Supports");
-    m_tabs->addTab(m_pcb_panel, "PCB settings");
-    m_tabs->addTab(buildPrintPanel(), "Print & zone");
-    m_tabs->addTab(buildCloudPanel(), "Printer/Cloud");
+    m_tabs->addTab(m_parts_panel, QIcon(":/icons/part.png"), "Parts");
+    m_tabs->addTab(m_transform_panel, QIcon(":/icons/move.png"), "Transform");
+    m_tabs->addTab(m_support_panel, QIcon(":/icons/supports.png"), "Support");
+    m_tabs->addTab(m_pcb_panel, QIcon(":/icons/settings.png"), "Layer");
+    m_tabs->addTab(buildPrintPanel(), QIcon(":/icons/zoneSize.png"), "Print Zone");
+    m_tabs->addTab(buildCloudPanel(), QIcon(":/icons/cloud.png"), "Device");
     auto *settings_dock = new QDockWidget("Settings", this);
     settings_dock->setObjectName("settingsDock");
     settings_dock->setWidget(m_tabs);
+    auto *hidden_title = new QWidget(settings_dock);
+    hidden_title->setFixedHeight(0);
+    settings_dock->setTitleBarWidget(hidden_title);
+    connect(settings_dock, &QDockWidget::topLevelChanged, settings_dock,
+            [settings_dock, hidden_title](bool floating) {
+                settings_dock->setTitleBarWidget(floating ? nullptr : hidden_title);
+            });
     settings_dock->setMinimumWidth(minimum_right_dock_width);
     addDockWidget(Qt::RightDockWidgetArea, settings_dock);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_transform_panel), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_support_panel), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_pcb_panel), false);
+    for (auto *page : {m_transform_panel, m_support_panel, m_pcb_panel})
+        setContextTabAvailable(m_tabs, page, false);
 
     m_layer_dock = new QDockWidget("Layers", this);
     m_layer_dock->setObjectName("layersDock");
-    m_layer_dock->setWidget(buildLayersPanel());
+    QFont layers_title_font = m_layer_dock->font();
+    layers_title_font.setBold(true);
+    m_layer_dock->setFont(layers_title_font);
+    auto *layers_panel = buildLayersPanel();
+    QFont layers_content_font = layers_panel->font();
+    layers_content_font.setBold(false);
+    layers_panel->setFont(layers_content_font);
+    m_layer_dock->setWidget(layers_panel);
     m_layer_dock->setMinimumWidth(minimum_right_dock_width);
     addDockWidget(Qt::RightDockWidgetArea, m_layer_dock);
     splitDockWidget(settings_dock, m_layer_dock, Qt::Vertical);
@@ -1225,6 +1436,16 @@ QWidget *MainWindow::buildCentre() {
 QWidget *MainWindow::buildLayersPanel() {
     m_layer_controls = new QWidget;
     auto *layout = new QVBoxLayout(m_layer_controls);
+    auto *estimates = new QVBoxLayout;
+    estimates->setSpacing(2);
+    m_printing_time_label = new QLabel("Print time: —");
+    m_printing_time_label->setWordWrap(true);
+    m_printing_time_label->setToolTip(
+        "Total time, with the estimated time through the selected layer in parentheses.");
+    estimates->addWidget(m_printing_time_label);
+    m_resin_usage_label = new QLabel("Resin usage: —");
+    estimates->addWidget(m_resin_usage_label);
+    layout->addLayout(estimates);
     m_layer_number = new QSpinBox;
     m_layer_number->setAccessibleName("Layer number");
     m_layer_number->setToolTip("Layer number");
@@ -1232,30 +1453,45 @@ QWidget *MainWindow::buildLayersPanel() {
     m_layer_number->setKeyboardTracking(false);
     m_layer_number->setEnabled(false);
     fitNumericField(m_layer_number);
-    layout->addWidget(m_layer_number);
-    m_layer_label = new QLabel("0 layers · Z=0.000 mm");
-    m_layer_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    layout->addWidget(m_layer_label);
+    auto *layer_row = new QHBoxLayout;
+    m_layer_label = new QLabel("0 layers Z=0.000 mm");
+    layer_row->addWidget(m_layer_label);
+    layer_row->addWidget(m_layer_number, 1);
+    layout->addLayout(layer_row);
     m_layer_slider = new QSlider(Qt::Horizontal);
     m_layer_slider->setRange(0, 0);
     m_layer_slider->setEnabled(false);
     layout->addWidget(m_layer_slider);
-    const auto add_opacity = [this, layout](const QString &name, QSlider *&slider,
-                                            auto setter) {
+    auto *opacity = new QGroupBox("Opacity");
+    QFont opacity_title_font = opacity->font();
+    opacity_title_font.setBold(true);
+    opacity->setFont(opacity_title_font);
+    auto *opacity_grid = new QGridLayout(opacity);
+    opacity_grid->setColumnStretch(2, 1);
+    const auto add_opacity = [this, opacity, opacity_grid](int row, const QString &name,
+                                                  const QString &icon, QSlider *&slider,
+                                                  auto setter) {
+        auto *icon_label = new QLabel;
+        icon_label->setPixmap(QIcon(icon).pixmap(QSize(20, 20)));
         auto *name_label = new QLabel(name);
         auto *value_label = new QLabel;
+        QFont content_font = opacity->font();
+        content_font.setBold(false);
+        name_label->setFont(content_font);
+        value_label->setFont(content_font);
         value_label->setMinimumWidth(38);
         value_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         slider = new QSlider(Qt::Horizontal);
+        slider->setFont(content_font);
+        slider->setAccessibleName(name + " opacity");
         slider->setMinimumWidth(54);
         slider->setRange(0, 100);
         slider->setValue(22);
         slider->setEnabled(false);
-        auto *row = new QHBoxLayout;
-        row->addWidget(name_label);
-        row->addWidget(slider, 1);
-        row->addWidget(value_label);
-        layout->addLayout(row);
+        opacity_grid->addWidget(icon_label, row, 0);
+        opacity_grid->addWidget(name_label, row, 1);
+        opacity_grid->addWidget(slider, row, 2);
+        opacity_grid->addWidget(value_label, row, 3);
         connect(slider, &QSlider::valueChanged, this,
                 [setter, value_label](int value) {
                     value_label->setText(QString::number(value) + "%");
@@ -1263,10 +1499,11 @@ QWidget *MainWindow::buildLayersPanel() {
                 });
         value_label->setText(QString::number(slider->value()) + "%");
     };
-    add_opacity("Supports opacity", m_support_opacity,
+    add_opacity(0, "Supports", ":/icons/supportsOpacity.png", m_support_opacity,
                 [this](int value) { m_view->setSupportOpacity(value); });
-    add_opacity("Model opacity", m_model_opacity,
+    add_opacity(1, "Model", ":/icons/partVisibility.png", m_model_opacity,
                 [this](int value) { m_view->setModelOpacity(value); });
+    layout->addWidget(opacity);
     layout->addStretch();
 
     m_layer_timer = new QTimer(this);
@@ -1297,13 +1534,30 @@ QWidget *MainWindow::buildTransformPanel() {
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(4);
-    const auto section = [panel, layout](const QString &title) {
+    const auto section = [panel, layout](const QString &title, const QString &icon = {}) {
         if (layout->count() > 0) {
             auto *separator = new QFrame(panel);
             separator->setFrameShape(QFrame::HLine);
             layout->addWidget(separator);
         }
-        auto *heading = new QLabel(title, panel);
+        auto *heading = new QWidget(panel);
+        auto *heading_layout = new QHBoxLayout(heading);
+        heading_layout->setContentsMargins(0, 0, 0, 0);
+        heading_layout->setSpacing(6);
+        if (!icon.isEmpty()) {
+            auto *icon_label = new QLabel(heading);
+            icon_label->setPixmap(QIcon(":/icons/" + icon + ".png").pixmap(24, 24));
+            icon_label->setFixedSize(24, 24);
+            icon_label->setAlignment(Qt::AlignCenter);
+            icon_label->setToolTip(title);
+            heading_layout->addWidget(icon_label);
+        }
+        auto *heading_text = new QLabel(title, heading);
+        heading_layout->addWidget(heading_text);
+        heading_layout->addStretch();
+        auto heading_font = heading_text->font();
+        heading_font.setWeight(QFont::DemiBold);
+        heading_text->setFont(heading_font);
         heading->setStyleSheet("font-weight: 600;");
         layout->addWidget(heading);
         auto *rows = new QGridLayout;
@@ -1323,9 +1577,11 @@ QWidget *MainWindow::buildTransformPanel() {
         rows->addWidget(label, row, column);
     };
 
-    auto *move_rows = section("Move");
-    auto *rotate_rows = section("Rotate/Mirror");
-    auto *scale_rows = section("Scale");
+    auto *move_rows = section("Move", "move");
+    auto *rotate_rows = section("Rotate/Mirror", "rotate");
+    auto *scale_rows = section("Scale", "scale");
+    m_hollow_panel = buildHollowPanel(panel);
+    layout->addWidget(m_hollow_panel);
     auto *other_rows = section("Other");
     move_rows->setColumnStretch(1, 1);
     rotate_rows->setColumnStretch(1, 1);
@@ -1367,12 +1623,14 @@ QWidget *MainWindow::buildTransformPanel() {
     m_uniform_scaling->setChecked(true);
     m_uniform_scaling->setToolTip("Editing any scale axis sets the same factor on X, Y and Z.");
     scale_rows->addWidget(m_uniform_scaling, 3, 0, 1, 2);
-    // Z=0 is Auto; a negative model placement would be below the LCD and has
-    // no useful fixed-placement meaning.
+    m_constrain_positive_z = new QCheckBox("Constrain Z positive");
+    m_constrain_positive_z->setObjectName("constrainPositiveZ");
+    m_constrain_positive_z->setChecked(true);
+    m_constrain_positive_z->setToolTip("Reset negative model Z offsets to zero.");
+    move_rows->addWidget(m_constrain_positive_z, 3, 0, 1, 2);
     m_move[2]->setMinimum(0.0);
     m_move[2]->setToolTip(
-        "0 mm = Auto clearance from the support base/raft. Any positive value is an exact "
-        "fixed Z offset and is never changed by support generation.");
+        "0 mm = Auto clearance from the support base/raft. Nonzero values are fixed Z offsets.");
     auto *centre = new QPushButton(QIcon(":/icons/icons/center_40.png"), "Center X/Y");
     auto *snap_pcb = new QPushButton(QIcon(":/icons/icons/alignLayers_40.png"), "Align PCB layers");
     centre->setIconSize({20, 20});
@@ -1396,6 +1654,13 @@ QWidget *MainWindow::buildTransformPanel() {
     }
     connect(centre, &QPushButton::clicked, this, [this] { centreSelection(); });
     connect(snap_pcb, &QPushButton::clicked, this, [this] { snapArtworkSelection(); });
+    connect(m_constrain_positive_z, &QCheckBox::toggled, this, [this] {
+        if (constrainPlateZ(true)) {
+            invalidateSlice(false);
+            refreshView(false);
+        }
+        loadTransformControls();
+    });
     return settingsPage(panel);
 }
 
@@ -1604,89 +1869,95 @@ QWidget *MainWindow::buildSupportPanel() {
         return page_form;
     };
 
+    const auto detail_row = [](QFormLayout *form, const QString &label, QWidget *field, const char *region) {
+        form->addRow(label, field);
+        field->setProperty("supportPreviewRegion", region);
+    };
+
     auto *anchors = page("Anchors");
-    anchors->addRow("Support angle (°)", m_support_angle);
-    anchors->addRow("Anchor distance (mm)", m_support_spacing);
-    anchors->addRow("Border offset (mm)", m_support_contact_offset);
-    anchors->addRow("Reinforce lowest points", m_support_auto_island);
-    anchors->addRow("Lowest anchor distance (mm)", m_support_min_spacing);
-    anchors->addRow("Reinforce radius (mm)", m_ws_reinforce_radius);
-    anchors->addRow("Support inside hollowed model", m_support_detect_suction);
+    detail_row(anchors, "Support angle (°)", m_support_angle, "anchors");
+    detail_row(anchors, "Anchor distance (mm)", m_support_spacing, "anchors");
+    detail_row(anchors, "Border offset (mm)", m_support_contact_offset, "border");
+    detail_row(anchors, "Reinforce lowest points", m_support_auto_island, "anchors");
+    detail_row(anchors, "Lowest anchor distance (mm)", m_support_min_spacing, "anchors");
+    detail_row(anchors, "Reinforce radius (mm)", m_ws_reinforce_radius, "anchors");
+    detail_row(anchors, "Support inside hollowed model", m_support_detect_suction, "anchors");
 
     auto *connection = page("Connection");
     connection->addRow(new QLabel("Top model connection"));
-    connection->addRow("Distance in model (mm)", m_support_penetration);
-    connection->addRow("Top width (mm)", m_support_tip);
-    connection->addRow("Contact width (mm)", m_ws_top_contact_width);
-    connection->addRow("Ball contact", m_ws_top_ball_contact);
-    connection->addRow("Ball diameter (mm)", m_ws_top_ball_diameter);
-    connection->addRow("Top length (mm)", m_support_tip_height);
-    connection->addRow("Tip type", m_ws_top_tip_type);
+    detail_row(connection, "Distance in model (mm)", m_support_penetration, "tip");
+    detail_row(connection, "Top width (mm)", m_support_tip, "tip");
+    detail_row(connection, "Contact width (mm)", m_ws_top_contact_width, "tip");
+    detail_row(connection, "Ball contact", m_ws_top_ball_contact, "tip");
+    detail_row(connection, "Ball diameter (mm)", m_ws_top_ball_diameter, "tip");
+    detail_row(connection, "Top length (mm)", m_support_tip_height, "tip");
+    detail_row(connection, "Tip type", m_ws_top_tip_type, "tip");
     connection->addRow(new QLabel("Bottom model connection"));
-    connection->addRow("Distance in model (mm)", m_ws_bottom_distance);
-    connection->addRow("Top width (mm)", m_ws_bottom_top_width);
-    connection->addRow("Contact width (mm)", m_ws_bottom_contact_width);
-    connection->addRow("Ball contact", m_ws_bottom_ball_contact);
-    connection->addRow("Ball diameter (mm)", m_ws_bottom_ball_diameter);
-    connection->addRow("Length (mm)", m_ws_bottom_length);
-    connection->addRow("Min angle to surface (°)", m_ws_bottom_min_surface_angle);
-    connection->addRow("Max angle to vertical (°)", m_ws_bottom_max_vertical_angle);
+    detail_row(connection, "Distance in model (mm)", m_ws_bottom_distance, "bottom");
+    detail_row(connection, "Top width (mm)", m_ws_bottom_top_width, "bottom");
+    detail_row(connection, "Contact width (mm)", m_ws_bottom_contact_width, "bottom");
+    detail_row(connection, "Ball contact", m_ws_bottom_ball_contact, "bottom");
+    detail_row(connection, "Ball diameter (mm)", m_ws_bottom_ball_diameter, "bottom");
+    detail_row(connection, "Length (mm)", m_ws_bottom_length, "bottom");
+    detail_row(connection, "Min angle to surface (°)", m_ws_bottom_min_surface_angle, "bottom");
+    detail_row(connection, "Max angle to vertical (°)", m_ws_bottom_max_vertical_angle, "bottom");
     connection->addRow(new QLabel("Filter supports"));
-    connection->addRow("Max small pillar height (mm)", m_ws_small_pillar_height);
-    connection->addRow("Small pillar width (mm)", m_ws_small_pillar_width);
-    connection->addRow("Remove short supports", m_ws_remove_short);
-    connection->addRow("Short support length (mm)", m_ws_short_length);
+    detail_row(connection, "Max small pillar height (mm)", m_ws_small_pillar_height, "short");
+    detail_row(connection, "Small pillar width (mm)", m_ws_small_pillar_width, "short");
+    detail_row(connection, "Remove short supports", m_ws_remove_short, "short");
+    detail_row(connection, "Short support length (mm)", m_ws_short_length, "short");
     connection->addRow(new QLabel("Platform connection"));
-    connection->addRow("Enable platform connection", m_ws_platform_connection);
-    connection->addRow("Height (mm)", m_ws_platform_height);
-    connection->addRow("Radius (mm)", m_ws_platform_radius);
-    connection->addRow("Slope angle (°)", m_ws_platform_slope);
+    detail_row(connection, "Enable platform connection", m_ws_platform_connection, "foot");
+    detail_row(connection, "Height (mm)", m_ws_platform_height, "foot");
+    detail_row(connection, "Radius (mm)", m_ws_platform_radius, "foot");
+    detail_row(connection, "Slope angle (°)", m_ws_platform_slope, "foot");
 
     auto *bar = page("Bar");
-    bar->addRow("Polygon edge number", m_support_segments);
-    bar->addRow("Max. branch number", m_support_branch_max_children);
-    bar->addRow("Branch top width (mm)", m_support_branch_diameter);
-    bar->addRow("Branch bottom width (mm)", m_ws_branch_bottom_width);
-    bar->addRow("Trunk top width (mm)", m_support_trunk);
-    bar->addRow("Trunk bottom width (mm)", m_support_branch_max_trunk);
-    bar->addRow("Branch min. angle (°)", m_support_branch_angle);
-    bar->addRow("Branch max start height (mm)", m_support_branch_merge_distance);
-    bar->addRow("Enable cross connection", m_support_reinforcement);
-    bar->addRow("Start height (mm)", m_support_min_bracing_height);
-    bar->addRow("Cross bar width (mm)", m_support_reinforcement_thickness);
-    bar->addRow("Cross bar angle (°)", m_support_bracing_angle);
-    bar->addRow("Interval height (mm)", m_support_reinforcement_interval);
+    detail_row(bar, "Polygon edge number", m_support_segments, "trunk");
+    detail_row(bar, "Max. branch number", m_support_branch_max_children, "branch");
+    detail_row(bar, "Branch top width (mm)", m_support_branch_diameter, "branch");
+    detail_row(bar, "Branch bottom width (mm)", m_ws_branch_bottom_width, "branch");
+    detail_row(bar, "Trunk top width (mm)", m_support_trunk, "trunk");
+    detail_row(bar, "Trunk bottom width (mm)", m_support_branch_max_trunk, "trunk");
+    detail_row(bar, "Branch min. angle (°)", m_support_branch_angle, "branch");
+    detail_row(bar, "Branch max start height (mm)", m_support_branch_merge_distance, "branch");
+    detail_row(bar, "Enable cross connection", m_support_reinforcement, "bracing");
+    detail_row(bar, "Start height (mm)", m_support_min_bracing_height, "bracing");
+    detail_row(bar, "Cross bar width (mm)", m_support_reinforcement_thickness, "bracing");
+    detail_row(bar, "Cross bar angle (°)", m_support_bracing_angle, "bracing");
+    detail_row(bar, "Interval height (mm)", m_support_reinforcement_interval, "bracing");
 
     auto *base = page("Base");
-    base->addRow("Enable base plate", m_ws_base_enabled);
-    base->addRow("Plate offset (mm)", m_support_platform_outset);
-    base->addRow("Plate height (mm)", m_support_platform_thickness);
-    base->addRow("Slot angle (°)", m_ws_base_slope);
-    base->addRow("Plate type", m_support_raft_shape);
-    base->addRow("Enable perforation", m_ws_base_perforation);
-    base->addRow("Hole radius (mm)", m_ws_hole_radius);
-    base->addRow("Hole interval (mm)", m_ws_hole_interval);
-    base->addRow("Hole edge number", m_ws_hole_edges);
+    detail_row(base, "Enable base plate", m_ws_base_enabled, "base");
+    detail_row(base, "Plate offset (mm)", m_support_platform_outset, "base");
+    detail_row(base, "Plate height (mm)", m_support_platform_thickness, "base_edge");
+    detail_row(base, "Slot angle (°)", m_ws_base_slope, "base_edge");
+    detail_row(base, "Plate type", m_support_raft_shape, "base");
+    detail_row(base, "Enable perforation", m_ws_base_perforation, "hole");
+    detail_row(base, "Hole radius (mm)", m_ws_hole_radius, "hole");
+    detail_row(base, "Hole interval (mm)", m_ws_hole_interval, "hole_spacing");
+    detail_row(base, "Hole edge number", m_ws_hole_edges, "hole");
 
     auto *advanced = page("Advance");
-    advanced->addRow("Min. spacing from model (mm)", m_support_collision_clearance);
-    advanced->addRow("Max. offset from contact (mm)", m_support_max_unsupported);
-    advanced->addRow("Auto-reduction scale", m_support_pillar_taper);
-    advanced->addRow("Min. contact width (mm)", m_support_min_wall);
+    detail_row(advanced, "Min. spacing from model (mm)", m_support_collision_clearance, "branch");
+    detail_row(advanced, "Max. offset from contact (mm)", m_support_max_unsupported, "branch");
+    detail_row(advanced, "Auto-reduction scale", m_support_pillar_taper, "trunk");
+    detail_row(advanced, "Min. contact width (mm)", m_support_min_wall, "tip");
     advanced->addRow(new QLabel("Thin-wall detection"));
-    advanced->addRow("Scale of distance in thin-wall", m_ws_thin_wall_scale);
-    advanced->addRow("Min. distance in thin-wall (mm)", m_ws_thin_wall_min_distance);
+    detail_row(advanced, "Scale of distance in thin-wall", m_ws_thin_wall_scale, "anchors");
+    detail_row(advanced, "Min. distance in thin-wall (mm)", m_ws_thin_wall_min_distance, "anchors");
     advanced->addRow(new QLabel("Simplified support"));
-    advanced->addRow("Self-support offset (mm)", m_ws_self_support_offset);
-    advanced->addRow("Lowest surface self-support offset (mm)", m_ws_lowest_surface_offset);
-    advanced->addRow("Min. support line length (mm)", m_ws_min_line_length);
-    advanced->addRow("Min. overhang area (mm²)", m_support_island_area);
-    advanced->addRow("Min. lowest surface (mm²)", m_ws_min_lowest_surface);
+    detail_row(advanced, "Self-support offset (mm)", m_ws_self_support_offset, "anchors");
+    detail_row(advanced, "Lowest surface self-support offset (mm)", m_ws_lowest_surface_offset, "anchors");
+    detail_row(advanced, "Min. support line length (mm)", m_ws_min_line_length, "anchors");
+    detail_row(advanced, "Min. overhang area (mm²)", m_support_island_area, "anchors");
+    detail_row(advanced, "Min. lowest surface (mm²)", m_ws_min_lowest_surface, "anchors");
     advanced->addRow(new QLabel("Reinforce single support"));
-    advanced->addRow("Reinforce single support", m_support_auto_trunk_scaling);
-    advanced->addRow("Reinforce support height (mm)", m_support_branch_max_distance);
-    advanced->addRow("Spacing from reinforce support (mm)", m_support_reinforcement_max_span);
+    detail_row(advanced, "Reinforce single support", m_support_auto_trunk_scaling, "trunk");
+    detail_row(advanced, "Reinforce support height (mm)", m_support_branch_max_distance, "trunk");
+    detail_row(advanced, "Spacing from reinforce support (mm)", m_support_reinforcement_max_span, "trunk");
     advanced->addRow(m_ws_honeycomb);
+    m_ws_honeycomb->setProperty("supportPreviewRegion", "hole");
     layout->addWidget(pages);
     auto *generate_supports = new QPushButton("Generate supports");
     auto *regenerate_supports = new QPushButton("Regenerate");
@@ -1745,6 +2016,10 @@ QWidget *MainWindow::buildSupportPanel() {
             }
             object->support_rotation_z = object->rotate.z();
             object->workshop_saved_supports = false;
+            if (object->support_source_xy) {
+                object->support_source_xy.reset();
+                object->live_key.reset();
+            }
         }
         refreshManualSupports();
         m_support_enabled->setChecked(true);
@@ -1970,27 +2245,109 @@ QWidget *MainWindow::buildPrintPanel() {
     lcd->setWordWrap(true);
     zone_form->addRow(lcd);
     layout->addWidget(zone);
-    auto *print = new QGroupBox("Exposure and motion");
-    auto *form = new SettingsFormLayout(print);
+    const auto section = [layout](const QString &title) {
+        auto *box = new QGroupBox(title);
+        layout->addWidget(box);
+        return new SettingsFormLayout(box);
+    };
+    const auto number_field = [this](double min, double max, double value, const QString &suffix,
+                                      double step = 0.1) {
+        auto *field = spin(min, max, value, 3, step);
+        field->setSuffix(suffix);
+        connect(field, &QDoubleSpinBox::valueChanged, this, &MainWindow::printSettingsChanged);
+        return field;
+    };
+    auto *profile = section("Print profile");
+    m_release_film = new QComboBox;
+    m_print_setting = new QComboBox;
+    profile->addRow("Release film", m_release_film);
+    profile->addRow("Print setting", m_print_setting);
+
+    auto *normal = section("Normal layers");
+    auto *bottom = section("Bottom layers");
     m_layer_height = spin(0.001, 1.0, 0.05, 3, 0.01);
     m_bottom_layers = new QSpinBox;
-    m_bottom_layers->setRange(0, 1000);
-    m_bottom_exposure = spin(0.0, 1000.0, 28.0, 2, 1.0);
-    m_exposure = spin(0.0, 1000.0, 1.8, 2, 0.1);
-    m_lift_height = spin(0.0, 100.0, 8.0);
-    m_lift_speed = spin(0.001, 1000.0, 6.0);
-    m_off_time = spin(0.0, 1000.0, 0.5);
-    form->addRow("Layer height (mm)", m_layer_height);
-    form->addRow("Bottom layers", m_bottom_layers);
-    form->addRow("Bottom exposure (s)", m_bottom_exposure);
-    form->addRow("Normal exposure (s)", m_exposure);
-    form->addRow("Lift height (mm)", m_lift_height);
-    form->addRow("Lift speed (mm/s)", m_lift_speed);
-    form->addRow("Off time (s)", m_off_time);
-    layout->addWidget(print);
-    m_output_label = new QLabel("No prepared PWSZ. Press Slice.");
-    m_output_label->setWordWrap(true);
-    layout->addWidget(m_output_label);
+    m_bottom_layers->setRange(0, 10'000'000);
+    m_layer_height->setSuffix(" mm");
+    normal->addRow("Layer thickness", m_layer_height);
+    bottom->addRow("Layer count", m_bottom_layers);
+    m_exposure = number_field(0, 1000, 1.8, " s");
+    m_bottom_exposure = number_field(0, 1000, 28.0, " s", 1.0);
+    m_off_time = number_field(0, 1000, 0.5, " s");
+    m_bottom_off_time = number_field(0, 1000, 30.0, " s");
+    normal->addRow("Exposure", m_exposure);
+    normal->addRow("Off time", m_off_time);
+    bottom->addRow("Exposure", m_bottom_exposure);
+    bottom->addRow("Off time", m_bottom_off_time);
+    for (int group = 0; group < 2; ++group) {
+        auto *form = group == 0 ? normal : bottom;
+        m_wait_before_lift[group] = number_field(0, 1000, 0, " s");
+        m_wait_after_lift[group] = number_field(0, 1000, 0, " s");
+        form->addRow("Wait before lift", m_wait_before_lift[group]);
+        form->addRow("Wait after lift", m_wait_after_lift[group]);
+    }
+
+    auto *motion = section("Print control");
+    m_two_stage_motion = new QCheckBox("Two-stage motion");
+    motion->addRow(m_two_stage_motion);
+    m_transition_layers = new QSpinBox;
+    m_transition_layers->setRange(0, 10'000'000);
+    motion->addRow("Transition layers", m_transition_layers);
+    auto *simple = new QWidget;
+    auto *simple_form = new SettingsFormLayout(simple);
+    simple_form->setContentsMargins(0, 0, 0, 0);
+    m_lift_height = number_field(0, 100, 8, " mm");
+    m_lift_speed = number_field(0.001, 1000, 6, " mm/s");
+    m_retract_speed = number_field(0.001, 1000, 6, " mm/s");
+    simple_form->addRow("Lift distance", m_lift_height);
+    simple_form->addRow("Lift speed", m_lift_speed);
+    simple_form->addRow("Retract speed", m_retract_speed);
+    motion->addRow(simple);
+
+    auto *staged = new QWidget;
+    auto *staged_layout = new QVBoxLayout(staged);
+    staged_layout->setContentsMargins(0, 0, 0, 0);
+    const double heights[2][2]{{3, 4}, {5, 3}};
+    const double speeds[2][2]{{3, 6}, {3, 3}};
+    for (int group = 0; group < 2; ++group) {
+        auto *box = new QGroupBox(group == 0 ? "Normal layers" : "Bottom layers");
+        auto *form = new SettingsFormLayout(box);
+        form->addRow(rowOf({new QLabel("Step 0"), new QLabel("Step 1")}));
+        for (int step = 0; step < 2; ++step) {
+            auto &fields = m_motion[group][step];
+            fields.height = number_field(0, 99, heights[group][step], " mm");
+            fields.lift = number_field(0, 99, speeds[group][step], " mm/s");
+            fields.retract = number_field(0, 99, speeds[group][step], " mm/s");
+            const auto step_label = QString("Step %1 ").arg(step);
+            fields.height->setAccessibleName(step_label + "lift distance");
+            fields.lift->setAccessibleName(step_label + "lift speed");
+            fields.retract->setAccessibleName(step_label + "retract speed");
+        }
+        form->addRow("Lift distance", rowOf({m_motion[group][0].height, m_motion[group][1].height}));
+        form->addRow("Lift speed", rowOf({m_motion[group][0].lift, m_motion[group][1].lift}));
+        form->addRow("Retract speed", rowOf({m_motion[group][0].retract, m_motion[group][1].retract}));
+        staged_layout->addWidget(box);
+    }
+    motion->addRow(staged);
+    staged->hide();
+    connect(m_two_stage_motion, &QCheckBox::toggled, this, [this, simple, staged](bool active) {
+        simple->setVisible(!active);
+        staged->setVisible(active);
+        printSettingsChanged();
+    });
+
+    auto *image = section("Anti-aliasing");
+    m_anti_alias = new QComboBox;
+    for (int level = 1; level <= 4; ++level)
+        m_anti_alias->addItem(QString::number(level), level);
+    m_random_erode = new QCheckBox("Use random erode shell");
+    image->addRow("Anti-alias level", m_anti_alias);
+    image->addRow(m_random_erode);
+    auto *shrinkage = section("Shrinkage compensation");
+    for (int axis = 0; axis < 3; ++axis) {
+        m_shrinkage[axis] = number_field(0.001, 999, 100, " %");
+        shrinkage->addRow(QString(QChar('X' + axis)), m_shrinkage[axis]);
+    }
     auto *note = new QLabel(
         "Any scene/settings change invalidates the prepared file. Run never slices implicitly.");
     note->setWordWrap(true);
@@ -2014,12 +2371,13 @@ QWidget *MainWindow::buildPrintPanel() {
             [update_snap](bool) { update_snap(); });
     connect(m_snap_step, &QDoubleSpinBox::valueChanged, this,
             [update_snap](double) { update_snap(); });
-    for (QDoubleSpinBox *value : {m_layer_height, m_bottom_exposure, m_exposure,
-                                  m_lift_height, m_lift_speed, m_off_time})
-        connect(value, &QDoubleSpinBox::valueChanged, this,
-                [this] { printSettingsChanged(); });
-    connect(m_bottom_layers, &QSpinBox::valueChanged, this,
-            [this] { printSettingsChanged(); });
+    connect(m_layer_height, &QDoubleSpinBox::valueChanged, this, &MainWindow::printSettingsChanged);
+    for (auto *field : {m_bottom_layers, m_transition_layers})
+        connect(field, &QSpinBox::valueChanged, this, &MainWindow::printSettingsChanged);
+    connect(m_anti_alias, &QComboBox::currentIndexChanged, this, &MainWindow::printSettingsChanged);
+    connect(m_random_erode, &QCheckBox::toggled, this, &MainWindow::printSettingsChanged);
+    connect(m_release_film, &QComboBox::activated, this, [this] { applyFactoryPrintPreset(true); });
+    connect(m_print_setting, &QComboBox::activated, this, [this] { applyFactoryPrintPreset(false); });
     return settingsPage(content);
 }
 
@@ -2215,8 +2573,9 @@ void MainWindow::connectActions() {
         [this](const std::vector<int> &indices, Qt::KeyboardModifiers modifiers) {
             selectionFromBox(indices, modifiers);
         });
-    m_view->setTransformHandler([this](PrintView::GizmoMode mode, QVector3D delta) {
-        gizmoTransform(static_cast<int>(mode), delta);
+    m_view->setTransformHandler([this](PrintView::GizmoMode mode, QVector3D direction, float amount,
+                                      const QVector3D &pivot) {
+        gizmoTransform(static_cast<int>(mode), direction, amount, pivot);
     });
     m_view->setTransformFinishedHandler([this] { transformGestureFinished(); });
 }
@@ -2235,6 +2594,7 @@ void MainWindow::loadSettings() {
     m_zone[2]->setValue(settings.value("print/zoneZ", M7_BUILD_Z).toDouble());
     m_grid_snap->setChecked(settings.value("view/gridSnap", true).toBool());
     m_uniform_scaling->setChecked(settings.value("view/uniformScaling", true).toBool());
+    m_constrain_positive_z->setChecked(settings.value("view/constrainPositiveZ", true).toBool());
     m_snap_step->setValue(settings.value("view/snapStep", 1.0).toDouble());
     m_view->setGridSnapEnabled(m_grid_snap->isChecked());
     m_view->setGridSnapStep(m_snap_step->value());
@@ -2255,13 +2615,25 @@ void MainWindow::loadSettings() {
         opacity_setting("view/supportOpacity", "view/supportTransparency"));
     m_model_opacity->setValue(
         opacity_setting("view/modelOpacity", "view/modelTransparency"));
-    m_layer_height->setValue(settings.value("print/layerHeight", 0.05).toDouble());
-    m_bottom_layers->setValue(settings.value("print/bottomLayers", 5).toInt());
-    m_bottom_exposure->setValue(settings.value("print/bottomExposure", 28.0).toDouble());
-    m_exposure->setValue(settings.value("print/exposure", 1.8).toDouble());
-    m_lift_height->setValue(settings.value("print/liftHeight", 8.0).toDouble());
-    m_lift_speed->setValue(settings.value("print/liftSpeed", 6.0).toDouble());
-    m_off_time->setValue(settings.value("print/offTime", 0.5).toDouble());
+    using Presets = const char *(*)();
+    if (const auto presets = reinterpret_cast<Presets>(
+            supportEngineLibrary().resolve("anycubic_print_presets_json")))
+        m_factory_print_presets = QJsonDocument::fromJson(QByteArray(presets())).array();
+    auto print = QJsonDocument::fromJson(settings.value("print/settings").toByteArray()).object();
+    if (print.isEmpty()) {
+        print = {{"layer_height_mm", settings.value("print/layerHeight", 0.05).toDouble()},
+                 {"bottom_layers", settings.value("print/bottomLayers", 5).toInt()},
+                 {"bottom_exposure_s", settings.value("print/bottomExposure", 28.0).toDouble()},
+                 {"exposure_s", settings.value("print/exposure", 1.8).toDouble()},
+                 {"lift_height_mm", settings.value("print/liftHeight", 8.0).toDouble()},
+                 {"lift_speed_mm_s", settings.value("print/liftSpeed", 6.0).toDouble()},
+                 {"off_time_s", settings.value("print/offTime", 0.5).toDouble()}};
+        if (!settings.contains("print/offTime")) {
+            print["bottom_off_time_s"] = 30.0;
+            print["transition_layers"] = 15;
+        }
+    }
+    setPrintSettings(print);
     m_default_supports.enabled = settings.value("supports/enabled", false).toBool();
     m_default_supports.automatic = settings.value("supports/automatic", true).toBool();
     if (settings.value("supports/shapeVersion", 0).toInt() < 2)
@@ -2424,6 +2796,7 @@ void MainWindow::saveSettings() const {
     settings.setValue("print/zoneZ", m_zone[2]->value());
     settings.setValue("view/gridSnap", m_grid_snap->isChecked());
     settings.setValue("view/uniformScaling", m_uniform_scaling->isChecked());
+    settings.setValue("view/constrainPositiveZ", m_constrain_positive_z->isChecked());
     settings.setValue("view/snapStep", m_snap_step->value());
     settings.setValue("view/supportOpacity", m_support_opacity->value());
     settings.setValue("view/modelOpacity", m_model_opacity->value());
@@ -2434,6 +2807,7 @@ void MainWindow::saveSettings() const {
     settings.setValue("print/liftHeight", m_lift_height->value());
     settings.setValue("print/liftSpeed", m_lift_speed->value());
     settings.setValue("print/offTime", m_off_time->value());
+    settings.setValue("print/settings", QJsonDocument(printSettingsJson()).toJson(QJsonDocument::Compact));
     settings.setValue("supports/enabled", m_default_supports.enabled);
     settings.setValue("supports/configVersion", 6);
     settings.setValue(
@@ -2555,13 +2929,37 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         && QApplication::activeWindow() == this) {
         auto *key = static_cast<QKeyEvent *>(event);
         const auto *focus = QApplication::focusWidget();
-        if (key->matches(QKeySequence::SelectAll) &&
-            !qobject_cast<const QLineEdit *>(focus) &&
-            !qobject_cast<const QPlainTextEdit *>(focus) &&
-            !qobject_cast<const QTextEdit *>(focus)) {
+        const auto *combo = qobject_cast<const QComboBox *>(focus);
+        const bool input_focused = qobject_cast<const QLineEdit *>(focus) ||
+                                   qobject_cast<const QPlainTextEdit *>(focus) ||
+                                   qobject_cast<const QTextEdit *>(focus) ||
+                                   qobject_cast<const QAbstractSpinBox *>(focus) ||
+                                   (combo && combo->isEditable());
+        if (!input_focused) {
+            if (key->key() == Qt::Key_F2 && key->modifiers() == Qt::NoModifier) {
+                if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                    renameSelectedPart();
+                event->accept();
+                return true;
+            }
+            const bool copy = key->matches(QKeySequence::Copy);
+            const bool cut = key->matches(QKeySequence::Cut);
+            const bool paste = key->matches(QKeySequence::Paste);
+            if (copy || cut || paste) {
+                if (event->type() == QEvent::KeyPress && !key->isAutoRepeat()) {
+                    if (paste)
+                        pasteObjects(m_view->mapFromGlobal(QCursor::pos()));
+                    else
+                        copySelectedObjects(cut);
+                }
+                event->accept();
+                return true;
+            }
+        }
+        if (!input_focused && key->matches(QKeySequence::SelectAll)) {
             if (event->type() == QEvent::KeyPress) {
                 for (auto &object : m_objects)
-                    object->selected = object->visible && object->editable && object->isModel();
+                    object->selected = object->visible && object->editable;
                 refreshObjectList();
                 refreshView(false);
                 refreshPropertyPanels(focus != m_object_list);
@@ -2572,6 +2970,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         }
     }
     if (event->type() == QEvent::Wheel) {
+        auto *wheel = static_cast<QWheelEvent *>(event);
         QWidget *editor = qobject_cast<QWidget *>(watched);
         while (editor && !qobject_cast<QAbstractSpinBox *>(editor) &&
                !qobject_cast<QComboBox *>(editor))
@@ -2580,7 +2979,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         if (editor && !(focused == editor || (focused && editor->isAncestorOf(focused)))) {
             // Qt's WheelFocus used to focus the widget before its wheelEvent.
             // StrongFocus prevents that; forward scrolling to the viewport.
-            auto *wheel = static_cast<QWheelEvent *>(event);
             for (QWidget *parent = editor->parentWidget(); parent; parent = parent->parentWidget()) {
                 if (auto *scroll = qobject_cast<QScrollArea *>(parent)) {
                     const QPointF pos = scroll->viewport()->mapFromGlobal(wheel->globalPosition().toPoint());
@@ -2593,14 +2991,29 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
             }
             return true;
         }
+        if (auto *spinbox = qobject_cast<QAbstractSpinBox *>(editor);
+            spinbox && spinbox->isEnabled() && !spinbox->isReadOnly() &&
+            wheel->modifiers() == Qt::ShiftModifier &&
+            (!wheel->angleDelta().isNull() || !wheel->pixelDelta().isNull())) {
+            scrollSpinBoxPrecisely(*spinbox, *wheel);
+            event->accept();
+            return true;
+        }
     }
     if (event->type() == QEvent::KeyPress && QApplication::activeWindow() == this) {
+        const auto *line_edit = qobject_cast<const QLineEdit *>(QApplication::focusWidget());
+        if (line_edit && m_object_list->isAncestorOf(line_edit))
+            return QMainWindow::eventFilter(watched, event);
         auto *key = static_cast<QKeyEvent *>(event);
         const auto modifiers = key->modifiers() &
                                (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier |
                                 Qt::MetaModifier);
         if (m_zoom_box_action->isChecked() && key->key() == Qt::Key_Escape) {
             m_zoom_box_action->setChecked(false);
+            return true;
+        }
+        if (m_punch_mode->isChecked() && key->key() == Qt::Key_Escape) {
+            m_punch_mode->setChecked(false);
             return true;
         }
         if (m_slice_overlay_active && key->key() == Qt::Key_Escape) {
@@ -2669,10 +3082,19 @@ bool MainWindow::writeWorkshopProject(const QString &output, QString &error) {
     }
     auto project = QJsonDocument::fromJson(projectJson(nullptr, false, true)).object();
     QJsonArray names;
-    for (const auto &object : m_objects)
-        if (object->editable)
-            names.append(object->display_name);
+    QJsonObject geometry_partitions;
+    for (const auto &object : m_objects) {
+        if (!object->editable)
+            continue;
+        const auto face_count = object->visual.model_vertices.size() / 18;
+        if (object->cavity_first > 0 && object->cavity_first < face_count)
+            geometry_partitions.insert(QString::number(names.size()),
+                                       QJsonArray{object->cavity_first, object->lattice_first});
+        names.append(object->display_name);
+    }
     project.insert("names", names);
+    if (!geometry_partitions.isEmpty())
+        project.insert("geometry_partitions", geometry_partitions);
     const QString request = stage.filePath("project.json");
     {
         QFile file(request);
@@ -2695,6 +3117,9 @@ bool MainWindow::writeWorkshopProject(const QString &output, QString &error) {
         for (auto &object : m_objects)
             if (references_output(*object))
                 references.push_back(object.get());
+        for (auto &object : m_object_clipboard)
+            if (references_output(object))
+                references.push_back(&object);
         for (auto *history : {&m_undo_history, &m_redo_history})
             for (auto &snapshot : *history)
                 for (auto &object : snapshot.objects)
@@ -2785,6 +3210,7 @@ void MainWindow::importPaths(const QStringList &paths) {
     settings.setValue(recent_imports_key, recent.mid(0, recent_imports_limit));
     if (before)
         pushHistory(std::move(*before));
+    constrainPlateZ();
     for (auto &object : m_objects)
         object->selected = false;
     m_objects.back()->selected = true;
@@ -2818,7 +3244,7 @@ void MainWindow::importPaths(const QStringList &paths) {
         if (inspection->type == SceneObjectType::PrintJob) {
             m_last_pwsz = inspection->path;
             m_cloud_file_id.reset();
-            m_output_label->setText("Imported PWSZ: " + m_last_pwsz);
+            setOutputStatus("Imported PWSZ", m_last_pwsz);
             m_cloud_file_label->setText("Cloud file: not uploaded");
         }
         updateActions();
@@ -2893,22 +3319,15 @@ bool MainWindow::importPath(const QString &source) {
             if (build.size() == 3)
                 for (int axis = 0; axis < 3; ++axis)
                     m_zone[axis]->setValue(build.at(axis).toDouble(m_zone[axis]->value()));
-            m_layer_height->setValue(
-                settings.value("layer_height_mm").toDouble(m_layer_height->value()));
-            m_bottom_layers->setValue(
-                settings.value("bottom_layers").toInt(m_bottom_layers->value()));
-            m_bottom_exposure->setValue(
-                settings.value("bottom_exposure_s").toDouble(m_bottom_exposure->value()));
-            m_exposure->setValue(
-                settings.value("exposure_s").toDouble(m_exposure->value()));
+            auto print = settings.value("print").toObject();
+            for (const auto *key : {"layer_height_mm", "bottom_layers", "bottom_exposure_s",
+                                    "exposure_s", "lift_height_mm", "off_time_s"})
+                if (settings.value(key).isDouble())
+                    print.insert(key, settings.value(key));
+            if (settings.value("lift_speed_mm_s").toDouble() > 0.0)
+                print["lift_speed_mm_s"] = settings.value("lift_speed_mm_s");
+            setPrintSettings(print);
             imported_exposure = m_exposure->value();
-            m_lift_height->setValue(
-                settings.value("lift_height_mm").toDouble(m_lift_height->value()));
-            const double lift_speed = settings.value("lift_speed_mm_s").toDouble(0.0);
-            if (lift_speed > 0.0)
-                m_lift_speed->setValue(lift_speed);
-            if (settings.value("off_time_s").isDouble())
-                m_off_time->setValue(settings.value("off_time_s").toDouble());
             single_layer_job = settings.value("single_layer_job").toBool(false);
             m_restoring_history = was_restoring;
             m_view->setBuildVolume(
@@ -2932,7 +3351,7 @@ bool MainWindow::importPath(const QString &source) {
         // unmodified imported file.
         m_slice_output_path = object->path;
         m_cloud_file_id.reset();
-        m_output_label->setText("Imported PWSZ: " + m_last_pwsz);
+        setOutputStatus("Imported PWSZ", m_last_pwsz);
         m_cloud_file_label->setText("Cloud file: not uploaded");
     }
     else if (info.suffix().compare("acv", Qt::CaseInsensitive) == 0) {
@@ -3015,6 +3434,7 @@ bool MainWindow::importWorkshopScene(const QString &path) {
     const auto imported = QJsonDocument::fromJson(manifest.readAll()).object();
     const auto entries = imported.value("objects").toArray();
     const auto names = imported.value("names").toArray();
+    const auto geometry_partitions = imported.value("geometry_partitions").toObject();
     if (entries.isEmpty() || entries.size() != names.size())
         return failed("Workshop import returned no model instances.");
     const QFileInfo source(path);
@@ -3040,6 +3460,11 @@ bool MainWindow::importWorkshopScene(const QString &path) {
         const QString base = previews.filePath(QString::number(node));
         if (!loadScene(base + ".acv", object->visual, error))
             return failed(error);
+        const auto partitions = geometry_partitions.value(QString::number(node)).toArray();
+        if (partitions.size() == 2) {
+            object->cavity_first = partitions[0].toInteger();
+            object->lattice_first = partitions[1].toInteger();
+        }
         const auto read_preview = [&](const QString &suffix, QVector<float> &vertices) {
             const QString file = base + suffix;
             if (!QFileInfo::exists(file))
@@ -3065,13 +3490,8 @@ bool MainWindow::importWorkshopScene(const QString &path) {
         if (build.size() == 3)
             for (int axis = 0; axis < 3; ++axis)
                 m_zone[axis]->setValue(build[axis].toDouble(m_zone[axis]->value()));
-        m_layer_height->setValue(print.value("layer_height_mm").toDouble(m_layer_height->value()));
-        m_bottom_layers->setValue(print.value("bottom_layers").toInt(m_bottom_layers->value()));
-        m_bottom_exposure->setValue(print.value("bottom_exposure_s").toDouble(m_bottom_exposure->value()));
-        m_exposure->setValue(print.value("exposure_s").toDouble(m_exposure->value()));
-        m_lift_height->setValue(print.value("lift_height_mm").toDouble(m_lift_height->value()));
-        m_lift_speed->setValue(print.value("lift_speed_mm_s").toDouble(m_lift_speed->value()));
-        m_off_time->setValue(print.value("off_time_s").toDouble(m_off_time->value()));
+        if (!print.isEmpty())
+            setPrintSettings(print);
         m_restoring_history = was_restoring;
         m_view->setBuildVolume(QVector3D(m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()));
         syncPrintSettingsHistoryBaseline();
@@ -3126,19 +3546,81 @@ void MainWindow::selectionFromList() {
 void MainWindow::showPartsMenu(const QPoint &position) {
     if (m_busy_depth > 0)
         return;
-    if (auto *item = m_object_list->itemAt(position); item && !item->isSelected())
-        m_object_list->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+    auto *item = m_object_list->itemAt(position);
+    if (item)
+        m_object_list->setCurrentItem(item, item->isSelected() ? QItemSelectionModel::NoUpdate
+                                                              : QItemSelectionModel::ClearAndSelect);
     const auto parts = selectedObjects();
     if (parts.empty())
         return;
     const auto is_visible = [](const SceneObject *part) { return part->visible; };
     QMenu menu(m_object_list);
-    if (std::any_of(parts.begin(), parts.end(), is_visible))
-        menu.addAction("Hide");
+    const auto *hide_parts = std::any_of(parts.begin(), parts.end(), is_visible)
+        ? menu.addAction("Hide") : nullptr;
     const auto *show_parts = std::all_of(parts.begin(), parts.end(), is_visible)
         ? nullptr : menu.addAction("Show");
-    if (auto *action = menu.exec(m_object_list->viewport()->mapToGlobal(position)))
+    menu.addSeparator();
+    auto *rename_part = menu.addAction(parts.size() == 1 ? QStringLiteral("Rename")
+                                                       : QString("Rename %1 parts").arg(parts.size()));
+    rename_part->setShortcut(QKeySequence(Qt::Key_F2));
+    rename_part->setShortcutVisibleInContextMenu(true);
+    const auto *delete_parts = menu.addAction(QIcon(":/icons/abort.png"), "Delete");
+    const auto *action = menu.exec(m_object_list->viewport()->mapToGlobal(position));
+    if (action == rename_part)
+        renameSelectedPart();
+    else if (action == delete_parts)
+        deleteSelection();
+    else if (action && (action == hide_parts || action == show_parts))
         setSelectedPartsVisible(action == show_parts);
+}
+
+void MainWindow::renameSelectedPart() {
+    const auto items = m_object_list->selectedItems();
+    if (m_busy_depth > 0 || items.empty())
+        return;
+    auto *item = m_object_list->currentItem();
+    if (!item || !item->isSelected())
+        item = items.front();
+    m_tabs->setCurrentWidget(m_parts_panel);
+    if (auto *dock = qobject_cast<QDockWidget *>(m_tabs->parentWidget())) {
+        dock->show();
+        dock->raise();
+    }
+    m_object_list->setCurrentItem(item, QItemSelectionModel::NoUpdate);
+    m_object_list->editItem(item);
+}
+
+void MainWindow::applyPartNames(const QSet<quint64> &ids, const QString &text) {
+    const QString base = text.trimmed();
+    if (m_loading_controls || ids.isEmpty() || base.isEmpty())
+        return;
+    QSet<QString> occupied;
+    for (const auto &object : m_objects)
+        if (!ids.contains(object->id))
+            occupied.insert(object->display_name.toCaseFolded());
+
+    const bool group = ids.size() > 1;
+    int suffix = 1;
+    bool changed = false;
+    for (int row = 0; row < static_cast<int>(m_objects.size()); ++row) {
+        auto &object = *m_objects[row];
+        if (!ids.contains(object.id) || (!group && object.display_name == base))
+            continue;
+        QString name = base;
+        if (group || occupied.contains(name.toCaseFolded())) {
+            do {
+                name = base + '_' + QString::number(suffix++);
+            } while (occupied.contains(name.toCaseFolded()));
+        }
+        if (name == object.display_name)
+            continue;
+        if (!changed) {
+            recordHistory(false);
+            changed = true;
+        }
+        object.display_name = name;
+        m_object_list->item(row)->setText(name);
+    }
 }
 
 void MainWindow::setSelectedPartsVisible(bool visible) {
@@ -3205,10 +3687,14 @@ void MainWindow::selectionFromBox(const std::vector<int> &indices,
 void MainWindow::refreshObjectList() {
     m_loading_controls = true;
     m_object_list->clear();
+    const QIcon model_icon(":/icons/part.png");
+    const QIcon artwork_icon(":/icons/part2D.png");
     QListWidgetItem *first_selected = nullptr;
     for (const auto &object : m_objects) {
-        auto *item = new QListWidgetItem(
-            QString("[%1] %2").arg(typeName(object->type), object->display_name));
+        const auto &icon = object->isArtwork() ? artwork_icon : model_icon;
+        auto *item = new QListWidgetItem(icon, object->display_name);
+        item->setFlags(item->flags() | Qt::ItemIsEditable);
+        item->setData(Qt::UserRole, QVariant::fromValue(object->id));
         m_object_list->addItem(item);
         item->setSelected(object->selected);
         if (object->selected && !first_selected)
@@ -3232,19 +3718,10 @@ void MainWindow::refreshView(bool reload_geometry) {
         m_view->updateObjectTransforms(m_objects);
     }
     const auto selected = selectedObjects();
-    m_view->setRotationZOnly(!selected.empty() &&
-                             std::all_of(selected.begin(), selected.end(),
-                                         [](const SceneObject *object) {
-                                             return object->isArtwork();
-                                         }));
-    float minimum_scale = std::numeric_limits<float>::max();
-    for (const SceneObject *object : selected) {
-        minimum_scale = std::min(minimum_scale, object->scale.x());
-        minimum_scale = std::min(minimum_scale, object->scale.y());
-        if (object->isModel())
-            minimum_scale = std::min(minimum_scale, object->scale.z());
-    }
-    m_view->setMinimumSelectedScale(selected.empty() ? 1.0f : minimum_scale);
+    m_view->setRotationZOnly(std::none_of(selected.begin(), selected.end(), [](const auto *object) {
+        return object->editable && object->visible && object->isModel();
+    }));
+    updateGizmoScaleLimits();
     updateLayerControls();
     scheduleLive();
 }
@@ -3256,9 +3733,9 @@ void MainWindow::refreshPropertyPanels(bool select_default_tab) {
                                     [](const SceneObject *object) { return object->isModel(); });
     const bool artwork = std::any_of(selected.begin(), selected.end(),
                                      [](const SceneObject *object) { return object->isArtwork(); });
-    m_tabs->setTabVisible(m_tabs->indexOf(m_transform_panel), any);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_support_panel), models);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_pcb_panel), artwork);
+    setContextTabAvailable(m_tabs, m_transform_panel, any);
+    setContextTabAvailable(m_tabs, m_support_panel, models);
+    setContextTabAvailable(m_tabs, m_pcb_panel, artwork);
     if (select_default_tab || !any)
         m_tabs->setCurrentWidget(any ? m_transform_panel : m_parts_panel);
     loadTransformControls();
@@ -3276,8 +3753,10 @@ void MainWindow::loadTransformControls() {
                    filenameSuggestsFrontMirror(candidate->path);
         });
     m_loading_controls = true;
-    m_uniform_scaling->setEnabled(std::any_of(selected.begin(), selected.end(),
-        [](const SceneObject *candidate) { return candidate->editable && candidate->isModel(); }));
+    const bool has_model = std::any_of(selected.begin(), selected.end(),
+        [](const SceneObject *candidate) { return candidate->editable && candidate->isModel(); });
+    m_uniform_scaling->setEnabled(has_model);
+    m_move[2]->setMinimum(has_model && !m_constrain_positive_z->isChecked() ? -1000.0 : 0.0);
     for (int axis = 0; axis < 3; ++axis) {
         m_move[axis]->setEnabled(object && object->editable);
         m_rotate[axis]->setEnabled(object && object->editable);
@@ -3307,6 +3786,7 @@ void MainWindow::loadTransformControls() {
         m_mirror[2]->setEnabled(false);
     }
     m_loading_controls = false;
+    updateHollowPanel();
 }
 
 void MainWindow::loadSupportControls() {
@@ -3526,6 +4006,7 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
                    candidate->pcb.auto_mirror &&
                    filenameSuggestsFrontMirror(candidate->path);
         });
+    bool constrained = false;
     for (SceneObject *object : selectedObjects()) {
         if (!object->editable)
             continue;
@@ -3540,8 +4021,12 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
                     object->scale[axis] = m_scale[axis]->value();
                 if (!changed || changed == m_mirror[axis]) *mirrors[axis] = m_mirror[axis]->isChecked();
             }
-            object->updateModelTransform();
-            updateAutomaticSupportLift(*object);
+            if (constrainModelZ(*object)) {
+                constrained = true;
+            } else {
+                object->updateModelTransform();
+                updateAutomaticSupportLift(*object);
+            }
             continue;
         }
         const QVector3D old_move = object->move;
@@ -3555,7 +4040,7 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
             old_signed_scale.setZ(-old_signed_scale.z());
 
         const QVector3D new_move(m_move[0]->value(), m_move[1]->value(),
-                                 m_move[2]->value());
+                                 std::max(0.0, m_move[2]->value()));
         const QVector3D new_rotate =
             QVector3D(object->isArtwork() ? 0.0 : m_rotate[0]->value(),
                       object->isArtwork() ? 0.0 : m_rotate[1]->value(),
@@ -3607,6 +4092,9 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
     }
     invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
+    if (constrained)
+        loadTransformControls();
+    updateGizmoScaleLimits();
     if (changed == m_rotate[2])
         refreshManualSupports();
 }
@@ -3615,13 +4103,15 @@ void MainWindow::applyZOffsetLive() {
     if (m_loading_controls)
         return;
     recordHistory(true);
-    const float target_z = m_move[2]->value();
+    const float requested_z = m_move[2]->value();
     bool changed = false;
     for (SceneObject *object : selectedObjects()) {
         if (!object->editable)
             continue;
+        const float target_z = object->isModel() && !m_constrain_positive_z->isChecked()
+            ? requested_z : std::max(0.0f, requested_z);
         const float delta_z = target_z - object->move.z();
-        if (std::abs(delta_z) <= 1.0e-6f)
+        if (delta_z == 0.0f)
             continue;
         object->move.setZ(target_z);
         transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move),
@@ -3633,6 +4123,30 @@ void MainWindow::applyZOffsetLive() {
         return;
     invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
+}
+
+bool MainWindow::constrainModelZ(SceneObject &object) {
+    if (!m_constrain_positive_z->isChecked() || !object.editable ||
+        !object.isModel() || object.move.z() >= 0.0f)
+        return false;
+    object.move.setZ(0.0f);
+    object.updateModelTransform();
+    updateAutomaticSupportLift(object);
+    return true;
+}
+
+bool MainWindow::constrainPlateZ(bool record_history) {
+    if (!m_constrain_positive_z->isChecked())
+        return false;
+    bool changed = false;
+    for (auto &object : m_objects) {
+        if (!object->editable || !object->isModel() || object->move.z() >= 0.0f)
+            continue;
+        if (!changed && record_history)
+            recordHistory(false);
+        changed |= constrainModelZ(*object);
+    }
+    return changed;
 }
 
 void MainWindow::applySupportsLive() {
@@ -3715,6 +4229,7 @@ void MainWindow::applySupportsLive() {
         w.reinforce_single_support_height = m_support_branch_max_distance->value();
         w.reinforce_single_support_spacing = m_support_reinforcement_max_span->value();
         synchronizeNativeFromWorkshop(support);
+        object->support_settings_revision = m_next_support_settings_revision++;
         updateAutomaticSupportLift(*object);
         m_default_supports = support;
         m_default_supports.manual.clear();
@@ -3762,25 +4277,19 @@ void MainWindow::centreSelection() {
 }
 
 void MainWindow::snapArtworkSelection() {
-    std::vector<SceneObject *> selected_artwork;
+    if (m_busy_depth > 0)
+        return;
+    std::vector<SceneObject *> targets;
     for (SceneObject *object : selectedObjects())
         if (object->isArtwork() && object->editable)
-            selected_artwork.push_back(object);
-    if (selected_artwork.empty()) {
+            targets.push_back(object);
+    if (targets.empty()) {
         QMessageBox::information(this, "Align PCB layers",
-                                 "Select an SVG, Gerber or drill layer to use as the anchor.");
+                                 "Select an SVG, Gerber or drill layer to align.");
         return;
     }
-    SceneObject *anchor = selected_artwork.front();
-    const auto gerber = std::find_if(selected_artwork.begin(), selected_artwork.end(),
-                                     [](const SceneObject *object) {
-                                         return object->type == SceneObjectType::Gerber ||
-                                                object->type == SceneObjectType::Svg;
-                                     });
-    if (gerber != selected_artwork.end())
-        anchor = *gerber;
-    std::vector<SceneObject *> targets = selected_artwork;
-    if (targets.size() == 1) {
+    const SceneObject *preferred = targets.size() == 1 ? targets.front() : nullptr;
+    if (preferred) {
         targets.clear();
         for (auto &object : m_objects)
             if (object->visible && object->isArtwork() && object->editable)
@@ -3791,7 +4300,11 @@ void MainWindow::snapArtworkSelection() {
                                  "Import at least two SVG/Gerber/DRL layers to align them.");
         return;
     }
-    recordHistory(false);
+    const auto order = [preferred](const SceneObject *object) {
+        return std::tuple{object->move.z(), object != preferred, object->type == SceneObjectType::Drill};
+    };
+    const auto *anchor = *std::min_element(targets.begin(), targets.end(),
+        [&](const SceneObject *a, const SceneObject *b) { return order(a) < order(b); });
     const bool gerber_front_group = std::any_of(
         m_objects.begin(), m_objects.end(), [](const auto &object) {
             return object->visible && object->type == SceneObjectType::Gerber &&
@@ -3803,47 +4316,46 @@ void MainWindow::snapArtworkSelection() {
     const QVector3D target_rotate(0.0f, 0.0f, anchor->rotate.z());
     const QVector3D target_scale(anchor->scale.x(), anchor->scale.x(), 1.0f);
     const bool target_mirror_y = anchor->mirror_y;
-    for (SceneObject *object : targets) {
-        const QVector3D old_move = object->move;
-        const QVector3D old_rotate = object->rotate;
-        QVector3D old_signed_scale = object->scale;
-        if (object->mirror_x || usesAutomaticFrontMirror(*object, gerber_front_group))
-            old_signed_scale.setX(-old_signed_scale.x());
-        if (object->mirror_y)
-            old_signed_scale.setY(-old_signed_scale.y());
-
-        QVector3D target_signed_scale = target_scale;
-        if (mirror_x)
-            target_signed_scale.setX(-target_signed_scale.x());
-        if (target_mirror_y)
-            target_signed_scale.setY(-target_signed_scale.y());
-        const QVector3D scale_ratio(target_signed_scale.x() / old_signed_scale.x(),
-                                    target_signed_scale.y() / old_signed_scale.y(), 1.0f);
-        if ((scale_ratio - QVector3D(1.0f, 1.0f, 1.0f)).lengthSquared() > 1.0e-12f)
-            transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Scale),
-                            scale_ratio);
-        const QVector3D rotation_delta = target_rotate - old_rotate;
-        if (rotation_delta.lengthSquared() > 1.0e-12f)
-            transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Rotate),
-                            rotation_delta);
-        const QVector3D move_delta = target_move - old_move;
-        if (move_delta.lengthSquared() > 1.0e-12f)
-            transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move), move_delta);
-
-        object->move = target_move;
-        object->rotate = target_rotate;
-        object->scale = target_scale;
-        object->mirror_x = mirror_x;
-        object->mirror_y = target_mirror_y;
-        object->mirror_z = false;
-        object->pcb.auto_mirror = false;
+    // Each file has different contour bounds. Regenerate the preview from
+    // the common PCB origin with the exact transform used for slicing.
+    std::vector<SceneObject> previews;
+    previews.reserve(targets.size());
+    QSet<quint64> aligned_ids;
+    for (const SceneObject *object : targets) {
+        aligned_ids.insert(object->id);
+        auto &preview = previews.emplace_back(*object);
+        preview.move = target_move;
+        preview.rotate = target_rotate;
+        preview.scale = target_scale;
+        preview.mirror_x = mirror_x;
+        preview.mirror_y = target_mirror_y;
+        preview.mirror_z = false;
+        preview.pcb.auto_mirror &= mirror_x;
+        if (!rebuildObject(preview, true))
+            return;
     }
+    recordHistory(false);
+    // An explicit unmirror can turn off the automatic front-side group.
+    // Preserve the effective mirror of layers outside this operation.
+    if (gerber_front_group && !mirror_x &&
+        std::none_of(m_objects.begin(), m_objects.end(), [&](const auto &object) {
+            return !aligned_ids.contains(object->id) && object->visible &&
+                   object->type == SceneObjectType::Gerber && object->pcb.auto_mirror &&
+                   filenameSuggestsFrontMirror(object->path);
+        })) {
+        for (auto &object : m_objects)
+            if (!aligned_ids.contains(object->id) && usesSharedPcbOrigin(*object) && object->pcb.auto_mirror)
+                object->mirror_x = true;
+    }
+    for (std::size_t index = 0; index < targets.size(); ++index)
+        *targets[index] = std::move(previews[index]);
     appendLog(QString("Snapped %1 PCB layers to %2.")
                   .arg(targets.size())
                   .arg(anchor->display_name));
     loadTransformControls();
-    invalidateSlice();
-    m_view->updateObjectTransforms(m_objects);
+    invalidateSlice(false);
+    m_view->setArtwork(m_objects);
+    refreshView(false);
 }
 
 void MainWindow::applySupportPreset(int index) {
@@ -3864,6 +4376,7 @@ void MainWindow::applySupportPreset(int index) {
     for (SceneObject *object : selectedObjects()) {
         if (object->isModel()) {
             object->supports = support;
+            object->support_settings_revision = m_next_support_settings_revision++;
             updateAutomaticSupportLift(*object);
         }
     }
@@ -4395,6 +4908,7 @@ void MainWindow::addManualSupport() {
     recordHistory(false);
     model->supports.manual.push_back(point);
     model->supports.enabled = true;
+    model->support_settings_revision = m_next_support_settings_revision++;
     refreshManualSupports();
     invalidateSlice();
 }
@@ -4406,6 +4920,7 @@ void MainWindow::removeManualSupport() {
         return;
     recordHistory(false);
     model->supports.manual.erase(model->supports.manual.begin() + row);
+    model->support_settings_revision = m_next_support_settings_revision++;
     refreshManualSupports();
     invalidateSlice();
 }
@@ -4424,27 +4939,122 @@ void MainWindow::refreshManualSupports() {
     }
 }
 
-void MainWindow::deleteSelection() {
+QStringList MainWindow::pcbSources() const {
+    QStringList sources;
+    bool front = false;
+    for (const auto &object : m_objects) {
+        if (!object->visible || !usesSharedPcbOrigin(*object))
+            continue;
+        sources.append(object->sourcePath());
+        front |= object->type == SceneObjectType::Gerber && object->pcb.auto_mirror &&
+                 filenameSuggestsFrontMirror(object->path);
+    }
+    sources.removeDuplicates();
+    sources.sort();
+    // Source paths are absolute. An empty entry records the front-side mirror.
+    if (front)
+        sources.prepend(QString());
+    return sources;
+}
+
+void MainWindow::copySelectedObjects(bool cut) {
     if (m_busy_depth > 0)
         return;
-    const bool removing_artwork = std::any_of(
-        m_objects.begin(), m_objects.end(),
-        [](const auto &object) { return object->selected && object->isArtwork(); });
-    const auto old_size = m_objects.size();
-    if (!std::any_of(m_objects.begin(), m_objects.end(),
-                     [](const auto &object) { return object->selected; }))
+    std::vector<SceneObject> copied;
+    std::vector<int> indices;
+    for (int index = 0; index < int(m_objects.size()); ++index) {
+        const auto &object = *m_objects[index];
+        if (object.selected && object.editable) {
+            copied.push_back(object);
+            indices.push_back(index);
+        }
+    }
+    if (copied.empty())
+        return;
+    m_object_clipboard = std::move(copied);
+    m_clipboard_pcb_sources = pcbSources();
+    m_view->cacheClipboardRanges(indices);
+    if (cut)
+        deleteSelection(true);
+}
+
+void MainWindow::pasteObjects(const QPointF &position) {
+    if (m_busy_depth > 0 || m_object_clipboard.empty())
+        return;
+    QRectF group;
+    for (const auto &object : m_object_clipboard)
+        group = group.united(QRectF(object.visual.minimum.toPointF(), object.visual.maximum.toPointF()));
+    const auto center = group.center();
+    const QVector3D shift(m_view->platePositionAt(position).value_or(center) - center);
+    const auto pcb_before = pcbSources();
+
+    recordHistory(false);
+    for (auto &object : m_objects)
+        object->selected = false;
+    std::vector<int> indices;
+    bool pasted_pcb = false;
+    for (const auto &source : m_object_clipboard) {
+        auto copy = std::make_unique<SceneObject>(source);
+        copy->id = m_next_object_id++;
+        copy->selected = true;
+        if (copy->isModel()) {
+            if (!copy->support_source_xy && (copy->supports.enabled || !copy->supports.manual.empty())) {
+                copy->support_source_xy = source.live_valid
+                    ? source.live_source_xy.value_or(source.live_requested_xy)
+                    : source.move.toVector2D();
+            }
+            if (!copy->live_valid && copy->supports.enabled)
+                copy->live_dirty = true;
+        }
+        copy->move += shift;
+        transformVisual(*copy, static_cast<int>(PrintView::GizmoMode::Move), shift);
+        constrainModelZ(*copy);
+        pasted_pcb |= copy->visible && usesSharedPcbOrigin(*copy);
+        indices.push_back(int(m_objects.size()));
+        m_objects.push_back(std::move(copy));
+    }
+    invalidateSlice(false);
+    refreshObjectList();
+    const auto pcb_after = pcbSources();
+    if ((!pcb_before.isEmpty() && pcb_before != pcb_after) ||
+        (pasted_pcb && m_clipboard_pcb_sources != pcb_after)) {
+        rebuildArtworkPreviews(true);
+    } else if (m_view->appendClipboardInstances(m_objects)) {
+        refreshView(false);
+    } else {
+        refreshView();
+        m_view->cacheClipboardRanges(indices);
+    }
+    m_move_action->trigger();
+    refreshPropertyPanels();
+    m_view->setFocus();
+}
+
+void MainWindow::deleteSelection(bool clipboard_cut) {
+    if (m_busy_depth > 0)
+        return;
+    const auto removing = [clipboard_cut](const auto &object) {
+        return object->selected && (!clipboard_cut || object->editable);
+    };
+    if (std::none_of(m_objects.begin(), m_objects.end(), removing))
         return;
     recordHistory(false);
+    const bool removing_pcb_layer = std::any_of(
+        m_objects.begin(), m_objects.end(), [&](const auto &object) {
+            return removing(object) && object->visible && usesSharedPcbOrigin(*object);
+        });
+    const auto pcb_before = removing_pcb_layer ? pcbSources() : QStringList{};
+    std::vector<int> index_map;
+    index_map.reserve(m_objects.size());
+    int index = 0;
+    for (const auto &object : m_objects)
+        index_map.push_back(removing(object) ? -1 : index++);
     const bool deleting_imported_job = std::any_of(
-        m_objects.begin(), m_objects.end(), [this](const auto &object) {
-            return object->selected && object->type == SceneObjectType::PrintJob &&
+        m_objects.begin(), m_objects.end(), [&](const auto &object) {
+            return removing(object) && object->type == SceneObjectType::PrintJob &&
                    object->path == m_imported_pwsz_path;
         });
-    m_objects.erase(std::remove_if(m_objects.begin(), m_objects.end(),
-                                   [](const auto &object) { return object->selected; }),
-                    m_objects.end());
-    if (m_objects.size() == old_size)
-        return;
+    m_objects.erase(std::remove_if(m_objects.begin(), m_objects.end(), removing), m_objects.end());
     if (deleting_imported_job) {
         const QString deleted_path = m_imported_pwsz_path;
         m_imported_pwsz_path.clear();
@@ -4464,11 +5074,18 @@ void MainWindow::deleteSelection() {
         }
     }
     refreshObjectList();
-    refreshView();
+    m_view->removeObjectInstances(index_map);
+    invalidateSlice(false);
+    if (removing_pcb_layer) {
+        const auto pcb_after = pcbSources();
+        if (!pcb_after.isEmpty() && pcb_before != pcb_after) {
+            m_view->updateObjectTransforms(m_objects);
+            updateArtworkPreviews(true);
+            m_view->setArtwork(m_objects);
+        }
+    }
+    refreshView(false);
     refreshPropertyPanels();
-    if (removing_artwork)
-        rebuildArtworkPreviews();
-    invalidateSlice();
 }
 
 void MainWindow::autoLayout() {
@@ -4520,58 +5137,129 @@ void MainWindow::autoLayout() {
     m_view->updateObjectTransforms(m_objects);
 }
 
-void MainWindow::gizmoTransform(int mode, const QVector3D &delta) {
+void MainWindow::updateGizmoScaleLimits() {
+    float minimum = 0.0f;
+    float maximum = std::numeric_limits<float>::max();
+    for (const auto *object : selectedObjects()) {
+        if (!object->editable || !object->visible)
+            continue;
+        for (int axis = 0; axis < (object->isModel() ? 3 : 2); ++axis) {
+            minimum = std::max(minimum, float(m_scale[axis]->minimum()) / object->scale[axis]);
+            maximum = std::min(maximum, float(m_scale[axis]->maximum()) / object->scale[axis]);
+        }
+    }
+    m_view->setGizmoScaleLimits(minimum, maximum);
+}
+
+void MainWindow::gizmoTransform(int mode, const QVector3D &direction, float amount, const QVector3D &pivot) {
     if (m_busy_depth > 0)
         return;
+    const bool rotating = mode == static_cast<int>(PrintView::GizmoMode::Rotate);
     if (!m_gizmo_history_recorded) {
         recordHistory(false);
         m_gizmo_history_recorded = true;
+        m_gizmo_z_corrections.clear();
+        invalidateSlice(false);
+        if (rotating && m_live)
+            m_live->cancel();
+    }
+    const bool planar = direction.x() == 0.0f && direction.y() == 0.0f;
+    QMatrix4x4 turn;
+    if (rotating) {
+        turn.translate(pivot);
+        turn.rotate(amount, direction);
+        turn.translate(-pivot);
     }
     for (SceneObject *object : selectedObjects()) {
-        if (!object->editable)
+        if (!object->editable || !object->visible)
             continue;
-        QVector3D applied = delta;
+        QVector3D applied = direction;
         if (mode == static_cast<int>(PrintView::GizmoMode::Move)) {
             if (object->isArtwork() && object->move.z() + applied.z() < 0.0f)
                 applied.setZ(-object->move.z());
             object->move += applied;
-        } else if (mode == static_cast<int>(PrintView::GizmoMode::Rotate)) {
-            if (object->isArtwork())
-                applied = QVector3D(0.0f, 0.0f, applied.z());
-            object->rotate += applied;
-            object->rotate.setX(std::remainder(object->rotate.x(), 360.0f));
-            object->rotate.setY(std::remainder(object->rotate.y(), 360.0f));
-            object->rotate.setZ(std::remainder(object->rotate.z(), 360.0f));
+        } else if (rotating) {
+            if (object->isArtwork() && !planar)
+                continue;
+            object->rotate = rotateInWorld(object->rotate, direction, amount);
+            if (object->isModel()) {
+                auto origin = object->modelDisplayTransform().column(3).toVector3D();
+                if (!planar) {
+                    const auto extra = m_gizmo_z_corrections.find(object->id);
+                    if (extra != m_gizmo_z_corrections.end())
+                        origin.setZ(origin.z() - extra->second);
+                }
+                const auto target = turn.map(origin);
+                const auto old_position = object->move.toVector2D();
+                // Keep placement in the same representation used by slicing.
+                // Compensate for the centring and grounding of the new bounds.
+                object->updateModelTransform();
+                auto correction = target - object->display_transform.column(3).toVector3D();
+                if (planar) {
+                    correction.setZ(0.0f);
+                    if (!object->support_source_xy && correction.toVector2D().lengthSquared() > 1.0e-12f &&
+                        (object->supports.enabled || !object->supports.manual.empty())) {
+                        object->support_source_xy = object->live_valid
+                            ? object->live_source_xy.value_or(object->live_requested_xy) : old_position;
+                    }
+                } else {
+                    // A tilt places the mesh in Z explicitly. Keep the visible
+                    // lift in that placement so the support refresh agrees.
+                    object->live_lift = 0.0;
+                }
+                object->move += correction;
+                const float unconstrained_z = object->move.z();
+                if (constrainModelZ(*object)) {
+                    if (!planar) {
+                        // Keep the floor correction out of the next rotation
+                        // increment so reversing a drag cannot ratchet upward.
+                        m_gizmo_z_corrections[object->id] = float(object->live_lift) - unconstrained_z;
+                    }
+                } else {
+                    m_gizmo_z_corrections.erase(object->id);
+                    object->updateModelTransform();
+                }
+            } else {
+                const auto center = turn.map(object->move);
+                object->move.setX(center.x());
+                object->move.setY(center.y());
+                transformVisual(*object, mode, direction * amount, pivot);
+            }
+            continue;
         } else {
-            const QVector3D previous = object->scale;
-            QVector3D next(std::max(1.0f, std::round(previous.x() + applied.x())),
-                           std::max(1.0f, std::round(previous.y() + applied.y())),
-                           std::max(1.0f, std::round(previous.z() + applied.z())));
-            if (object->isArtwork())
-                next = QVector3D(next.x(), next.x(), 1.0f);
-            else if (m_uniform_scaling->isChecked())
-                next = QVector3D(next.x(), next.x(), next.x());
-            object->scale = next;
-            applied = QVector3D(next.x() / previous.x(), next.y() / previous.y(),
-                                next.z() / previous.z());
+            if (object->isModel()) {
+                object->scale *= amount;
+                object->updateModelTransform(amount);
+                constrainModelZ(*object);
+                continue;
+            }
+            applied = {amount, amount, 1.0f};
+            object->scale *= applied;
         }
-        transformVisual(*object, mode, applied);
+        if (!constrainModelZ(*object))
+            transformVisual(*object, mode, applied);
     }
     loadTransformControls();
-    invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
 }
 
 void MainWindow::transformGestureFinished() {
+    if (!m_gizmo_history_recorded)
+        return;
     m_gizmo_history_recorded = false;
+    m_gizmo_z_corrections.clear();
+    updateGizmoScaleLimits();
+    refreshManualSupports();
+    scheduleLive();
 }
 
-void MainWindow::transformVisual(SceneObject &object, int mode, const QVector3D &delta) {
+void MainWindow::transformVisual(SceneObject &object, int mode, const QVector3D &delta,
+                                 const std::optional<QVector3D> &pivot) {
     if (object.isModel()) {
         object.updateModelTransform();
         return;
     }
-    const QVector3D centre = (object.visual.minimum + object.visual.maximum) * 0.5f;
+    const QVector3D centre = pivot.value_or((object.visual.minimum + object.visual.maximum) * 0.5f);
     QMatrix4x4 matrix;
     if (mode == static_cast<int>(PrintView::GizmoMode::Move)) {
         matrix.translate(delta);
@@ -4588,8 +5276,32 @@ void MainWindow::transformVisual(SceneObject &object, int mode, const QVector3D 
     }
     object.display_transform = matrix * object.display_transform;
 
-    // Updating the eight AABB corners is constant-time. The millions of model
-    // vertices remain untouched in their VBO and are transformed by the shader.
+    if (object.isArtwork() && mode == static_cast<int>(PrintView::GizmoMode::Rotate)) {
+        // Bound the rotated contours themselves. Rotating their previous
+        // axis-aligned bounds repeatedly accumulates empty corners.
+        QVector2D minimum(std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
+        QVector2D maximum = -minimum;
+        for (const auto &layer : std::as_const(object.visual.layers)) {
+            for (const auto &contour : layer.contours) {
+                for (const auto &point : contour) {
+                    const auto world = object.display_transform.map(QVector3D(point, layer.z));
+                    minimum.setX(std::min(minimum.x(), world.x()));
+                    minimum.setY(std::min(minimum.y(), world.y()));
+                    maximum.setX(std::max(maximum.x(), world.x()));
+                    maximum.setY(std::max(maximum.y(), world.y()));
+                }
+            }
+        }
+        if (minimum.x() <= maximum.x()) {
+            object.visual.minimum.setX(minimum.x());
+            object.visual.minimum.setY(minimum.y());
+            object.visual.maximum.setX(maximum.x());
+            object.visual.maximum.setY(maximum.y());
+            return;
+        }
+    }
+
+    // Axis-aligned scale and translation can transform the previous bounds.
     const QVector3D old_minimum = object.visual.minimum;
     const QVector3D old_maximum = object.visual.maximum;
     QVector3D minimum(std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
@@ -4614,12 +5326,17 @@ void MainWindow::transformVisual(SceneObject &object, int mode, const QVector3D 
     object.visual.maximum = maximum;
 }
 
-void MainWindow::rebuildArtworkPreviews() {
+void MainWindow::rebuildArtworkPreviews(bool registered_layers_only) {
+    updateArtworkPreviews(registered_layers_only);
+    refreshView();
+}
+
+void MainWindow::updateArtworkPreviews(bool registered_layers_only) {
     for (auto &object : m_objects)
         if (object->editable && object->visible && object->isArtwork() &&
+            (!registered_layers_only || usesSharedPcbOrigin(*object)) &&
             !rebuildObject(*object, false))
             appendLog("PCB preview rebuild failed for " + object->display_name);
-    refreshView();
 }
 
 bool MainWindow::rebuildObject(SceneObject &object, bool show_error) {
@@ -4690,16 +5407,34 @@ void MainWindow::updateLayerControls() {
 
 void MainWindow::updateLayerLabel(int layer) {
     if (m_view->layerCount() == 0) {
-        m_layer_label->setText("0 layers · Z=0.000 mm");
-        return;
+        m_layer_label->setText("0 layers Z=0.000 mm");
+    } else {
+        m_layer_label->setText(QString("%1 layers Z=%2 mm")
+                                   .arg(m_view->layerCount())
+                                   .arg(m_view->layerZ(layer), 0, 'f', 3));
     }
-    m_layer_label->setText(QString("%1 layers · Z=%2 mm")
-                               .arg(m_view->layerCount())
-                               .arg(m_view->layerZ(layer), 0, 'f', 3));
+    QString time = "—";
+    QString resin = "—";
+    if (m_print_estimates) {
+        const auto &seconds = m_print_estimates->layer_seconds;
+        const auto duration = [](quint64 value) {
+            return QString("%1h%2m%3s").arg(value / 3600).arg(value / 60 % 60).arg(value % 60);
+        };
+        if (!seconds.isEmpty()) {
+            time = duration(seconds.last());
+            if (m_slice_overlay_active && layer >= 0 && layer < seconds.size())
+                time += QString(" (%1)").arg(duration(seconds[layer]));
+        }
+        if (m_print_estimates->resin_ml)
+            resin = QString("%1ml").arg(*m_print_estimates->resin_ml, 0, 'f', 3);
+    }
+    m_printing_time_label->setText(QString("Print time: %1").arg(time));
+    m_resin_usage_label->setText(QString("Resin usage: %1").arg(resin));
 }
 
 void MainWindow::showInspectionLayers(const SceneObject &object) {
     m_sliced_layers = object.visual.layers;
+    m_print_estimates = object.visual.print_estimates;
     m_slice_overlay_active = true;
     m_view->setLayers(m_sliced_layers);
     m_view->setSliceOverlay(true);
@@ -4734,6 +5469,153 @@ void MainWindow::printSettingsChanged() {
     invalidateSlice();
 }
 
+QJsonObject MainWindow::printSettingsJson() const {
+    QJsonObject print = m_print_profile;
+    print["layer_height_mm"] = m_layer_height->value();
+    print["bottom_layers"] = m_bottom_layers->value();
+    print["bottom_exposure_s"] = m_bottom_exposure->value();
+    print["exposure_s"] = m_exposure->value();
+    print["lift_height_mm"] = m_lift_height->value();
+    print["lift_speed_mm_s"] = m_lift_speed->value();
+    print["retract_speed_mm_s"] = m_retract_speed->value();
+    print["off_time_s"] = m_off_time->value();
+    print["bottom_off_time_s"] = m_bottom_off_time->value();
+    print["wait_before_lift_s"] = m_wait_before_lift[0]->value();
+    print["wait_after_lift_s"] = m_wait_after_lift[0]->value();
+    print["bottom_wait_before_lift_s"] = m_wait_before_lift[1]->value();
+    print["bottom_wait_after_lift_s"] = m_wait_after_lift[1]->value();
+    print["two_stage_motion"] = m_two_stage_motion->isChecked();
+    print["transition_layers"] = m_transition_layers->value();
+    print["anti_alias"] = m_anti_alias->currentData().toInt();
+    print["random_erode_shell"] = m_random_erode->isChecked();
+    QJsonArray shrinkage;
+    for (auto *axis : m_shrinkage)
+        shrinkage.append(axis->value() / 100.0);
+    print["shrinkage_scale"] = shrinkage;
+    for (int group = 0; group < 2; ++group) {
+        QJsonArray motion;
+        for (const auto &step : m_motion[group])
+            motion.append(QJsonObject{{"height", step.height->value()}, {"up_speed", step.lift->value()},
+                                      {"down_speed", step.retract->value()}});
+        print[group == 0 ? "normal_motion" : "bottom_motion"] = motion;
+    }
+    return print;
+}
+
+void MainWindow::setPrintSettings(const QJsonObject &print) {
+    const bool previously_restoring = m_restoring_history;
+    m_restoring_history = true;
+    const auto reset_guard = qScopeGuard([this, previously_restoring] {
+        m_restoring_history = previously_restoring;
+    });
+    m_print_profile = {
+        {"resin_brand", print.value("resin_brand").toString("Anycubic")},
+        {"resin_name", print.value("resin_name").toString("abs_like_resin_v2")},
+        {"release_film", print.value("release_film").toString("ACF")},
+        {"setting_name", print.value("setting_name").toString("normal_print")},
+        {"resin_density_g_ml", print.value("resin_density_g_ml").toDouble(1.2)},
+        {"resin_price", print.value("resin_price").toDouble(220.0)},
+        {"resin_volume_ml", print.value("resin_volume_ml").toDouble(1000.0)},
+        {"currency", print.value("currency").toString("$")}
+    };
+    updatePrintPresetChoices();
+    m_layer_height->setValue(print.value("layer_height_mm").toDouble(0.05));
+    m_bottom_layers->setValue(print.value("bottom_layers").toInt(5));
+    m_bottom_exposure->setValue(print.value("bottom_exposure_s").toDouble(28.0));
+    m_exposure->setValue(print.value("exposure_s").toDouble(1.8));
+    m_lift_height->setValue(print.value("lift_height_mm").toDouble(8.0));
+    m_lift_speed->setValue(print.value("lift_speed_mm_s").toDouble(6.0));
+    m_retract_speed->setValue(print.value("retract_speed_mm_s").toDouble(m_lift_speed->value()));
+    m_off_time->setValue(print.value("off_time_s").toDouble(0.5));
+    m_bottom_off_time->setValue(print.value("bottom_off_time_s").toDouble(m_off_time->value()));
+    m_wait_before_lift[0]->setValue(print.value("wait_before_lift_s").toDouble());
+    m_wait_after_lift[0]->setValue(print.value("wait_after_lift_s").toDouble());
+    m_wait_before_lift[1]->setValue(print.value("bottom_wait_before_lift_s").toDouble());
+    m_wait_after_lift[1]->setValue(print.value("bottom_wait_after_lift_s").toDouble());
+    m_two_stage_motion->setChecked(print.value("two_stage_motion").toBool());
+    m_transition_layers->setValue(print.value("transition_layers").toInt());
+    m_anti_alias->setCurrentIndex(std::max(0, m_anti_alias->findData(print.value("anti_alias").toInt())));
+    m_random_erode->setChecked(print.value("random_erode_shell").toBool());
+    const auto shrinkage = print.value("shrinkage_scale").toArray();
+    for (int axis = 0; axis < 3; ++axis)
+        m_shrinkage[axis]->setValue(100.0 * shrinkage.at(axis).toDouble(1.0));
+    const double heights[2][2]{{3, 4}, {5, 3}};
+    const double speeds[2][2]{{3, 6}, {3, 3}};
+    for (int group = 0; group < 2; ++group) {
+        const auto stages = print.value(group == 0 ? "normal_motion" : "bottom_motion").toArray();
+        for (int index = 0; index < 2; ++index) {
+            const auto value = stages.at(index).toObject();
+            auto &step = m_motion[group][index];
+            step.height->setValue(value.value("height").toDouble(heights[group][index]));
+            step.lift->setValue(value.value("up_speed").toDouble(speeds[group][index]));
+            step.retract->setValue(value.value("down_speed").toDouble(speeds[group][index]));
+        }
+    }
+}
+
+void MainWindow::updatePrintPresetChoices() {
+    const auto film = m_print_profile.value("release_film").toString();
+    const auto setting = m_print_profile.value("setting_name").toString();
+    const auto add_film = [this](const QString &name) {
+        if (m_release_film->findData(name) < 0)
+            m_release_film->addItem(name + " Film", name);
+    };
+    const auto add_setting = [this](const QString &name) {
+        if (m_print_setting->findData(name) >= 0)
+            return;
+        QString label = name;
+        if (name == "normal_print") label = "Normal Print";
+        if (name == "fast_print") label = "Fast Print";
+        if (name == "high_quality_print") label = "High Quality Print";
+        m_print_setting->addItem(label, name);
+    };
+    m_release_film->clear();
+    m_print_setting->clear();
+    for (const auto &item : m_factory_print_presets) {
+        const auto preset = item.toObject();
+        if (preset.value("resin_brand") != m_print_profile.value("resin_brand") ||
+            preset.value("resin_name") != m_print_profile.value("resin_name"))
+            continue;
+        const auto available_film = preset.value("release_film").toString();
+        add_film(available_film);
+        if (film == available_film)
+            add_setting(preset.value("setting_name").toString());
+    }
+    add_film(film);
+    add_setting(setting);
+    m_release_film->setCurrentIndex(m_release_film->findData(film));
+    m_print_setting->setCurrentIndex(m_print_setting->findData(setting));
+}
+
+void MainWindow::applyFactoryPrintPreset(bool film_changed) {
+    const auto film = m_release_film->currentData().toString();
+    const auto setting = m_print_setting->currentData().toString();
+    QJsonObject fallback;
+    for (const auto &item : m_factory_print_presets) {
+        const auto preset = item.toObject();
+        if (preset.value("resin_brand") != m_print_profile.value("resin_brand") ||
+            preset.value("resin_name") != m_print_profile.value("resin_name") ||
+            preset.value("release_film").toString() != film)
+            continue;
+        const auto candidate = preset.value("setting_name").toString();
+        if (candidate == setting) {
+            setPrintSettings(preset);
+            printSettingsChanged();
+            return;
+        }
+        if (fallback.isEmpty() || candidate == "normal_print")
+            fallback = preset;
+    }
+    if (film_changed && !fallback.isEmpty()) {
+        setPrintSettings(fallback);
+    } else {
+        m_print_profile["release_film"] = film;
+        m_print_profile["setting_name"] = setting;
+        updatePrintPresetChoices();
+    }
+    printSettingsChanged();
+}
+
 void MainWindow::recordPrintSettingsHistory() {
     if (!m_history_enabled || m_restoring_history) {
         syncPrintSettingsHistoryBaseline();
@@ -4742,13 +5624,7 @@ void MainWindow::recordPrintSettingsHistory() {
     if (!m_history_coalescing) {
         EditorSnapshot before = captureSnapshot();
         before.zone = m_history_zone;
-        before.layer_height = m_history_layer_height;
-        before.bottom_layers = m_history_bottom_layers;
-        before.bottom_exposure = m_history_bottom_exposure;
-        before.exposure = m_history_exposure;
-        before.lift_height = m_history_lift_height;
-        before.lift_speed = m_history_lift_speed;
-        before.off_time = m_history_off_time;
+        before.print = m_history_print;
         pushHistory(std::move(before));
         m_history_coalescing = true;
     }
@@ -4761,16 +5637,10 @@ void MainWindow::syncPrintSettingsHistoryBaseline() {
         return;
     for (int axis = 0; axis < 3; ++axis)
         m_history_zone[axis] = m_zone[axis]->value();
-    m_history_layer_height = m_layer_height->value();
-    m_history_bottom_layers = m_bottom_layers->value();
-    m_history_bottom_exposure = m_bottom_exposure->value();
-    m_history_exposure = m_exposure->value();
-    m_history_lift_height = m_lift_height->value();
-    m_history_lift_speed = m_lift_speed->value();
-    m_history_off_time = m_off_time->value();
+    m_history_print = printSettingsJson();
 }
 
-void MainWindow::invalidateSlice() {
+void MainWindow::invalidateSlice(bool update_live) {
     if (m_slice_running && !m_slice_stale) {
         m_slice_stale = true;
         if (m_slice_process)
@@ -4790,6 +5660,7 @@ void MainWindow::invalidateSlice() {
         appendLog("Scene changed: prepared PWSZ invalidated.");
     m_cloud_file_id.reset();
     m_sliced_layers.clear();
+    m_print_estimates.reset();
     m_slice_overlay_active = false;
     if (m_view) {
         m_view->setSlicedModel({});
@@ -4804,18 +5675,19 @@ void MainWindow::invalidateSlice() {
         m_last_job_is_pcb = m_imported_pwsz_is_pcb;
         m_last_pcb_exposure = m_imported_pwsz_exposure;
         if (m_output_label)
-            m_output_label->setText("Imported PWSZ selected for Run: " + m_last_pwsz);
+            setOutputStatus("Imported PWSZ selected for Run", m_last_pwsz);
     } else {
         m_last_pwsz.clear();
         if (m_output_label && (had_prepared_job || had_layer_geometry))
-            m_output_label->setText("No prepared PWSZ. Press Slice.");
+            setOutputStatus("No prepared PWSZ. Press Slice.");
     }
     if (m_cloud_file_label && had_prepared_job)
         m_cloud_file_label->setText("Cloud file: not uploaded");
     if (had_layer_geometry)
         updateLayerControls();
     updateActions();
-    scheduleLive();
+    if (update_live)
+        scheduleLive();
 }
 
 void MainWindow::updateActions() {
@@ -4863,6 +5735,7 @@ void MainWindow::updateActions() {
                                (idle && has_target && m_print_project_id != 0 &&
                                 m_pending_print_state != PrintState::Idle));
     m_status_action->setEnabled(idle && has_config);
+    updateHollowPanel();
     updateHistoryActions();
 }
 
@@ -4901,6 +5774,11 @@ void MainWindow::sliceScene() {
         return;
     }
     const QString project_path = stage->filePath("project.json");
+    if (constrainPlateZ(true)) {
+        invalidateSlice(false);
+        loadTransformControls();
+        m_view->updateObjectTransforms(m_objects);
+    }
     const QByteArray snapshot = projectJson();
     if (!cached_export) {
         QFile project(project_path);
@@ -4931,10 +5809,11 @@ void MainWindow::sliceScene() {
         m_slice_running = false;
         progress->hide();
         progress->deleteLater();
-        const auto resume_live = qScopeGuard([this] {
+        bool retry = false;
+        const auto resume_live = qScopeGuard([this, &retry] {
             m_live_suspended = false;
             updateActions();
-            if (!m_slice_overlay_active)
+            if (!retry && !m_slice_overlay_active)
                 scheduleLive();
         });
         if (m_slice_cancelled || m_slice_stale) {
@@ -4956,6 +5835,16 @@ void MainWindow::sliceScene() {
                 QMessageBox::warning(this, "Slice preview", error);
                 return;
             }
+        }
+        if (constrainPlateZ(true)) {
+            // Keep the archive and preview tied to the same model placement.
+            // If anything still needed correction, export that placement.
+            invalidateSlice(false);
+            loadTransformControls();
+            m_view->updateObjectTransforms(m_objects);
+            retry = true;
+            QTimer::singleShot(0, this, &MainWindow::sliceScene);
+            return;
         }
         std::error_code rename_error;
         std::filesystem::rename(QFile::encodeName(archive).constData(),
@@ -5005,6 +5894,7 @@ void MainWindow::finishSlice(const QString &output, SceneData scene, const QStri
     m_last_pwsz = QFileInfo(output).absoluteFilePath();
     m_cloud_file_id.reset();
     m_sliced_layers = scene.layers;
+    m_print_estimates = scene.print_estimates;
     const bool has_model = std::any_of(m_objects.begin(), m_objects.end(), [](const auto &object) {
         return object->visible && object->isModel();
     });
@@ -5031,6 +5921,7 @@ void MainWindow::finishSlice(const QString &output, SceneData scene, const QStri
             // plus PrintView's sliced tails already render those meshes and a
             // copy here would draw the same geometry twice.
             object->visual.layers = scene.layers;
+            object->visual.print_estimates = scene.print_estimates;
             object->visual.build_volume = scene.build_volume;
             object->visual.minimum = scene.minimum;
             object->visual.maximum = scene.maximum;
@@ -5053,22 +5944,25 @@ void MainWindow::finishSlice(const QString &output, SceneData scene, const QStri
     m_slice_overlay_active = !m_sliced_layers.isEmpty();
     m_view->setSliceOverlay(m_slice_overlay_active);
     m_layer_slider->setValue(0);
-    m_output_label->setText("Prepared PWSZ: " + m_last_pwsz);
+    setOutputStatus("Prepared PWSZ", m_last_pwsz);
     m_cloud_file_label->setText("Cloud file: not uploaded");
     refreshView(scene.prepared_model_lifts.empty());
     updateActions();
     appendLog("Slice complete: " + m_last_pwsz);
     if (command_output.contains("Support warning: support validation: only ")) {
-        m_output_label->setText("Support review required: " + m_last_pwsz);
-        m_output_label->setToolTip("Some mandatory island contacts could not be routed. Inspect the support warnings and layers before printing.");
+        setOutputStatus("Support review required", m_last_pwsz,
+                        "Some mandatory island contacts could not be routed. Inspect the support warnings and layers before printing.");
         if (auto *dock = findChild<QDockWidget *>("rustApiOutputDock")) {
             dock->show();
             dock->raise();
         }
-        statusBar()->showMessage("Slice completed with unsupported islands — inspect Rust API output before printing.");
-    } else {
-        m_output_label->setToolTip({});
+        statusBar()->showMessage("Slice completed with unsupported islands — inspect Rust API output before printing.", 10000);
     }
+}
+
+void MainWindow::setOutputStatus(const QString &text, const QString &path, const QString &detail) {
+    m_output_label->setText(path.isEmpty() ? text : text + ": " + QFileInfo(path).fileName());
+    m_output_label->setToolTip(detail.isEmpty() ? path : path + '\n' + detail);
 }
 
 void MainWindow::runPrepared() {
@@ -5717,37 +6611,11 @@ QString MainWindow::rustCli() const {
 
 QByteArray MainWindow::projectJson(const SceneObject *isolated,
                                    bool expose_isolated_drill, bool include_hidden) const {
-    const QJsonObject default_transform{{"translation_mm", QJsonArray{0.0, 0.0, 0.0}},
-                                        {"rotation_deg", QJsonArray{0.0, 0.0, 0.0}},
-                                        {"scale", QJsonArray{1.0, 1.0, 1.0}},
-                                        {"auto_center_xy", true},
-                                        {"place_on_bed", true}};
-    SupportSettings disabled;
-    const QJsonObject machine{
-        {"name", "Anycubic Photon Mono M7 Pro"},
-        {"resolution", QJsonArray{13312, 5120}},
-        {"build_volume_mm",
-         QJsonArray{m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()}},
-        {"pixel_size_um", QJsonArray{16.799999237060547, 24.799999237060547}},
-        {"max_segments_per_layer", 100000}};
-    const QJsonObject print{{"layer_height_mm", m_layer_height->value()},
-                            {"bottom_layers", m_bottom_layers->value()},
-                            {"bottom_exposure_s", m_bottom_exposure->value()},
-                            {"exposure_s", m_exposure->value()},
-                            {"lift_height_mm", m_lift_height->value()},
-                            {"lift_speed_mm_s", m_lift_speed->value()},
-                            {"off_time_s", m_off_time->value()},
-                            {"resin_density_g_ml", 1.2},
-                            {"resin_price", 220.0},
-                            {"resin_volume_ml", 1000.0},
-                            {"currency", "$"}};
-    const QJsonObject config{{"machine", machine},
-                             {"print", print},
-                             {"transform", default_transform},
-                             {"supports", supportJson(disabled)},
-                             {"xy_offset_mm", 0.0},
-                             {"hollow", false},
-                             {"gmsh_path", "gmsh"}};
+    const std::array<double, 3> zone{m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()};
+    const auto print = isolated ? QJsonObject{{"layer_height_mm", m_layer_height->value()}}
+                                : printSettingsJson();
+    const auto config = projectConfigJson(zone, print);
+    const SupportSettings disabled;
     const bool gerber_front_group =
         (isolated && isolated->type == SceneObjectType::Gerber &&
          isolated->pcb.auto_mirror && filenameSuggestsFrontMirror(isolated->path)) ||
@@ -5763,28 +6631,11 @@ QByteArray MainWindow::projectJson(const SceneObject *isolated,
         QString drill_mode = object->pcb.drill_mode;
         if (isolated == object && expose_isolated_drill)
             drill_mode = "expose";
-        const QJsonObject pcb{{"exposure_s", object->pcb.exposure},
-                              {"auto_mirror_front_layers", false},
-                              {"invert", object->pcb.invert},
-                              {"invert_margin_mm", object->pcb.invert_margin},
-                              {"drill_mode", drill_mode},
-                              {"simplify_tolerance_mm", object->pcb.simplify}};
-        const SupportSettings &preview_supports = isolated ? disabled : object->supports;
-        QJsonObject data{{"input", object->sourcePath()},
-                                   {"source_type", sourceTypeJson(object->type)},
-                                   {"visible", !include_hidden || object->visible},
-                                   {"transform", isolated && object->isModel()
-                                                     ? default_transform
-                                                     : transformJson(*object, gerber_front_group)},
-                                   {"supports", supportJson(preview_supports)},
-                                   {"pcb", pcb}};
-        if (object->workshop_node)
-            data["workshop_node"] = qint64(*object->workshop_node);
-        if (object->isModel()) {
-            data["workshop_supports"] = object->workshop_saved_supports ? "saved" : "regenerate";
-            data["support_rotation_z_deg"] = object->support_rotation_z;
-        }
-        objects.append(data);
+        const auto transform = isolated && object->isModel() ? defaultProjectTransform()
+                                                             : transformJson(*object, gerber_front_group);
+        const auto &supports = isolated ? disabled : object->supports;
+        objects.append(projectObjectJson(*object, transform, supports, drill_mode,
+                                         !include_hidden || object->visible));
     };
     if (isolated) {
         // A newly imported object is previewed before ownership is transferred
@@ -5793,7 +6644,7 @@ QByteArray MainWindow::projectJson(const SceneObject *isolated,
         append_object(isolated);
         if (isolated->isArtwork())
             for (const auto &owned : m_objects)
-                if (owned.get() != isolated && owned->visible && owned->isArtwork())
+                if (owned->id != isolated->id && owned->visible && owned->isArtwork())
                     append_object(owned.get());
     } else {
         for (const auto &owned : m_objects)
@@ -5837,29 +6688,18 @@ bool MainWindow::writeTemporaryProject(QString &path, QString &error,
 
 MainWindow::EditorSnapshot MainWindow::captureSnapshot() const {
     EditorSnapshot snapshot;
+    snapshot.support_buffer_generation = m_view->supportBufferGeneration();
     snapshot.objects.reserve(m_objects.size());
     for (const auto &object : m_objects) {
         snapshot.objects.push_back(*object);
-        // Undo records editable inputs, not a history of large derived meshes.
-        auto &copy = snapshot.objects.back();
-        copy.live_supports.clear();
-        copy.live_key.clear();
-        copy.live_lift = 0.0;
-        copy.live_support_count = 0;
-        copy.live_dirty = true;
-        copy.live_valid = false;
+        // Retain support placement and only borrow vertices from the same packed buffer.
+        snapshot.objects.back().live_supports.clear();
     }
     snapshot.default_supports = m_default_supports;
     snapshot.default_pcb = m_default_pcb;
     for (int axis = 0; axis < 3; ++axis)
         snapshot.zone[axis] = m_zone[axis]->value();
-    snapshot.layer_height = m_layer_height->value();
-    snapshot.bottom_layers = m_bottom_layers->value();
-    snapshot.bottom_exposure = m_bottom_exposure->value();
-    snapshot.exposure = m_exposure->value();
-    snapshot.lift_height = m_lift_height->value();
-    snapshot.lift_speed = m_lift_speed->value();
-    snapshot.off_time = m_off_time->value();
+    snapshot.print = printSettingsJson();
     return snapshot;
 }
 
@@ -5872,17 +6712,24 @@ void MainWindow::restoreSnapshot(const EditorSnapshot &snapshot) {
     quint64 maximum_id = 0;
     for (const SceneObject &object : snapshot.objects) {
         auto restored = std::make_unique<SceneObject>(object);
+        const auto cached_supports = object.live_valid
+            ? m_view->cachedSupports(object.id, snapshot.support_buffer_generation) : std::nullopt;
         const auto ready = std::find_if(previous.begin(), previous.end(), [&](const auto &candidate) {
             return candidate->live_valid && candidate->id == object.id &&
-                   candidate->path == object.path && candidate->workshop_node == object.workshop_node;
+                   candidate->sourcePath() == object.sourcePath() &&
+                   candidate->workshop_node == object.workshop_node &&
+                   candidate->support_source_xy == object.support_source_xy;
         });
         // scheduleLive checks the shape key before painting the restored plate.
         // An undo of a planar edit can keep the current support mesh in memory.
-        if (ready != previous.end()) {
+        if (cached_supports) {
+            restored->live_supports = *cached_supports;
+        } else if (ready != previous.end()) {
             auto &cached = **ready;
             restored->live_supports = std::move(cached.live_supports);
             restored->live_key = std::move(cached.live_key);
             restored->live_requested_xy = cached.live_requested_xy;
+            restored->live_source_xy = cached.live_source_xy;
             restored->live_support_origin = cached.live_support_origin;
             restored->live_support_rotation_z = cached.live_support_rotation_z;
             restored->live_support_minimum = cached.live_support_minimum;
@@ -5891,11 +6738,18 @@ void MainWindow::restoreSnapshot(const EditorSnapshot &snapshot) {
             restored->live_support_count = cached.live_support_count;
             restored->live_dirty = false;
             restored->live_valid = true;
+        } else {
+            restored->live_key.reset();
+            restored->live_lift = 0.0;
+            restored->live_support_count = 0;
+            restored->live_dirty = true;
+            restored->live_valid = false;
         }
+        constrainModelZ(*restored);
         m_objects.push_back(std::move(restored));
         maximum_id = std::max(maximum_id, object.id);
     }
-    m_next_object_id = maximum_id + 1;
+    m_next_object_id = std::max(m_next_object_id, maximum_id + 1);
     const QString previous_imported_path = m_imported_pwsz_path;
     m_imported_pwsz_path.clear();
     m_imported_pwsz_is_pcb = false;
@@ -5917,22 +6771,16 @@ void MainWindow::restoreSnapshot(const EditorSnapshot &snapshot) {
     m_default_pcb = snapshot.default_pcb;
     for (int axis = 0; axis < 3; ++axis)
         m_zone[axis]->setValue(snapshot.zone[axis]);
-    m_layer_height->setValue(snapshot.layer_height);
-    m_bottom_layers->setValue(snapshot.bottom_layers);
-    m_bottom_exposure->setValue(snapshot.bottom_exposure);
-    m_exposure->setValue(snapshot.exposure);
-    m_lift_height->setValue(snapshot.lift_height);
-    m_lift_speed->setValue(snapshot.lift_speed);
-    m_off_time->setValue(snapshot.off_time);
+    setPrintSettings(snapshot.print);
     m_loading_controls = false;
     m_restoring_history = false;
     syncPrintSettingsHistoryBaseline();
     m_view->setBuildVolume(
         QVector3D(snapshot.zone[0], snapshot.zone[1], snapshot.zone[2]));
+    invalidateSlice(false);
     refreshObjectList();
-    refreshView();
+    refreshView(!m_view->restoreObjectInstances(previous, m_objects));
     refreshPropertyPanels();
-    invalidateSlice();
 }
 
 void MainWindow::pushHistory(EditorSnapshot snapshot) {
@@ -6124,17 +6972,21 @@ bool MainWindow::runHistorySmokeTest(QString &error) {
         error = "Ctrl+Shift+Z transform state was not restored";
         return false;
     }
-    const double original_exposure = m_exposure->value();
-    m_exposure->setValue(original_exposure + 0.1);
+    const auto original_print = printSettingsJson();
+    m_exposure->setValue(m_exposure->value() + 0.1);
+    m_wait_before_lift[1]->setValue(m_wait_before_lift[1]->value() + 0.1);
+    m_motion[0][1].retract->setValue(m_motion[0][1].retract->value() + 0.1);
+    m_shrinkage[2]->setValue(m_shrinkage[2]->value() + 0.1);
+    const auto edited_print = printSettingsJson();
     m_history_coalescing = false;
     m_history_timer->stop();
     undo();
-    if (std::abs(m_exposure->value() - original_exposure) > 1.0e-6) {
+    if (printSettingsJson() != original_print) {
         error = "Ctrl+Z print setting was not restored";
         return false;
     }
     redo();
-    if (std::abs(m_exposure->value() - (original_exposure + 0.1)) > 1.0e-6) {
+    if (printSettingsJson() != edited_print) {
         error = "Ctrl+Shift+Z print setting was not restored";
         return false;
     }
@@ -6222,7 +7074,7 @@ bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
         hide();
         return false;
     }
-    model->live_key.clear();
+    model->live_key.reset();
     scheduleLive();
     if (std::abs(model->live_lift - automatic_lift) > 1.0e-9) {
         error = "live invalidation reset the stable automatic model lift";
@@ -6288,6 +7140,12 @@ bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
             error = "Live support generation failed: " + m_live_status->text() + "\n" + m_live_status->toolTip();
             return false;
         }
+        if (model->rotate.z() == model->support_rotation_z &&
+            model->move.toVector2D() == model->live_requested_xy &&
+            !model->liveSupportTransform().isIdentity()) {
+            error = "Live supports shifted away from their generated plate position";
+            return false;
+        }
         return true;
     };
     if (!await_live()) { hide(); return false; }
@@ -6301,7 +7159,6 @@ bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
         error = "Rotate Z did not move the existing support mesh in place";
         hide(); return false;
     }
-    m_rotate[2]->setValue(original_yaw);
     m_rotate[0]->setValue(25.0);
     m_rotate[1]->setValue(15.0);
     if (!await_live()) { hide(); return false; }
@@ -6310,6 +7167,12 @@ bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
         error = "Live supports reused the previous model orientation";
         hide(); return false;
     }
+    if ((model->live_support_origin -
+         model->supportReferenceOrigin(model->live_requested_xy)).lengthSquared() > 1.0e-8f) {
+        error = "Live supports lost their reference pose after a combined yaw and tilt";
+        hide(); return false;
+    }
+    m_rotate[2]->setValue(original_yaw);
     m_support_reinforcement->setChecked(true);
     // Several rapid edits must coalesce to the last configuration.
     const double thickness = m_support_reinforcement_thickness->value();
