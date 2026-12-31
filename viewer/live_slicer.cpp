@@ -54,7 +54,7 @@ LiveSlicer::LiveSlicer(QObject *parent) : QObject(parent), m_engine(std::make_sh
     // Start the dedicated worker before the first edit schedules a preview.
     livePreviewPool().start([] {
 #ifdef Q_OS_LINUX
-        // Linux niceness is per thread. Rayon and Wine inherit it when this
+        // Linux niceness is per thread. Rayon inherits it when this
         // worker starts them. Full Slice uses its own, normal-priority queue.
         constexpr int preview_nice = 8;
         if (getpriority(PRIO_PROCESS, 0) < preview_nice)

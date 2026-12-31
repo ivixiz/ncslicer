@@ -349,9 +349,9 @@ pub fn parse_support_script(data: &[u8]) -> Result<Vec<ScriptPreset>> {
     defaults
         .into_iter()
         .map(|preset| {
-            let mut settings = SupportConfig::named_preset(&preset.name.to_ascii_lowercase())
+            let mut settings = SupportConfig::factory_preset(&preset.name.to_ascii_lowercase())
                 .filter(|config| config.workshop.is_some())
-                .unwrap_or_else(|| SupportConfig::named_preset("medium").unwrap());
+                .unwrap_or_else(|| SupportConfig::factory_preset("medium").unwrap());
             let mut fields = serde_json::to_value(&settings.workshop)?;
             if preset.apply_fields(&mut fields)? == 0 {
                 return Err(invalid(format!(
@@ -649,9 +649,18 @@ pub struct SceneImport {
     #[serde(flatten)]
     pub project: SceneProject,
     pub names: Vec<String>,
+    /// Original column-major placements before baking the meshes into the
+    /// editor frame. Descriptive only, never re-applied by SceneProject.
+    pub node_matrices: BTreeMap<u32, [f64; 16]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub support_matrices: BTreeMap<u32, [f64; 16]>,
     pub plate_id: Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub geometry_partitions: BTreeMap<u32, [u32; 2]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub linear_patterns: BTreeMap<u32, serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -680,7 +689,7 @@ fn read_scene_string(stream: &mut Cursor<&[u8]>) -> Result<String> {
 }
 
 pub fn scene_plates(path: impl AsRef<Path>) -> Result<Vec<ScenePlate>> {
-    read_plates(&mut open_scene(path.as_ref())?)
+    Ok(read_plates(&mut open_scene(path.as_ref())?).unwrap_or_default())
 }
 
 fn read_plates(zip: &mut zip::ZipArchive<File>) -> Result<Vec<ScenePlate>> {
@@ -716,9 +725,6 @@ fn read_plates(zip: &mut zip::ZipArchive<File>) -> Result<Vec<ScenePlate>> {
             });
         }
     }
-    if stream.position() != data.len() as u64 {
-        return Err(invalid("unexpected trailing build plate data"));
-    }
     Ok(plates)
 }
 
@@ -728,6 +734,7 @@ struct MainNode {
     mask: u32,
     name: String,
     mesh_ids: Vec<u32>,
+    cavity_meshes: BTreeSet<u32>,
     matrix: [f64; 16],
     rotation: [f32; 4],
 }
@@ -743,7 +750,7 @@ impl MainNode {
         let mask = word(&mut stream)?;
         let kind = word(&mut stream)?;
         let _instance = word(&mut stream)?;
-        if kind != 6 {
+        if !matches!(kind, 6 | 7) {
             return Err(invalid(format!("unsupported mainnode {id} of type {kind}")));
         }
         let _source = string(&mut stream)?;
@@ -753,16 +760,21 @@ impl MainNode {
             return Err(invalid("invalid mainnode descriptor count"));
         }
         let mut mesh_ids = Vec::new();
+        let mut cavity_meshes = BTreeSet::new();
         for _ in 0..count {
             let _descriptor_id = word(&mut stream)?;
-            let _status = word(&mut stream)?;
+            let status = word(&mut stream)?;
             let descriptor_kind = word(&mut stream)?;
             let meshes = word(&mut stream)?;
-            if descriptor_kind != 6 || meshes == 0 || meshes > 10_000 {
+            if !matches!(descriptor_kind, 6 | 7) || meshes == 0 || meshes > 10_000 {
                 return Err(invalid(format!("unsupported descriptor in mainnode {id}")));
             }
             for _ in 0..meshes {
-                mesh_ids.push(word(&mut stream)?);
+                let mesh = word(&mut stream)?;
+                mesh_ids.push(mesh);
+                if kind == 7 && status == 4 {
+                    cavity_meshes.insert(mesh);
+                }
             }
             let scales = [word(&mut stream)?, word(&mut stream)?, word(&mut stream)?];
             if scales != [1.0f32.to_bits(); 3] {
@@ -771,6 +783,7 @@ impl MainNode {
                 )));
             }
         }
+        mesh_ids.sort_by_key(|mesh| cavity_meshes.contains(mesh));
         let mut matrix = [0.0; 16];
         for entry in &mut matrix {
             *entry = f64::from(f32::from_bits(word(&mut stream)?));
@@ -782,19 +795,20 @@ impl MainNode {
         }
         // The original writes a secondary matrix before the XYZW quaternion.
         stream.set_position(stream.position() + 64);
-        let mut rotation = [0.0; 4];
-        for component in &mut rotation {
-            *component = f32::from_bits(word(&mut stream)?);
-        }
-        if rotation.iter().any(|component| !component.is_finite()) {
-            return Err(invalid(format!("invalid mainnode {id} rotation")));
-        }
+        let rotation = (0..4)
+            .map(|_| word(&mut stream).map(f32::from_bits))
+            .collect::<Result<Vec<_>>>()
+            .ok()
+            .filter(|values| values.iter().all(|component| component.is_finite()))
+            .and_then(|values| values.try_into().ok())
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         Ok(Self {
             id,
             saved_id,
             mask,
             name,
             mesh_ids,
+            cavity_meshes,
             matrix,
             rotation,
         })
@@ -860,11 +874,33 @@ fn affine_point(matrix: &[f64; 16], point: [f64; 3]) -> [f64; 3] {
     })
 }
 
+fn affine_normal(matrix: &[f64; 16], normal: [f64; 3]) -> Option<[f64; 3]> {
+    let inverse = invert_affine(matrix).ok()?;
+    let direction: [f64; 3] = std::array::from_fn(|i| {
+        (0..3).map(|j| inverse[4 * i + j] * normal[j]).sum::<f64>()
+    });
+    let length = direction[0].hypot(direction[1]).hypot(direction[2]);
+    (length.is_finite() && length > 1.0e-8).then(|| direction.map(|value| value / length))
+}
+
+fn graph_contacts(group: &TreeGroup, placement: &[f64; 16]) -> Vec<super::SupportPoint> {
+    let grounded: BTreeSet<_> = group.tree_map.iter()
+        .filter(|(_, tree)| tree.is_ground_tree)
+        .map(|(_, tree)| tree.support_tip_id)
+        .collect();
+    group.support_tip_map.iter().map(|(_, tip)| super::SupportPoint {
+        contact_mm: affine_point(placement, tip.point),
+        base_z_mm: grounded.contains(&tip.tip_id).then_some(0.0),
+        surface_normal: affine_normal(placement, tip.normal),
+        profile: None,
+    }).collect()
+}
+
 fn open_scene(path: &Path) -> Result<zip::ZipArchive<File>> {
     let mut zip = zip::ZipArchive::new(File::open(path)?)?;
     let header = read_member(&mut zip, "header", 4096)?;
-    if !header.starts_with(b"ANYCUBIC-SCENE\0\0ANYCUBIC-PC4.1.") {
-        return Err(invalid("supported editable scene format is ANYCUBIC-PC4.1"));
+    if !header.starts_with(b"ANYCUBIC-SCENE\0\0") {
+        return Err(invalid("not an ANYCUBIC-SCENE archive"));
     }
     Ok(zip)
 }
@@ -894,8 +930,12 @@ pub(super) fn load_scene_model(path: &Path, id: u32) -> Result<Mesh> {
     let node = read_mainnode(&mut zip, id)?;
     let mut triangles = Vec::new();
     for &mesh_id in &node.mesh_ids {
-        let mesh = scene_mesh(&mut zip, mesh_id)?;
-        node.append_mesh(&mesh, &mut triangles);
+        if let Ok(mesh) = scene_mesh(&mut zip, mesh_id) {
+            node.append_mesh(&mesh, &mut triangles);
+        }
+    }
+    if triangles.is_empty() {
+        return Err(invalid(format!("mainnode {id} has no readable meshes")));
     }
     Ok(Mesh { triangles })
 }
@@ -938,241 +978,119 @@ fn invert_affine(matrix: &[f64; 16]) -> Result<[f64; 16]> {
     ])
 }
 
-pub(super) fn original_scene_supports(
+pub(super) fn restore_scene_supports(
     instance: &SceneObjectConfig,
     config: &SlicerConfig,
     model: &Mesh,
 ) -> Result<Option<GeneratedSupports>> {
-    use super::workshop_runner as engine;
-    let (Some(mode), Some(installation), Some(workshop)) = (
-        instance.workshop_supports,
-        engine::installation(),
-        config.supports.workshop.as_ref(),
-    ) else {
-        return Ok(None);
-    };
     let supports = &config.supports;
-    if !supports.enabled
-        || !supports.auto_generate
-        || !supports.manual_points.is_empty()
-        || workshop.honeycomb_perforation
+    if instance.workshop_supports != Some(WorkshopSupportSource::Saved)
+        || !supports.enabled || !supports.auto_generate
+        || !supports.manual_points.is_empty() || supports.automatic_points.is_some()
+        || config.transform.rotation_deg != [0.0; 3] || config.transform.scale != [1.0; 3]
     {
         return Ok(None);
     }
-    let generate = || -> Result<Option<GeneratedSupports>> {
-        let (vertices, faces) = indexed_triangles(model);
-        let graph = serde_json::to_vec(&engine_profile_document(workshop))?;
-        let output = engine::calculate(installation, &vertices, &faces, &graph, 0, false)?;
-        Ok(Some(GeneratedSupports {
-            count: output.graph.support_tip_map.len(),
-            mesh: output.mesh.clone(),
-            base_triangle_count: output.base_triangle_count,
-            raft_holes: Vec::new(),
-            warnings: Vec::new(),
-        }))
-    };
-    let Some(node_id) = instance.workshop_node else {
-        return generate();
-    };
+    let Some(node_id) = instance.workshop_node else { return Ok(None) };
     let mut zip = open_scene(&instance.input)?;
     let bytes = mainnode_bytes(&mut zip, node_id)?;
     let node = MainNode::parse(node_id, &bytes)?;
-    let group = tree_group_from_node(&bytes)?;
-    let archived_settings = group.support_settings()?;
-    if group.support_tip_map.is_empty() || supports.workshop != archived_settings.workshop {
-        return generate();
+    let Ok(group) = tree_group_from_node(&bytes) else { return Ok(None) };
+    let Ok(archived) = group.support_settings() else { return Ok(None) };
+    if group.support_tip_map.is_empty() {
+        return Ok(None);
     }
-    let index = group
-        .config_record_index(group.model_config_id)
-        .and_then(|index| u32::try_from(index).ok())
-        .ok_or_else(|| invalid("missing original Workshop configuration index"))?;
-    let graph = tree_group_payload(&bytes)?;
-    let meshes = node
-        .mesh_ids
-        .iter()
+    let (Some(mut saved), Some(current)) = (archived.workshop, supports.workshop.as_ref()) else {
+        return Ok(None);
+    };
+    // These controls only tessellate the existing roots. Changing a hole
+    // setting must not replace the user's entire support graph.
+    saved.base_plate_type = current.base_plate_type;
+    saved.base_plate_slope_deg = current.base_plate_slope_deg;
+    saved.base_perforation_enabled = current.base_perforation_enabled;
+    saved.base_hole_edge_number = current.base_hole_edge_number;
+    saved.base_hole_radius_mm = current.base_hole_radius_mm;
+    saved.base_hole_interval_mm = current.base_hole_interval_mm;
+    saved.honeycomb_perforation = current.honeycomb_perforation;
+    saved.polygon_edge_number = current.polygon_edge_number;
+    if saved != *current { return Ok(None); }
+
+    let archived_minimum = node.mesh_ids.iter()
         .map(|&id| scene_mesh(&mut zip, id))
-        .collect::<Result<Vec<_>>>()?;
-    let archived_minimum = meshes
-        .iter()
-        .flat_map(|mesh| &mesh.vertices)
-        .map(|&point| node.transform(point.map(f64::from)))
-        .fold([f64::INFINITY; 3], |a, b| {
-            std::array::from_fn(|i| a[i].min(b[i]))
-        });
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flat_map(|mesh| mesh.vertices)
+        .map(|point| node.transform(point.map(f64::from)))
+        .fold([f64::INFINITY; 3], |a, b| std::array::from_fn(|i| a[i].min(b[i])));
     let minimum = model.bounds().0;
-    let offset = [
-        minimum.x - archived_minimum[0],
-        minimum.y - archived_minimum[1],
-        minimum.z - archived_minimum[2],
-    ];
-    let translation_only =
-        config.transform.rotation_deg == [0.0; 3] && config.transform.scale == [1.0; 3];
-    let restore =
-        mode == WorkshopSupportSource::Saved && translation_only && offset[2].abs() < 1.0e-4;
-    let (vertices, faces) = if translation_only {
-        let generation_matrix = if restore {
-            invert_affine(&group.invert_matrix)?
+    let offset = [minimum.x - archived_minimum[0], minimum.y - archived_minimum[1],
+                  minimum.z - archived_minimum[2]];
+    if offset[2].abs() >= 1.0e-4 {
+        return Ok(None);
+    }
+    let mut placement = scene_writer::multiply(&node.matrix, &group.invert_matrix);
+    placement[12] += offset[0];
+    placement[13] += offset[1];
+    // The trees were tessellated before the node was placed. In particular
+    // both the polygonal sections and the perforation grid rotate with a
+    // duplicated part. Building the grid in world XY changes even its count.
+    let build = config.machine.build_volume_mm;
+    let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let place_mesh = placement[..12].iter().zip(identity).any(|(a, b)| (a - b).abs() > 1.0e-6)
+        || placement[14].abs() > 1.0e-5;
+    if place_mesh && let Ok(inverse) = invert_affine(&placement) {
+        let local_model;
+        let footprint = if supports.workshop.as_ref().is_some_and(|w|
+            w.base_plate_type == super::WorkshopBasePlateType::ProjectArea)
+            && group.project_points.as_array().is_none_or(|v| v.is_empty())
+        {
+            local_model = Mesh { triangles: model.triangles.iter().map(|t| Triangle(t.0.map(|p| {
+                let [x, y, z] = affine_point(&inverse, [p.x, p.y, p.z]);
+                Vec3 { x, y, z }
+            }))).collect() };
+            &local_model
         } else {
-            node.matrix
+            model
         };
-        let mut vertices = Vec::new();
-        let mut faces = Vec::new();
-        for mesh in meshes {
-            let start = vertices.len() as u32;
-            vertices.extend(mesh.vertices.into_iter().map(|point| {
-                let mut point = affine_point(&generation_matrix, point.map(f64::from));
-                if !restore {
-                    for i in 0..3 {
-                        point[i] += offset[i];
-                    }
-                }
-                point.map(|value| value as f32)
-            }));
-            faces.extend(mesh.faces.into_iter().map(|indices| {
-                let mut face = indices.map(|index| start + index);
-                if !restore && node.reversed() {
-                    face.swap(1, 2);
-                }
-                face
-            }));
-        }
-        (vertices, faces)
-    } else {
-        indexed_triangles(model)
-    };
-    let output = engine::calculate(installation, &vertices, &faces, graph, index, restore)?;
-    let count = output.graph.support_tip_map.len();
-    if restore && count != group.support_tip_map.len() {
-        return Err(invalid(format!(
-            "original Workshop restored {count} of {} contacts",
-            group.support_tip_map.len()
-        )));
-    }
-    let mut mesh = output.mesh.clone();
-    if restore {
-        for triangle in &mut mesh.triangles {
-            triangle.0 = triangle.0.map(|point| {
-                let [x, y, z] = node.transform(affine_point(
-                    &group.invert_matrix,
-                    [point.x, point.y, point.z],
-                ));
-                Vec3 {
-                    x: x + offset[0],
-                    y: y + offset[1],
-                    z: z + offset[2],
-                }
-            });
-        }
-    }
-    Ok(Some(GeneratedSupports {
-        mesh,
-        base_triangle_count: output.base_triangle_count,
-        count,
-        raft_holes: Vec::new(),
-        warnings: Vec::new(),
-    }))
-}
-
-/// TreeSupportLib's own graph parser fills the binary settings record. For a
-/// new or edited job, provide the old and new profile groups it expects.
-fn engine_profile_document(w: &WorkshopSupportConfig) -> Value {
-    use super::WorkshopBasePlateType as Base;
-    let base_type = match w.base_plate_type {
-        Base::Rectangle => 0,
-        Base::ConvexHull => 1,
-        Base::MinimumArea => 2,
-        Base::ProjectArea => 3,
-    };
-    let break_point = serde_json::json!({
-        "enabled": false, "endHeight": 0.1, "height": 0.1, "startHeight": 0.1, "width": 0.28,
-    });
-    let old = serde_json::json!({
-        "supportParaBar": {
-            "criticalAngle": w.critical_angle_deg,
-            "anchorDistance": w.anchor_distance_mm,
-            "borderAnchorDistance": w.border_anchor_distance_mm,
-            "borderOffset": w.border_offset_mm,
-            "lowestAnchorDistance": w.lowest_anchor_distance_mm,
-            "noSupportOffset": w.min_spacing_from_model_mm,
-            "reinforceHeight": w.reinforce_radius_mm,
-            "reinforceLowestPts": w.reinforce_lowest_points,
-            "structure": {
-                "bar": {
-                    "polygonEdgeNumber": w.polygon_edge_number,
-                    "brunch": {"maxBrunchNum": w.max_branch_number, "topWidth": w.branch_top_width_mm,
-                        "botWidth": w.branch_bottom_width_mm},
-                    "trunk": {"heightType": 0, "maxHeight": 5.0, "maxBranchAngle": w.branch_min_angle_deg,
-                        "topWidth": w.trunk_top_width_mm, "botWidth": w.trunk_bottom_width_mm}
-                },
-                "connect": {
-                    "top": {"topWidth": w.top_width_mm, "distanceInPart": w.top_distance_in_model_mm,
-                        "ballContact": w.top_ball_contact, "ballDiameter": w.top_ball_diameter_mm,
-                        "length": w.top_length_mm, "tipType": w.top_tip_type, "breakPoint": break_point},
-                    "bottom": {"topWidth": w.bottom_top_width_mm, "distanceInPart": w.bottom_distance_in_model_mm,
-                        "ballContact": w.bottom_ball_contact, "ballDiameter": w.bottom_ball_diameter_mm,
-                        "length": w.bottom_length_mm, "breakPoint": break_point},
-                    "platform": {"enabled": w.platform_connection_enabled, "height": w.platform_connection_height_mm,
-                        "radius": w.platform_connection_radius_mm, "slotAngle": w.platform_connection_slope_deg}
-                },
-                "cross": {"enabled": w.cross_connection_enabled, "startHeight": w.cross_start_height_mm,
-                    "width": w.cross_width_mm, "angle": w.cross_angle_deg, "interval": w.cross_interval_mm,
-                    "connectType": 0, "crossType": 0},
-                "filter": {"filterShort": w.remove_short_supports, "shortSupportLength": w.short_support_length_mm,
-                    "scale": 0.3, "scaleSupportOnMesh": true, "scaleSupportOnMeshMaxLength": 3.0},
-                "locateSurfaceType": 0
+        // Plate constraints apply after placement, not to the archived pose.
+        let mut result = super::support::render_saved_trees(
+            footprint, &group, supports, [f64::INFINITY, f64::INFINITY, build[2]],
+            |[x, y, z]| Vec3 { x, y, z }, Vec::new(),
+        )?;
+        let m = &placement;
+        let reflected = m[0] * (m[5] * m[10] - m[6] * m[9])
+            - m[4] * (m[1] * m[10] - m[2] * m[9])
+            + m[8] * (m[1] * m[6] - m[2] * m[5]) < 0.0;
+        for Triangle(vertices) in &mut result.mesh.triangles {
+            for p in &mut *vertices {
+                [p.x, p.y, p.z] = affine_point(m, [p.x, p.y, p.z]);
             }
-        },
-        "supportParaBase": {"enabled": w.base_plate_enabled, "offset": w.base_plate_offset_mm,
-            "height": w.base_plate_height_mm, "slotAngle": w.base_plate_slope_deg, "type": base_type,
-            "enableHoles": w.base_perforation_enabled, "holeRadius": w.base_hole_radius_mm,
-            "holeInterval": w.base_hole_interval_mm, "holeEdgeNum": w.base_hole_edge_number, "projectHeight": 1.0}
-    });
-    let new = serde_json::json!({
-        "supportUpLinkUpWidth": w.top_contact_width_mm,
-        "supportDownLinkDownWidth": w.bottom_contact_width_mm,
-        "downLinkToFaceMinAngle": w.bottom_min_angle_to_surface_deg,
-        "_downLinkMaxDegrees": w.bottom_max_angle_to_vertical_deg,
-        "_smallPillarHeight": w.max_small_pillar_height_mm,
-        "_smallPillarWidth": w.small_pillar_width_mm,
-        "mergePosDropDis": w.branch_max_start_height_mm,
-        "_stickMaxHorizontalLength": w.max_offset_from_contact_mm,
-        "_treeShrinkScale": w.auto_reduction_scale,
-        "minSupportUpLinkUpWidth": w.min_contact_width_mm,
-        "_upEmbDistanceScaleInDepth": w.thin_wall_distance_scale,
-        "_minUpEmbDistanceInDepth": w.thin_wall_min_distance_mm,
-        "supportFaceExpandOffset": w.self_support_offset_mm,
-        "lowestFaceExpandOffset": w.lowest_surface_self_support_offset_mm,
-        "_minLineLength": w.min_support_line_length_mm,
-        "_supportFacesMinArea": w.min_overhang_area_mm2,
-        "_supportLowestFacesMinArea": w.min_lowest_surface_mm2,
-        "_isReinforceSingleTreeEnable": w.reinforce_single_support,
-        "_reinforceSingleTreeHeight": w.reinforce_single_support_height_mm,
-        "reinforceSingleTreeMaxHorizontalDis": w.reinforce_single_support_spacing_mm,
-        "lowestBorderReiforceDis": w.lowest_anchor_distance_mm,
-        "lowestFaceAnchorDistance": w.horizontal_surface_anchor_distance_mm,
-        "lowestFaceBorderOffset": w.border_offset_mm,
-        "reinforceLowestLine": w.reinforce_lowest_points,
-        "isCanTreeAdpative": true,
-        "_isOnlyNeedGroundTree": false,
-        "_maxBranchNum": 20
-    });
-    serde_json::json!({"TreeGroup": {
-        "config": {
-            "configsContainer": {"configVec": [{"configOld": old, "configNew": new}]},
-            "idToConfigMap": [[0, 0]]
-        },
-        "baseConfig": 0, "modelConfigfId": 0,
-        "treeMap": [], "supportTipMap": [], "crossBarMap": [], "projectPoints": [],
-        "invert_matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-    }})
+            if reflected { vertices.swap(1, 2); }
+        }
+        if result.mesh.triangles.is_empty() { return Ok(None); }
+        let (lo, hi) = result.mesh.bounds();
+        if lo.x >= -build[0] * 0.5 && hi.x <= build[0] * 0.5
+            && lo.y >= -build[1] * 0.5 && hi.y <= build[1] * 0.5
+            && lo.z >= -1.0e-4 && hi.z <= build[2] + 1.0e-4
+        {
+            result.automatic_points = graph_contacts(&group, &placement);
+            result.count = result.automatic_points.len();
+            return Ok(Some(result));
+        }
+    }
+    let point = |value| {
+        let [x, y, z] = affine_point(&placement, value);
+        Vec3 { x, y, z }
+    };
+    super::support::render_saved_trees(
+        model, &group, supports, build, point, graph_contacts(&group, &placement),
+    ).map(Some)
 }
 
-fn indexed_triangles(model: &Mesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+pub(super) fn indexed_triangles(triangles: &[Triangle]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let mut indices = std::collections::HashMap::new();
     let mut vertices = Vec::new();
-    let faces = model
-        .triangles
-        .iter()
+    let faces = triangles.iter()
         .map(|triangle| {
             triangle.0.map(|point| {
                 let point = [point.x as f32, point.y as f32, point.z as f32];
@@ -1195,8 +1113,11 @@ pub fn scene_graph(path: impl AsRef<Path>, node_index: u32) -> Result<Value> {
     let node = MainNode::parse(node_index, &data)?;
     let group = tree_group_from_node(&data)?;
     let in_world = |point| node.transform(affine_point(&group.invert_matrix, point));
+    let placement = scene_writer::multiply(&node.matrix, &group.invert_matrix);
     let contacts = group.support_tip_map.iter().map(|(_, tip)| {
-        serde_json::json!({"id": tip.tip_id, "face_index": tip.face_index, "point_mm": in_world(tip.point)})
+        serde_json::json!({"id": tip.tip_id, "face_index": tip.face_index, "point_mm": in_world(tip.point),
+            "attr": tip.attr, "attr_child": tip.attr_child,
+            "surface_normal": affine_normal(&placement, tip.normal)})
     }).collect::<Vec<_>>();
     let trees = group
         .tree_map
@@ -1231,9 +1152,26 @@ pub fn import_scene_plate(
     previews: Option<&Path>,
     plate_id: Option<u32>,
 ) -> Result<SceneImport> {
+    import_scene_members(path, previews, plate_id, true)
+}
+
+fn import_scene_members(
+    path: &Path,
+    previews: Option<&Path>,
+    plate_id: Option<u32>,
+    use_plate_table: bool,
+) -> Result<SceneImport> {
     let path = path.canonicalize()?;
     let mut zip = open_scene(&path)?;
-    let plates = read_plates(&mut zip)?;
+    let mut warnings = Vec::new();
+    let plates = if use_plate_table {
+        read_plates(&mut zip).unwrap_or_else(|error| {
+            warnings.push(format!("Skipped build plate table: {error}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
     let selected = if let Some(id) = plate_id {
         Some(
             plates
@@ -1265,24 +1203,43 @@ pub fn import_scene_plate(
         config: SlicerConfig::default(),
         objects: Vec::new(),
     };
-    let editor = scene_writer::read_editor_state(&mut zip)?;
+    let mut migrated_profiles = 0;
+    let editor = scene_writer::read_editor_state(&mut zip).unwrap_or_else(|error| {
+        warnings.push(format!("Skipped editor metadata: {error}"));
+        None
+    });
     if let Some(editor) = &editor {
         project.config.machine = editor.machine.clone();
     }
     const PROFILE: &str = "config/anycubic_photon_resins.pwsp";
     if zip.index_for_name(PROFILE).is_some() {
-        let profile = read_member(&mut zip, PROFILE, 16 * 1024 * 1024)?;
-        project.config.print = crate::pwsz::workshop_print_config(&profile)?;
+        match read_member(&mut zip, PROFILE, 16 * 1024 * 1024)
+            .and_then(|profile| crate::pwsz::workshop_print_config(&profile))
+        {
+            Ok(print) => project.config.print = print,
+            Err(error) => warnings.push(format!("Skipped print profile: {error}")),
+        }
     }
     let mut names = Vec::new();
+    let mut node_indices = BTreeMap::<u32, usize>::new();
+    let mut node_matrices = BTreeMap::new();
+    let mut support_matrices = BTreeMap::new();
     let mut geometry_partitions = BTreeMap::new();
     let mut meshes = BTreeMap::new();
+    let mut bad_meshes = BTreeSet::new();
     let mut viewport_meshes = BTreeMap::new();
     let mut mesh_budget = MAX_TOTAL_BYTES / 12;
     let mut preview_budget = 20_000_000_usize;
-    for id in ids {
-        let data = mainnode_bytes(&mut zip, id)?;
-        let node = MainNode::parse(id, &data)?;
+    'nodes: for id in ids {
+        let (data, mut node) = match mainnode_bytes(&mut zip, id)
+            .and_then(|data| MainNode::parse(id, &data).map(|node| (data, node)))
+        {
+            Ok(node) => node,
+            Err(error) => {
+                warnings.push(format!("Skipped model {id}: {error}"));
+                continue;
+            }
+        };
         if remaining
             .as_mut()
             .is_some_and(|nodes| !nodes.remove(&node.saved_id))
@@ -1292,12 +1249,25 @@ pub fn import_scene_plate(
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for mesh in &node.mesh_ids {
+            if bad_meshes.contains(mesh) {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) = meshes.entry(*mesh) {
-                let data = scene_mesh(&mut zip, *mesh)?;
-                mesh_budget = mesh_budget
-                    .checked_sub((data.vertices.len() + data.faces.len()) as u64)
-                    .ok_or_else(|| invalid("embedded meshes exceed 1 GiB"))?;
-                entry.insert(data);
+                match scene_mesh(&mut zip, *mesh) {
+                    Ok(data) => {
+                        let Some(budget) = mesh_budget.checked_sub((data.vertices.len() + data.faces.len()) as u64) else {
+                            warnings.push(format!("Skipped model {id}: embedded mesh memory limit reached"));
+                            continue 'nodes;
+                        };
+                        mesh_budget = budget;
+                        entry.insert(data);
+                    }
+                    Err(error) => {
+                        warnings.push(format!("Skipped mesh {mesh} of model {id}: {error}"));
+                        bad_meshes.insert(*mesh);
+                        continue;
+                    }
+                }
             }
             for p in &meshes[mesh].vertices {
                 let p = node.transform(p.map(f64::from));
@@ -1307,11 +1277,29 @@ pub fn import_scene_plate(
                 }
             }
         }
-        if let Some(directory) = previews {
+        let complete_mesh = node.mesh_ids.iter().all(|mesh| meshes.contains_key(mesh));
+        node.mesh_ids.retain(|mesh| meshes.contains_key(mesh));
+        if node.mesh_ids.is_empty() {
+            warnings.push(format!("Skipped model {id}: no readable meshes"));
+            continue;
+        }
+        let state = editor.as_ref().and_then(|state| state.parts.get(&id));
+        let source_preview_ready = state.and_then(|part| part.copy_source_node)
+            .is_some_and(|source| {
+                node_indices.get(&source).is_some_and(|&index| {
+                    (project.objects[index].transform.translation_mm[2] - min[2].max(0.0)).abs() < 1e-6
+                }) && editor.as_ref().is_some_and(|editor| {
+                    editor.parts.get(&source).is_some_and(|part| part.copy_source_node.is_none())
+                })
+            });
+        if let Some(directory) = previews.filter(|_| !source_preview_ready) {
+            let faces = node.mesh_ids.iter().map(|id| meshes[id].faces.len()).sum();
+            let Some(budget) = preview_budget.checked_sub(faces) else {
+                warnings.push(format!("Skipped model {id}: preview triangle limit reached"));
+                continue;
+            };
+            preview_budget = budget;
             for id in &node.mesh_ids {
-                preview_budget = preview_budget
-                    .checked_sub(meshes[id].faces.len())
-                    .ok_or_else(|| invalid("scene exceeds 20 million preview triangles"))?;
                 // The archive stores one mesh for many copies. Simplify the
                 // local geometry once, then apply each copy's exact matrix.
                 viewport_meshes.entry(*id).or_insert_with(|| {
@@ -1355,33 +1343,90 @@ pub fn import_scene_plate(
                 )?;
             }
         }
-        let group = tree_group_from_node(&data)?;
-        let state = editor.as_ref().and_then(|state| state.parts.get(&id));
+        let group = if complete_mesh {
+            tree_group_from_node(&data).map_err(|error| {
+                warnings.push(format!("Skipped saved supports of model {id}: {error}"));
+            }).ok()
+        } else {
+            None
+        };
         if let Some(ranges @ [cavity, lattice]) = state.and_then(|part| part.geometry_partitions) {
             let faces = node
                 .mesh_ids
                 .iter()
                 .map(|mesh| meshes[mesh].faces.len())
                 .sum::<usize>();
-            if cavity == 0 || cavity > lattice || lattice as usize > faces {
-                return Err(invalid(format!("invalid hollow mesh ranges for mainnode {id}")));
+            if !complete_mesh || cavity == 0 || cavity > lattice || lattice as usize > faces {
+                warnings.push(format!("Skipped hollow mesh ranges of model {id}"));
+            } else {
+                geometry_partitions.insert(id, ranges);
             }
-            geometry_partitions.insert(id, ranges);
+        } else if complete_mesh && !node.cavity_meshes.is_empty() {
+            let exterior: usize = node.mesh_ids.iter().take_while(|mesh| !node.cavity_meshes.contains(mesh))
+                .map(|mesh| meshes[mesh].faces.len()).sum();
+            let total: usize = node.mesh_ids.iter().map(|mesh| meshes[mesh].faces.len()).sum();
+            if exterior > 0 && exterior < total {
+                geometry_partitions.insert(id, [exterior as u32, total as u32]);
+            }
         }
-        let supports = match state {
-            Some(state) => state.supports.clone(),
-            None => group.support_settings()?,
+        node_matrices.insert(id, node.matrix);
+        if let Some(g) = group.as_ref().filter(|g| !g.support_tip_map.is_empty()) {
+            support_matrices.insert(id, scene_writer::multiply(&node.matrix, &g.invert_matrix));
+        }
+        let mut saved_supports = false;
+        let supports = if let Some(state) = state {
+            saved_supports = group.as_ref().is_some_and(|group| !group.support_tip_map.is_empty());
+            let mut supports = state.supports.clone();
+            if !saved_supports && editor.as_ref().is_some_and(|e| e.version == 1)
+                && migrate_legacy_support_preset(&mut supports)
+            {
+                migrated_profiles += 1;
+            }
+            // Older Qt editors stored clicked Z including Auto lift. The
+            // same editor metadata can also contain CLI points already in
+            // unlifted coordinates, so use the mesh to distinguish the two.
+            if min[2].abs() < 1.0e-6 && supports.manual_points.iter().any(|point| point.surface_normal.is_none()) {
+                let lift = super::required_support_model_minimum_z(
+                    &supports.with_workshop_parameters(), project.config.print.layer_height_mm,
+                );
+                if lift > 1.0e-6 {
+                    let mut mesh = Mesh { triangles: Vec::new() };
+                    for mesh_id in &node.mesh_ids {
+                        node.append_mesh(&meshes[mesh_id], &mut mesh.triangles);
+                    }
+                    let count = super::support::recover_legacy_manual_lift(&mesh, &mut supports.manual_points, lift);
+                    if count > 0 {
+                        warnings.push(format!("Model {id}: corrected Auto lift on {count} legacy support contact(s)"));
+                    }
+                }
+            }
+            supports
+        } else if let Some(group) = group {
+            let supports = group.support_settings().unwrap_or_else(|error| {
+                warnings.push(format!("Skipped archived support parameters of model {id}: {error}"));
+                SupportConfig::default()
+            });
+            if !group.support_tip_map.is_empty() {
+                saved_supports = true;
+            }
+            supports
+        } else {
+            SupportConfig::default()
         };
+        node_indices.insert(id, project.objects.len());
         project.objects.push(SceneObjectConfig {
             input: path.clone(),
             workshop_node: Some(node.id),
-            workshop_supports: Some(if !group.support_tip_map.is_empty() {
+            cavity_start: geometry_partitions.get(&id).map(|ranges| ranges[0] as usize),
+            lattice_start: geometry_partitions.get(&id).map(|ranges| ranges[1] as usize),
+            workshop_supports: Some(if saved_supports {
                 WorkshopSupportSource::Saved
             } else {
                 WorkshopSupportSource::Regenerate
             }),
-            support_rotation_z_deg: None,
+            support_rotation_z_deg: saved_supports.then_some(0.0),
             support_source_xy_mm: None,
+            copy_source: None,
             source_type: SceneObjectType::Model,
             visible: state.map_or(node.mask != 0, |part| part.visible),
             transform: Transform {
@@ -1397,31 +1442,89 @@ pub fn import_scene_plate(
         });
         names.push(node.name);
     }
-    if remaining.is_some_and(|nodes| !nodes.is_empty()) || names.is_empty() {
-        return Err(invalid("build plate references a missing mainnode"));
+    if migrated_profiles > 0 {
+        warnings.push(format!(
+            "Updated the old built-in support profile on {migrated_profiles} models to the current tapered preset (2.2 mm trunk bottom)."
+        ));
+    }
+    if let Some(missing) = remaining.filter(|nodes| !nodes.is_empty()) {
+        warnings.push(format!("Skipped {} unreadable or missing build plate model(s)", missing.len()));
+    }
+    if names.is_empty() {
+        if plate_id.is_none() && let Some(plate) = selected {
+            let mut recovered = import_scene_members(&path, previews, None, false)?;
+            recovered.warnings.insert(0, format!(
+                "Skipped build plate {}: no readable models matched the plate table", plate.id,
+            ));
+            return Ok(recovered);
+        }
+        return Err(invalid(format!(
+            "no readable models in PWSCENE: {}",
+            warnings.first().map_or("no model geometry", String::as_str),
+        )));
+    }
+    if let Some(editor) = &editor {
+        for (&node, &index) in &node_indices {
+            let Some(part) = editor.parts.get(&node) else {
+                continue;
+            };
+            let Some(source) = part.copy_source_node else {
+                continue;
+            };
+            if source != node
+                && editor.parts.get(&source).is_some_and(|part| part.copy_source_node.is_none())
+            {
+                if let Some(&source_index) = node_indices.get(&source) {
+                    let height = project.objects[source_index].transform.translation_mm[2];
+                    if (project.objects[index].transform.translation_mm[2] - height).abs() < 1e-6 {
+                        project.objects[index].transform.translation_mm[2] = height;
+                        project.objects[index].copy_source = Some(source_index);
+                        project.objects[index].transform.rotation_deg[2] =
+                            part.copy_rotation_z_deg.unwrap_or_default();
+                    }
+                }
+            }
+        }
     }
     Ok(SceneImport {
         project,
         names,
+        node_matrices,
+        support_matrices,
         plate_id: selected.map(|plate| plate.id),
         geometry_partitions,
+        linear_patterns: editor.map(|state| state.linear_patterns).unwrap_or_default(),
+        warnings,
     })
 }
 
-impl TreeGroup {
-    fn config_record_index(&self, id: i64) -> Option<u64> {
-        self.config["idToConfigMap"]
-            .as_array()?
-            .iter()
-            .find(|entry| entry[0].as_i64() == Some(id))?[1]
-            .as_u64()
+// The v1 editor used a placeholder 30° legacy tip angle even for Workshop
+// profiles. Only replace exact, unedited defaults without an archived graph
+// or explicit point list. Windows graphs always retain their own dimensions.
+fn migrate_legacy_support_preset(supports: &mut SupportConfig) -> bool {
+    if !supports.enabled || !supports.auto_generate || supports.automatic_points.is_some()
+        || !supports.manual_points.is_empty() || supports.tip_angle_deg != 30.0
+    {
+        return false;
     }
+    let (name, old) = match supports.support_type {
+        super::SupportStrength::Heavy => ("heavy", WorkshopSupportConfig::heavy()),
+        super::SupportStrength::Medium => ("medium", WorkshopSupportConfig::medium()),
+        _ => return false,
+    };
+    if supports.workshop.as_ref() != Some(&old) {
+        return false;
+    }
+    supports.workshop = WorkshopSupportConfig::working_preset(name);
+    *supports = supports.with_workshop_parameters();
+    true
+}
 
+impl TreeGroup {
     fn support_settings(&self) -> Result<SupportConfig> {
         if self.tree_map.is_empty() {
             return Ok(SupportConfig::default());
         }
-        let mut config = SupportConfig::medium();
         let mut fields = serde_json::to_value(WorkshopSupportConfig::medium())?;
         let entries = self.config["idToConfigMap"]
             .as_array()
@@ -1536,6 +1639,7 @@ impl TreeGroup {
                     ("supportDownLinkDownWidth", "supportDownLinkDownWidth"),
                     ("downLinkToFaceMinAngle", "downLinkToFaceMinAngle"),
                     ("_downLinkMaxDegrees", "downLinkMaxDegrees"),
+                    ("_isOnlyNeedGroundTree", "onlyGroundSupports"),
                     ("_smallPillarHeight", "smallPillarHeight"),
                     ("_smallPillarWidth", "smallPillarWidth"),
                     ("mergePosDropDis", "mergePosDropDis"),
@@ -1547,6 +1651,7 @@ impl TreeGroup {
                     ("supportFaceExpandOffset", "supportFaceExpandOffset"),
                     ("lowestFaceExpandOffset", "lowestFaceExpandOffset"),
                     ("_minLineLength", "minLineLength"),
+                    ("reinforceLowestLine", "reinforceLowestLine"),
                     ("_supportFacesMinArea", "supportFacesMinArea"),
                     ("_supportLowestFacesMinArea", "supportLowestFacesMinArea"),
                     (
@@ -1588,11 +1693,17 @@ impl TreeGroup {
                 fields["basePlateType"] = base_plate_type(value)?;
             }
         }
-        config.workshop = Some(serde_json::from_value(fields)?);
+        let workshop: WorkshopSupportConfig = serde_json::from_value(fields)?;
+        workshop.validate()?;
+        let mut config = workshop
+            .archived_preset()
+            .and_then(SupportConfig::named_preset)
+            .unwrap_or_else(|| SupportConfig {
+                support_type: super::SupportStrength::Auto,
+                ..SupportConfig::medium()
+            });
+        config.workshop = Some(workshop);
         config.enabled = true;
-        if let Some(workshop) = &config.workshop {
-            workshop.validate()?;
-        }
         Ok(config)
     }
 }
@@ -1770,10 +1881,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_defaults_migrate_without_changing_user_support_profiles() {
+        for name in ["medium", "heavy"] {
+            let mut original = SupportConfig::factory_preset(name).unwrap();
+            original.tip_angle_deg = 30.0;
+            let mut custom = original.clone();
+            custom.workshop.as_mut().unwrap().trunk_bottom_width_mm = 1.85;
+            assert!(!migrate_legacy_support_preset(&mut custom));
+            assert_eq!(custom.workshop.unwrap().trunk_bottom_width_mm, 1.85);
+
+            let mut pinned = original.clone();
+            pinned.automatic_points = Some(Vec::new());
+            assert!(!migrate_legacy_support_preset(&mut pinned));
+            assert_eq!(pinned.workshop, original.workshop);
+            assert!(migrate_legacy_support_preset(&mut original));
+            assert_eq!(original.workshop, SupportConfig::named_preset(name).unwrap().workshop);
+            assert!(!migrate_legacy_support_preset(&mut original));
+        }
+    }
+
+    #[test]
     #[ignore = "requires the user's original PWSS export and PWSCENE"]
     fn supplied_pwss_matches_working_presets_and_archived_heavy() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let export = std::fs::read(root.join("docs/support_script.pwss")).unwrap();
+        let export = std::fs::read(root.join("test/support_script.pwss")).unwrap();
         let presets = parse_support_script(&export).unwrap();
         assert_eq!(
             presets
@@ -1794,11 +1925,19 @@ mod tests {
                 }
             }
         };
-        check(&WorkshopSupportConfig::heavy(), heavy);
-        check(
-            &WorkshopSupportConfig::medium(),
-            presets[2].settings.workshop.as_ref().unwrap(),
-        );
+        for preset in &presets {
+            let named = SupportConfig::named_preset(&preset.name.to_lowercase()).unwrap();
+            let expected = named.workshop.unwrap();
+            check(&expected, preset.settings.workshop.as_ref().unwrap());
+        }
+        check(heavy, SupportConfig::default().workshop.as_ref().unwrap());
+        for name in ["test_hollow_ref", "mansupporttest_ref"] {
+            let scene = import_scene(root.join(format!("test/{name}.pwscene"))).unwrap();
+            // These Windows projects have explicit 1.5 mm straight trunks.
+            let mut medium = WorkshopSupportConfig::working_preset("medium").unwrap();
+            medium.trunk_bottom_width_mm = 1.5;
+            check(&medium, scene.project.objects[0].supports.workshop.as_ref().unwrap());
+        }
         let scene = import_scene(root.join("test/16.11.pwscene")).unwrap();
         assert_eq!(scene.project.objects.len(), 61);
         for object in scene.project.objects {
@@ -1807,21 +1946,26 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Photon Workshop 4.1.8, Wine and test/16.11.pwscene"]
-    fn original_engine_restores_all_contacts_on_november_plate() {
+    #[ignore = "requires the supplied test/16.11.pwscene"]
+    fn native_engine_restores_all_contacts_on_november_plate() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/16.11.pwscene");
         let project = import_scene(&path).unwrap().project;
         assert_eq!(project.objects.len(), 61);
         let mut archive = open_scene(&path).unwrap();
         let mut contacts = 0;
         for object in &project.objects {
+            let settings = object.supports.workshop.as_ref().unwrap();
+            assert_eq!(object.supports.support_type, super::super::SupportStrength::Heavy);
+            assert_eq!(object.support_rotation_z_deg, Some(0.0));
+            assert!((settings.trunk_bottom_width_mm - 2.2).abs() < 1.0e-6);
+            assert!((settings.min_contact_width_mm - 0.35).abs() < 1.0e-6);
             let node = object.workshop_node.unwrap();
             let saved = tree_group_from_node(&mainnode_bytes(&mut archive, node).unwrap()).unwrap();
             let model = load_scene_model(&path, node).unwrap();
             let config = super::super::instance_config(&project.config, object).unwrap();
-            let rendered = original_scene_supports(object, &config, &model)
+            let rendered = restore_scene_supports(object, &config, &model)
                 .unwrap()
-                .expect("original Workshop engine unavailable");
+                .expect("saved Workshop graph did not apply");
             assert_eq!(rendered.count, saved.support_tip_map.len(), "node {node}");
             assert!(!rendered.mesh.triangles.is_empty(), "node {node}");
             contacts += rendered.count;

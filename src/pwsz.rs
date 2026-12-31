@@ -482,7 +482,12 @@ fn contours_from_segments(
             if point_key(edge_start) != point_key(current) {
                 return Err(Error::Protocol("PWSZ contour has disconnected segments"));
             }
-            contour.push(edge_start);
+            // Cancel a backtrack inside a longer contour too.
+            if contour.last().is_some_and(|&p| point_key(p) == point_key(edge_end)) {
+                contour.pop();
+            } else if point_key(edge_start) != point_key(edge_end) {
+                contour.push(edge_start);
+            }
             current = edge_end;
             if point_key(current) == point_key(start) {
                 break;
@@ -506,10 +511,12 @@ fn contours_from_segments(
                 return Err(Error::Protocol("PWSZ contour traversal did not terminate"));
             }
         }
-        if contour.len() < 3 {
-            return Err(Error::Protocol("PWSZ contour has fewer than three points"));
+        // At a shared support seam the directed walk can leave a closed
+        // A -> B -> A pair, or a single edge collapsed by f32 rounding.
+        // Both have zero winding at every pixel. Open chains still fail above.
+        if contour.len() >= 3 {
+            contours.push(contour);
         }
-        contours.push(contour);
     }
     // Workshop sometimes emits two directed contours that touch at one exact
     // float vertex. The segment stream carries no contour delimiter, so either
@@ -990,6 +997,16 @@ mod tests {
                 direction: true,
             }]
         );
+    }
+
+    #[test]
+    fn a_closed_backtrack_at_a_support_joint_has_no_printable_area() {
+        let edge = |start, end| PwszSegment { start, end, direction: true };
+        let (a, b, c, d) = ([0., 0.], [1., 0.], [1., 1.], [2., 2.]);
+        let segments = [edge(a,b), edge(b,c), edge(c,a), edge(c,d), edge(d,c)];
+        let contours = contours_from_segments(&segments, 2).unwrap();
+        assert_eq!(contours, [vec![a,b,c]]);
+        assert!(contours_from_segments(&segments[..4], 2).is_err());
     }
 
     #[test]

@@ -1,11 +1,14 @@
 #include "main_window.hpp"
 
+#include "platform_layout.hpp"
 #include "print_view.hpp"
 #include "support_engine.hpp"
 #include "support_preview.hpp"
 #include "support_preview_raster.hpp"
 #include "live_slicer.hpp"
+#include "workshop_geometry.hpp"
 #include <QAbstractSpinBox>
+#include <QAbstractItemView>
 #include <QWheelEvent>
 #include <QScrollBar>
 #include <QStatusBar>
@@ -68,6 +71,8 @@
 #include <QStandardPaths>
 #include <QStyledItemDelegate>
 #include <QStyleOptionSpinBox>
+#include <QStylePainter>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTextEdit>
 #include <QTemporaryFile>
@@ -96,6 +101,78 @@ namespace {
 constexpr auto recent_imports_key = "import/recentFiles";
 constexpr qsizetype recent_imports_limit = 12;
 constexpr int minimum_right_dock_width = 256;
+
+float limitPlatformOffset(float delta, float minimum, float maximum, float size) {
+    const float lower = -size * 0.5f - minimum;
+    const float upper = size * 0.5f - maximum;
+    return lower <= upper ? std::clamp(delta, lower, upper) : (lower + upper) * 0.5f;
+}
+
+bool fitsPlatformXY(const SceneObject &object, const std::array<double, 3> &zone) {
+    constexpr double tolerance = 0.001;
+    for (int axis = 0; axis < 2; ++axis) {
+        const double half = zone[axis] * 0.5 + tolerance;
+        if (object.visual.minimum[axis] < -half || object.visual.maximum[axis] > half)
+            return false;
+    }
+    return true;
+}
+
+bool rebaseOffPlatformSupportSource(SceneObject &object, const std::array<double, 3> &zone) {
+    if (!object.support_source_xy || !fitsPlatformXY(object, zone))
+        return false;
+    SceneObject reference = object;
+    reference.move.setX(object.support_source_xy->x());
+    reference.move.setY(object.support_source_xy->y());
+    reference.rotate.setZ(object.support_rotation_z);
+    reference.updateModelTransform();
+    if (fitsPlatformXY(reference, zone))
+        return false;
+
+    // Keep edited contacts attached to the model when replacing a reference
+    // pose inherited from an out-of-platform placement in an older project.
+    const auto placement = object.manualSupportTransform();
+    const auto rebase = [&](auto &points) {
+        for (auto &point : points) {
+            point.contact = placement.map(point.contact);
+            if (point.surface_normal)
+                point.surface_normal = placement.mapVector(*point.surface_normal).normalized();
+        }
+    };
+    rebase(object.supports.manual);
+    if (object.supports.automatic_contacts)
+        rebase(*object.supports.automatic_contacts);
+    object.support_source_xy.reset();
+    object.support_rotation_z = object.rotate.z();
+    return true;
+}
+
+class ViewComboBox final : public QComboBox {
+public:
+    explicit ViewComboBox(QWidget *parent) : QComboBox(parent) {
+        setIconSize(QSize(22, 22));
+        setFixedSize(32, 30);
+        setStyleSheet("QComboBox { background-color: rgba(149, 176, 206, 44); "
+                      "border: 1px solid rgba(151, 177, 206, 85); border-radius: 4px; padding-left: 3px; }"
+                      "QComboBox:hover { background-color: rgba(149, 176, 206, 75); }"
+                      "QComboBox::drop-down { width: 0px; border: 0; }");
+    }
+
+    void showPopup() override {
+        view()->setMinimumWidth(view()->sizeHintForColumn(modelColumn()) + 24);
+        QComboBox::showPopup();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QStyleOptionComboBox option;
+        initStyleOption(&option);
+        option.currentText.clear();
+        QStylePainter painter(this);
+        painter.drawComplexControl(QStyle::CC_ComboBox, option);
+        painter.drawControl(QStyle::CE_ComboBoxLabel, option);
+    }
+};
 
 class PartsList final : public QListWidget {
 protected:
@@ -503,9 +580,11 @@ QJsonObject workshopSupportJson(const WorkshopSupportSettings &w) {
             {"borderAnchorDistance", w.border_anchor_distance},
             {"borderOffset", w.border_offset},
             {"reinforceLowestPts", w.reinforce_lowest_points},
+            {"reinforceLowestLine", w.reinforce_lowest_lines},
             {"lowestAnchorDistance", w.lowest_anchor_distance},
             {"reinforceHeight", w.reinforce_radius},
             {"sptInsideHollowed", w.support_inside_hollowed},
+            {"onlyGroundSupports", w.only_ground_supports},
             {"reinforceHorizontalSurface", w.reinforce_horizontal_surfaces},
             {"horizontalSurfaceAnchorDistance", w.horizontal_surface_anchor_distance},
             {"lowestPointSearchHorizontalError", w.lowest_point_search_horizontal_error},
@@ -571,6 +650,11 @@ QJsonObject workshopSupportJson(const WorkshopSupportSettings &w) {
             {"reinforceSingleTreeMaxHorizontalDis", w.reinforce_single_support_spacing}};
 }
 
+double platformTopDiameter(double diameter, double height, double slope) {
+    const double radians = slope * M_PI / 180.0;
+    return diameter + (radians > 1.0e-6 ? 2.0 * height / std::tan(radians) : 0.0);
+}
+
 void synchronizeNativeFromWorkshop(SupportSettings &support) {
     const WorkshopSupportSettings &w = support.workshop;
     support.angle = w.critical_angle;
@@ -591,7 +675,8 @@ void synchronizeNativeFromWorkshop(SupportSettings &support) {
     support.branch_max_trunk = std::max(w.trunk_top_width, w.trunk_bottom_width);
     support.base_height = w.platform_connection_enabled ? w.platform_connection_height : 0.0;
     support.base = w.platform_connection_enabled
-                       ? std::max(w.platform_connection_radius * 2.0,
+                       ? std::max(platformTopDiameter(w.platform_connection_radius, w.platform_connection_height,
+                                                      w.platform_connection_slope),
                                   support.branch_max_trunk)
                        : support.branch_max_trunk;
     support.minimum_height = w.remove_short_supports ? w.short_support_length : 0.0;
@@ -620,25 +705,32 @@ void synchronizeNativeFromWorkshop(SupportSettings &support) {
     support.raft_shape = w.base_plate_type == "convex_hull" ? "convex_hull"
                          : w.base_plate_type == "project_area" ? "contour"
                                                                  : "grid";
-    support.raft_edge_bevel = std::min(
-        w.base_plate_height,
-        w.base_plate_height /
-            std::max(1.0e-6, std::tan(w.base_plate_slope * M_PI / 180.0)));
+    const double bevel = w.base_plate_slope > 0.0
+        ? w.base_plate_height / std::tan(w.base_plate_slope * M_PI / 180.0) : 0.0;
+    support.raft_edge_bevel = bevel >= 0.1 ? bevel : 0.0;
     support.detect_thin_features = true;
     support.minimum_feature_size = w.thin_wall_min_distance;
     support.edge_reinforcement = w.reinforce_lowest_points;
     support.segments = std::clamp(w.polygon_edge_number, 3, 128);
 }
 
-QJsonObject supportJson(const SupportSettings &support) {
-    QJsonArray manual;
-    for (const ManualSupport &point : support.manual) {
+QJsonArray supportPointsJson(const std::vector<ManualSupport> &points) {
+    QJsonArray result;
+    for (const ManualSupport &point : points) {
         QJsonObject value{{"contact_mm", tripleJson(point.contact)}};
         value.insert("base_z_mm",
                      point.base_z ? QJsonValue(*point.base_z)
                                   : QJsonValue(QJsonValue::Null));
-        manual.append(value);
+        if (!point.profile.isEmpty())
+            value.insert("profile", point.profile);
+        if (point.surface_normal)
+            value.insert("surface_normal", tripleJson(*point.surface_normal));
+        result.append(value);
     }
+    return result;
+}
+
+QJsonObject supportJson(const SupportSettings &support) {
     QJsonObject value{{"enabled", support.enabled},
             {"auto_generate", support.automatic},
             {"shape", support.shape},
@@ -705,7 +797,9 @@ QJsonObject supportJson(const SupportSettings &support) {
             {"avoid_visible_surfaces", support.avoid_visible_surfaces},
             {"validate_support_printability", support.validate_printability},
             {"radial_segments", support.segments},
-            {"manual_points", manual}};
+            {"manual_points", supportPointsJson(support.manual)}};
+    if (support.automatic_contacts)
+        value["automatic_points"] = supportPointsJson(*support.automatic_contacts);
     if (support.workshop_enabled)
         value["workshop"] = workshopSupportJson(support.workshop);
     return value;
@@ -741,6 +835,10 @@ QJsonObject projectObjectJson(const SceneObject &object, const QJsonObject &tran
     if (object.workshop_node)
         data["workshop_node"] = qint64(*object.workshop_node);
     if (object.isModel()) {
+        if (object.cavity_first > 0 && object.cavity_first < object.visual.model_vertices.size() / 18)
+            data["cavity_start"] = qint64(object.cavity_first);
+        if (object.lattice_first > 0 && object.lattice_first < object.visual.model_vertices.size() / 18)
+            data["lattice_start"] = qint64(object.lattice_first);
         data["workshop_supports"] = object.workshop_saved_supports ? "saved" : "regenerate";
         data["support_rotation_z_deg"] = object.support_rotation_z;
         if (object.support_source_xy) {
@@ -789,9 +887,11 @@ WorkshopSupportSettings workshopSupportFromJson(const QJsonObject &object,
     result.border_anchor_distance = number("borderAnchorDistance", result.border_anchor_distance);
     result.border_offset = number("borderOffset", result.border_offset);
     result.reinforce_lowest_points = boolean("reinforceLowestPts", result.reinforce_lowest_points);
+    result.reinforce_lowest_lines = boolean("reinforceLowestLine", result.reinforce_lowest_lines);
     result.lowest_anchor_distance = number("lowestAnchorDistance", result.lowest_anchor_distance);
     result.reinforce_radius = number("reinforceHeight", result.reinforce_radius);
     result.support_inside_hollowed = boolean("sptInsideHollowed", result.support_inside_hollowed);
+    result.only_ground_supports = boolean("onlyGroundSupports", result.only_ground_supports);
     result.reinforce_horizontal_surfaces = boolean("reinforceHorizontalSurface", result.reinforce_horizontal_surfaces);
     result.horizontal_surface_anchor_distance = number("horizontalSurfaceAnchorDistance", result.horizontal_surface_anchor_distance);
     result.lowest_point_search_horizontal_error = number("lowestPointSearchHorizontalError", result.lowest_point_search_horizontal_error);
@@ -856,6 +956,34 @@ WorkshopSupportSettings workshopSupportFromJson(const QJsonObject &object,
     result.reinforce_single_support_height = number("reinforceSingleTreeHeight", result.reinforce_single_support_height);
     result.reinforce_single_support_spacing = number("reinforceSingleTreeMaxHorizontalDis", result.reinforce_single_support_spacing);
     return result;
+}
+
+std::vector<ManualSupport> supportPointsFromJson(const QJsonArray &values) {
+    std::vector<ManualSupport> points;
+    points.reserve(values.size());
+    for (const QJsonValue &entry : values) {
+        const QJsonObject point_object = entry.toObject();
+        const QJsonArray coordinates = point_object.value("contact_mm").toArray();
+        if (coordinates.size() != 3)
+            continue;
+        ManualSupport point;
+        point.contact = QVector3D(coordinates[0].toDouble(), coordinates[1].toDouble(),
+                                  coordinates[2].toDouble());
+        const QJsonValue base_z = point_object.value("base_z_mm");
+        if (base_z.isDouble())
+            point.base_z = base_z.toDouble();
+        point.profile = point_object.value("profile").toObject();
+        point.profile.remove("manual_points");
+        point.profile.remove("automatic_points");
+        const auto normal = point_object.value("surface_normal").toArray();
+        if (normal.size() == 3) {
+            const QVector3D direction(normal[0].toDouble(), normal[1].toDouble(), normal[2].toDouble());
+            if (!direction.isNull())
+                point.surface_normal = direction.normalized();
+        }
+        points.push_back(std::move(point));
+    }
+    return points;
 }
 
 SupportSettings supportFromJson(const QJsonObject &object) {
@@ -983,19 +1111,10 @@ SupportSettings supportFromJson(const QJsonObject &object) {
     support.validate_printability = object.value("validate_support_printability")
                                         .toBool(support.validate_printability);
     support.segments = object.value("radial_segments").toInt(support.segments);
-    for (const QJsonValue &entry : object.value("manual_points").toArray()) {
-        const QJsonObject point_object = entry.toObject();
-        const QJsonArray coordinates = point_object.value("contact_mm").toArray();
-        if (coordinates.size() != 3)
-            continue;
-        ManualSupport point;
-        point.contact = QVector3D(coordinates[0].toDouble(), coordinates[1].toDouble(),
-                                  coordinates[2].toDouble());
-        const QJsonValue base_z = point_object.value("base_z_mm");
-        if (base_z.isDouble())
-            point.base_z = base_z.toDouble();
-        support.manual.push_back(point);
-    }
+    support.manual = supportPointsFromJson(object.value("manual_points").toArray());
+    const auto automatic = object.value("automatic_points");
+    if (automatic.isArray())
+        support.automatic_contacts = supportPointsFromJson(automatic.toArray());
     if (has_workshop)
         synchronizeNativeFromWorkshop(support);
     return support;
@@ -1005,11 +1124,27 @@ bool sameSupportSettings(const SupportSettings &left, const SupportSettings &rig
     return supportJson(left) == supportJson(right);
 }
 
+bool sameWorkshopProfile(const QJsonObject &actual, const QJsonObject &expected) {
+    if (actual.size() != expected.size())
+        return false;
+    for (auto field = expected.constBegin(); field != expected.constEnd(); ++field) {
+        const auto value = actual.value(field.key());
+        if (value.isDouble() && field.value().isDouble()) {
+            if (float(value.toDouble()) != float(field.value().toDouble()))
+                return false;
+        } else if (value != field.value()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool non_interactive)
     : QMainWindow(parent), m_non_interactive(non_interactive) {
     setWindowTitle("NCSlicer");
+    setWindowIcon(QIcon(":/icons/applogo.svg"));
     resize(1500, 900);
     setAcceptDrops(true);
     buildInterface();
@@ -1035,11 +1170,13 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
     m_output_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusBar()->addWidget(m_output_label, 1);
     setOutputStatus("No prepared PWSZ. Press Slice.");
-    m_live_status = new QLabel("Live supports: ready", this);
+    m_live_status = new QLabel(m_continuous_support_update->isChecked() ?
+        "Live supports: ready" : "Live supports: paused", this);
     statusBar()->addPermanentWidget(m_live_status);
     m_live->status = [this](const QString &text) { m_live_status->setText(text); };
     m_live->completed = [this](const LiveResult &result) {
         if (m_live_suspended || m_slice_overlay_active) return;
+        m_explicit_support_updates.clear();
         QStringList warnings;
         if (result.metadata.contains("error")) warnings.append(result.metadata.value("error").toString());
         for (const auto &item : result.objects) {
@@ -1051,6 +1188,7 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
             object.live_dirty = false;
             object.live_valid = !item.metadata.contains("error");
             object.live_supports = item.supports;
+            object.live_automatic_contacts = supportPointsFromJson(item.metadata.value("automatic_points").toArray());
             object.live_support_minimum = item.minimum;
             object.live_support_maximum = item.maximum;
             if (item.reference_origin)
@@ -1067,17 +1205,21 @@ MainWindow::MainWindow(const QStringList &initial_files, QWidget *parent, bool n
             else
                 updateAutomaticSupportLift(object);
             object.live_support_count = object.live_valid ? item.metadata.value("count").toInt() : 0;
+            syncLinkedCopies(object);
             if (!object.live_valid) warnings.append(object.display_name + ": " + item.metadata.value("error").toString());
             for (const auto &warning : item.metadata.value("warnings").toArray())
                 warnings.append(object.display_name + ": " + warning.toString());
         }
+        if (!result.objects.empty() && m_manual_edit)
+            refreshManualSupports();
         if (!result.objects.empty())
             m_view->setLiveSupports(m_objects);
         int count = 0;
         for (const auto &object : m_objects)
             if (object->visible && object->live_valid)
                 count += object->live_support_count;
-        m_live_status->setText(QString("Live: %1 supports · %2 updated · %3 s%4")
+        m_live_status->setText(QString("%1: %2 supports · %3 updated · %4 s%5")
+            .arg(m_continuous_support_update->isChecked() ? "Live" : "Manual update")
             .arg(count).arg(result.objects.size())
             .arg(result.metadata.value("elapsed_ms").toDouble()/1000.0, 0, 'f', 2)
             .arg(warnings.isEmpty() ? "" : " · review warnings"));
@@ -1122,12 +1264,17 @@ void MainWindow::syncSupportPreview() {
         }
     SceneObject *model = firstSelectedModel();
     if (!isVisible() || !m_support_panel->isVisible() || !editor ||
-        !editor->isVisible() || !model) {
+        !editor->isVisible() || !editor->isEnabled() || !model) {
         m_support_preview->hide();
         m_support_preview->setFocusedParameter(nullptr, {}, {});
         return;
     }
-    SupportSettings settings = model->supports;
+    SupportSettings settings = m_manual_edit ? supportSettingsFromControls(model->supports)
+                                              : model->supports;
+    if (m_manual_edit) {
+        settings.manual.clear();
+        settings.automatic_contacts.reset();
+    }
     settings.layer_height = m_layer_height->value();
     m_support_preview->setSettings(settings, QJsonDocument(supportJson(settings)).toJson(QJsonDocument::Compact));
     QString label;
@@ -1149,9 +1296,14 @@ void MainWindow::syncSupportPreview() {
     m_support_preview->show();
 }
 
-void MainWindow::scheduleLive() {
-    if (!m_live || (m_non_interactive && !m_live_test) || m_live_suspended || m_slice_overlay_active)
+void MainWindow::scheduleLive(const QSet<quint64> &requested) {
+    if (!m_live || (m_non_interactive && !m_live_test) || m_live_suspended ||
+        m_slice_overlay_active || m_gizmo_history_recorded)
         return;
+    const bool continuous = m_continuous_support_update->isChecked();
+    const bool had_explicit_work = !m_explicit_support_updates.isEmpty();
+    if (!continuous)
+        m_explicit_support_updates.unite(requested);
     const std::array<double, 3> zone{m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()};
     const double height = m_layer_height->value();
     std::vector<quint64> ids;
@@ -1159,19 +1311,32 @@ void MainWindow::scheduleLive() {
     std::vector<SceneObject> models;
     bool visibility_changed = false;
     bool lift_changed = false;
+    QSet<quint64> visible_sources;
+    for (const auto &object : m_objects)
+        if (object->visible && object->copy_source_id)
+            visible_sources.insert(object->copy_source_id);
     for (auto &object : m_objects) {
-        if (!object->editable || !object->visible || !object->isModel())
+        if (!object->editable || !object->isModel() || object->copy_source_id ||
+            (!object->visible && !visible_sources.contains(object->id)))
             continue;
         ids.push_back(object->id);
-        const LiveShapeKey key{object->sourcePath(), object->workshop_node, object->workshop_saved_supports,
-                               {object->rotate.x(), object->rotate.y(), object->support_rotation_z},
-                               signedScale(*object), object->move.z(), zone, height,
-                               object->support_settings_revision};
-        const bool shape_changed = !object->live_key || !(*object->live_key == key);
         const auto position = object->move.toVector2D();
-        bool moved_needs_work = false;
-        if (!object->support_source_xy && position != object->live_requested_xy) {
-            moved_needs_work = !object->live_valid || !object->supports.manual.empty();
+        const bool position_changed = position != object->live_requested_xy;
+        LiveShapeKey key{object->sourcePath(), object->workshop_node, object->workshop_saved_supports,
+                         {object->rotate.x(), object->rotate.y(), object->support_rotation_z},
+                         signedScale(*object), object->move.z(), zone, height,
+                         object->support_settings_revision};
+        bool shape_changed = !object->live_key || !(*object->live_key == key);
+        if ((shape_changed || position_changed || !object->live_valid) && rebaseOffPlatformSupportSource(*object, zone)) {
+            key.rotation.setZ(object->support_rotation_z);
+            shape_changed = true;
+        }
+        const bool auto_contacts = object->supports.enabled && object->supports.automatic &&
+                                   !object->supports.automatic_contacts;
+        bool moved_needs_work = position_changed && (!object->live_valid ||
+            (auto_contacts && object->live_supports.isEmpty()));
+        if (!object->support_source_xy && position_changed) {
+            moved_needs_work |= !object->supports.manual.empty();
             if (!moved_needs_work && !object->live_supports.isEmpty()) {
                 const auto placement = object->liveSupportTransform();
                 const auto lo = object->live_support_minimum;
@@ -1187,6 +1352,8 @@ void MainWindow::scheduleLive() {
             }
         }
         if (shape_changed || moved_needs_work) {
+            if (!continuous && !requested.contains(object->id))
+                m_explicit_support_updates.remove(object->id);
             object->live_key = key;
             object->live_dirty = true;
             visibility_changed |= object->live_valid;
@@ -1196,8 +1363,9 @@ void MainWindow::scheduleLive() {
                 updateAutomaticSupportLift(*object);
                 lift_changed |= previous_lift != object->live_lift;
             }
+            syncLinkedCopies(*object);
         }
-        if (object->live_dirty) {
+        if (object->live_dirty && (continuous || m_explicit_support_updates.contains(object->id))) {
             object->live_requested_xy = position;
             // Live returns plate-space triangles at the requested XY and yaw.
             // Match that pose using the preview mesh's origin, which can differ
@@ -1213,6 +1381,15 @@ void MainWindow::scheduleLive() {
         m_view->updateObjectTransforms(m_objects);
     else if (visibility_changed)
         m_view->updateLiveSupportVisibility(m_objects);
+    // Only reveal the drag preview once the final support keys have been checked.
+    m_view->setHiddenLiveSupports({}, m_objects);
+    if (!continuous && targets.empty()) {
+        if (had_explicit_work)
+            m_live->cancel();
+        m_explicit_support_updates.clear();
+        m_live_status->setText("Live supports: paused");
+        return;
+    }
     m_live->submit(std::move(ids), std::move(targets), std::move(models),
                    [zone, height](const auto &active, const auto &dirty) {
                        return liveProjectJson(active, dirty, zone, height);
@@ -1283,6 +1460,7 @@ void MainWindow::buildInterface() {
     m_abort_action = toolbar->addAction(QIcon(":/icons/abort.png"), "Abort");
     toolbar->addSeparator();
     auto *gizmo_group = new QActionGroup(this);
+    m_gizmo_actions = gizmo_group;
     gizmo_group->setExclusive(true);
     m_move_action = toolbar->addAction(QIcon(":/icons/move.png"), "Move");
     QAction *rotate = toolbar->addAction(QIcon(":/icons/rotate.png"), "Rotate");
@@ -1292,9 +1470,6 @@ void MainWindow::buildInterface() {
         gizmo_group->addAction(action);
     }
     m_move_action->setChecked(true);
-    m_fit_action = toolbar->addAction(QIcon(":/icons/fit.png"), "Zoom to Fit");
-    m_zoom_box_action = toolbar->addAction(QIcon(":/icons/zoomBox.png"), "Zoom Box");
-    m_zoom_box_action->setCheckable(true);
     toolbar->addSeparator();
     m_status_action = toolbar->addAction(QIcon(":/icons/status.png"), "Printer status");
     for (auto *action : toolbar->actions()) {
@@ -1307,8 +1482,13 @@ void MainWindow::buildInterface() {
     delete_action->setShortcut(QKeySequence::Delete);
     delete_action->setShortcutContext(Qt::WindowShortcut);
     addAction(delete_action);
-    connect(delete_action, &QAction::triggered, this, [this] { deleteSelection(); });
-    connect(m_layout_action, &QAction::triggered, this, [this] { autoLayout(); });
+    connect(delete_action, &QAction::triggered, this, [this] {
+        if (m_manual_edit)
+            removeManualSupport();
+        else
+            deleteSelection();
+    });
+    connect(m_layout_action, &QAction::triggered, this, [this] { autoLayout("Layout All"); });
     connect(m_slice_action, &QAction::triggered, this, [this] { sliceScene(); });
     connect(m_print_action, &QAction::triggered, this, [this] { togglePrinting(); });
     connect(m_abort_action, &QAction::triggered, this, [this] { abortOperations(); });
@@ -1422,6 +1602,61 @@ QWidget *MainWindow::buildCentre() {
     layout->setContentsMargins(0, 0, 0, 0);
     m_view = new PrintView;
     layout->addWidget(m_view, 1);
+
+    auto *view_tools = new QToolBar("View", m_view);
+    view_tools->setObjectName("canvasViewTools");
+    view_tools->setMovable(false);
+    view_tools->setFloatable(false);
+    view_tools->setIconSize(QSize(22, 22));
+    view_tools->setStyleSheet("QToolBar#canvasViewTools { background: rgba(34, 46, 62, 185); "
+                              "border: 1px solid rgba(105, 127, 154, 145); border-radius: 6px; padding: 2px; }");
+    auto *overlay = new QGridLayout(m_view);
+    overlay->setContentsMargins(10, 10, 10, 0);
+    overlay->addWidget(view_tools, 0, 0, Qt::AlignHCenter | Qt::AlignTop);
+    m_fit_action = view_tools->addAction(QIcon(":/icons/fit.png"), "Zoom to Fit");
+    m_zoom_box_action = view_tools->addAction(QIcon(":/icons/zoomBox.png"), "Zoom Box");
+    m_zoom_box_action->setCheckable(true);
+
+    const auto view_icon = [](const QString &name) { return QIcon(":/icons/icons/" + name + "_40.png"); };
+    auto *orientation = new ViewComboBox(view_tools);
+    orientation->setAccessibleName("Axonometric view");
+    orientation->setToolTip("Change the camera orientation");
+    orientation->addItem(view_icon("viewIsometric"), "Isometric", int(PrintView::AxonometricView::Isometric));
+    orientation->addItem(view_icon("viewDiametric"), "Dimetric", int(PrintView::AxonometricView::Dimetric));
+    orientation->addItem(view_icon("viewTrimetric"), "Trimetric", int(PrintView::AxonometricView::Trimetric));
+    connect(orientation, &QComboBox::activated, m_view, [view = m_view, orientation](int index) {
+        view->setAxonometricView(static_cast<PrintView::AxonometricView>(orientation->itemData(index).toInt()));
+    });
+    view_tools->addWidget(orientation);
+
+    auto *style = new ViewComboBox(view_tools);
+    style->setAccessibleName("Display style");
+    style->addItem(view_icon("viewShadedEdges"), "Shaded with Edges", int(PrintView::DisplayStyle::ShadedEdges));
+    style->addItem(view_icon("viewShaded"), "Shaded", int(PrintView::DisplayStyle::Shaded));
+    style->addItem(view_icon("viewHLV"), "Hidden Lines Visible", int(PrintView::DisplayStyle::HiddenLinesVisible));
+    style->addItem(view_icon("viewWireframe"), "Wireframe", int(PrintView::DisplayStyle::Wireframe));
+    style->setCurrentIndex(style->findData(int(PrintView::DisplayStyle::Shaded)));
+    connect(style, &QComboBox::currentIndexChanged, m_view, [view = m_view, style](int index) {
+        view->setDisplayStyle(static_cast<PrintView::DisplayStyle>(style->itemData(index).toInt()));
+    });
+    view_tools->addWidget(style);
+
+    auto *perspective = view_tools->addAction(view_icon("viewPerspective"), "Perspective");
+    perspective->setCheckable(true);
+    perspective->setChecked(true);
+    perspective->setToolTip("Toggle Perspective / Orthographic projection");
+    connect(perspective, &QAction::toggled, m_view, &PrintView::setPerspectiveEnabled);
+
+    auto *section = view_tools->addAction(view_icon("sectionView"), "Section View");
+    section->setCheckable(true);
+    section->setToolTip("Section View. Drag the arrows to move the plane or the rings to rotate it. "
+                        "Hold Ctrl to snap to the grid step or 15°.");
+    connect(section, &QAction::toggled, m_view, [this](bool enabled) {
+        if (enabled)
+            m_zoom_box_action->setChecked(false);
+        m_view->setSectionView(enabled);
+    });
+
     auto *help = new QLabel(
         "3D: click object to select; drag selected object with the active Move/Rotate/Scale "
         "gizmo. Drag empty space for CAD box selection (right = crossing, left = enclosed); "
@@ -1534,6 +1769,20 @@ QWidget *MainWindow::buildTransformPanel() {
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(4);
+    m_break_copy_link = new QPushButton(QIcon(":/icons/abort.png"), "Break Copy Link", panel);
+    m_break_copy_link->hide();
+    layout->addWidget(m_break_copy_link);
+    connect(m_break_copy_link, &QPushButton::clicked, this, [this] {
+        if (m_busy_depth > 0)
+            return;
+        recordHistory(false);
+        for (auto *object : selectedObjects())
+            breakCopyLink(*object);
+        refreshObjectList();
+        loadTransformControls();
+        invalidateSlice();
+        m_view->updateObjectTransforms(m_objects);
+    });
     const auto section = [panel, layout](const QString &title, const QString &icon = {}) {
         if (layout->count() > 0) {
             auto *separator = new QFrame(panel);
@@ -1580,8 +1829,100 @@ QWidget *MainWindow::buildTransformPanel() {
     auto *move_rows = section("Move", "move");
     auto *rotate_rows = section("Rotate/Mirror", "rotate");
     auto *scale_rows = section("Scale", "scale");
+    auto *pattern_rows = section("Linear Pattern", "linearPattern");
+    pattern_rows->setColumnStretch(2, 1);
+    m_pattern_count_x = new QSpinBox(panel);
+    m_pattern_count_y = new QSpinBox(panel);
+    m_pattern_count_x->setToolTip(tr("Number of columns, including the source column."));
+    m_pattern_count_y->setToolTip(tr("Number of rows, including the source row."));
+    m_pattern_direction = spin(0, 360, 0, 2, 15);
+    m_pattern_direction->setToolTip(tr("Rotate both grid axes counterclockwise from +X."));
+    m_pattern_offset_x = spin(0, 10000, 0, 3, 0.1);
+    m_pattern_offset_y = spin(0, 10000, 0, 3, 0.1);
+    m_pattern_offset_x->setToolTip(tr("Spacing along X. Defaults to the source width."));
+    m_pattern_offset_y->setToolTip(tr("Spacing along Y. Defaults to the source depth."));
+    m_pattern_angle = spin(-360, 360, 0, 2, 15);
+    m_pattern_angle->setToolTip(tr("Extra rotation around Z per step along either grid axis."));
+    for (auto *angle : {m_pattern_direction, m_pattern_angle})
+        angle->setSuffix("°");
+    for (auto *offset : {m_pattern_offset_x, m_pattern_offset_y})
+        offset->setSuffix(" mm");
+    const auto pattern_field = [&](int row, const QString &title, QAbstractSpinBox *field,
+                                   const QString &asset) {
+        add_icon(pattern_rows, row, 0, asset, title);
+        auto *label = new QLabel(title, panel);
+        label->setWordWrap(true);
+        label->setBuddy(field);
+        pattern_rows->addWidget(label, row, 1);
+        pattern_rows->addWidget(field, row, 2);
+        field->setObjectName(asset);
+        field->setAccessibleName(title);
+        // A partially typed count must never remove manually placed instances.
+        field->setKeyboardTracking(false);
+    };
+    pattern_field(0, tr("Instance number X:"), m_pattern_count_x, "linearPatternInstanceNumX");
+    pattern_field(1, tr("Instance number Y:"), m_pattern_count_y, "linearPatternInstanceNumY");
+    pattern_field(2, tr("Direction:"), m_pattern_direction, "linearPatternDir");
+    pattern_field(3, tr("Offset X:"), m_pattern_offset_x, "linearPatternDimY");
+    pattern_field(4, tr("Offset Y:"), m_pattern_offset_y, "linearPatternDimX");
+    pattern_field(5, tr("Angle:"), m_pattern_angle, "linearPatternAngle");
+    m_pattern_total = new QLabel(panel);
+    pattern_rows->addWidget(m_pattern_total, 6, 0, 1, 3);
+    for (auto *field : {m_pattern_count_x, m_pattern_count_y}) {
+        field->setRange(1, LinearPattern::max_instances);
+        connect(field, &QSpinBox::valueChanged, this, [this, field] { applyLinearPattern(field); });
+    }
+    for (auto *field : {m_pattern_direction, m_pattern_offset_x, m_pattern_offset_y, m_pattern_angle})
+        connect(field, &QDoubleSpinBox::valueChanged, this, [this, field] { applyLinearPattern(field); });
     m_hollow_panel = buildHollowPanel(panel);
     layout->addWidget(m_hollow_panel);
+    auto *layout_rows = section("Layout", "layoutSection");
+    layout_rows->setColumnStretch(2, 1);
+    m_layout_spacing = spin(0, 99, 1, 3, 0.1);
+    m_layout_spacing->setSuffix(" mm");
+    m_layout_margin = spin(0, 99, 1, 3, 0.1);
+    m_layout_margin->setSuffix(" mm");
+    m_layout_rotation_step = new QSpinBox(panel);
+    m_layout_rotation_step->setRange(0, 360);
+    m_layout_rotation_step->setValue(90);
+    m_layout_rotation_step->setSuffix("°");
+    m_layout_rotation_step->setToolTip("Angle between candidate orientations. Set to 0 to keep the current rotation.");
+    const auto layout_field = [&](int row, const QString &title, QWidget *field, const QString &icon = {}) {
+        if (!icon.isEmpty())
+            add_icon(layout_rows, row, 0, icon, title);
+        auto *label = new QLabel(title, panel);
+        label->setWordWrap(true);
+        label->setBuddy(field);
+        layout_rows->addWidget(label, row, icon.isEmpty() ? 0 : 1, 1, icon.isEmpty() ? 2 : 1);
+        layout_rows->addWidget(field, row, 2);
+    };
+    layout_field(0, "Model Spacing:", m_layout_spacing, "distBwt");
+    layout_field(1, "Platform Margins:", m_layout_margin, "margins");
+    layout_field(2, "Rotation Step Z:", m_layout_rotation_step, "dimAngleZ");
+
+    auto *placement_order = new QLabel("Placement Order Settings", panel);
+    auto placement_font = placement_order->font();
+    placement_font.setWeight(QFont::DemiBold);
+    placement_order->setFont(placement_font);
+    layout_rows->addWidget(placement_order, 3, 0, 1, 3);
+    m_layout_order = new QComboBox(panel);
+    m_layout_order->addItems({"Area", "Height"});
+    layout_field(4, "Order (large->small):", m_layout_order);
+    m_layout_start_position = new QComboBox(panel);
+    m_layout_start_position->addItem(QIcon(":/icons/icons/topRight_40.png"), "Top right", int(LayoutStartPosition::TopRight));
+    m_layout_start_position->addItem(QIcon(":/icons/icons/topLeft_40.png"), "Top left", int(LayoutStartPosition::TopLeft));
+    m_layout_start_position->addItem(QIcon(":/icons/icons/bottomRight_40.png"), "Bottom Right", int(LayoutStartPosition::BottomRight));
+    m_layout_start_position->addItem(QIcon(":/icons/icons/bottomLeft_40.png"), "Bottom Left", int(LayoutStartPosition::BottomLeft));
+    m_layout_start_position->addItem(QIcon(":/icons/icons/centerPoint_40.png"), "Center", int(LayoutStartPosition::Center));
+    layout_field(5, "Start Position:", m_layout_start_position);
+    m_layout_platform = new QPushButton("Layout Platform", panel);
+    m_layout_platform->setToolTip("Arrange visible objects on the current platform.");
+    m_layout_all = new QPushButton(QIcon(":/icons/layout.png"), "Layout All", panel);
+    m_layout_all->setToolTip("Arrange all visible objects. The editor works with one platform at a time.");
+    layout_rows->addWidget(rowOf({m_layout_platform, m_layout_all}), 6, 0, 1, 3);
+    connect(m_layout_platform, &QPushButton::clicked, this, [this] { autoLayout("Layout Platform"); });
+    connect(m_layout_all, &QPushButton::clicked, this, [this] { autoLayout("Layout All"); });
+
     auto *other_rows = section("Other");
     move_rows->setColumnStretch(1, 1);
     rotate_rows->setColumnStretch(1, 1);
@@ -1667,6 +2008,95 @@ QWidget *MainWindow::buildTransformPanel() {
 QWidget *MainWindow::buildSupportPanel() {
     auto *content = new QWidget;
     auto *layout = new QVBoxLayout(content);
+    m_manual_edit_button = new QPushButton("Manual Support Editing", content);
+    layout->addWidget(m_manual_edit_button);
+    auto *finish = new QPushButton(QIcon(":/icons/apply.png"), "Apply", content);
+    auto *cancel = new QPushButton(QIcon(":/icons/abort.png"), "Cancel", content);
+    m_manual_edit_finish = rowOf({finish, cancel});
+    layout->addWidget(m_manual_edit_finish);
+    m_manual_edit_finish->hide();
+    connect(m_manual_edit_button, &QPushButton::clicked, this, &MainWindow::startManualSupportEdit);
+    connect(finish, &QPushButton::clicked, this, [this] { finishManualSupportEdit(true); });
+    connect(cancel, &QPushButton::clicked, this, [this] { finishManualSupportEdit(false); });
+
+    auto *generate_supports = new QPushButton("Generate support");
+    generate_supports->setToolTip("Find new automatic support contacts and replace any edits to that set.");
+    auto *remove_supports = new QPushButton("Remove");
+    auto *reset_supports = new QPushButton("Reset defaults");
+    m_auto_support_actions = new QWidget(content);
+    auto *auto_actions = new QVBoxLayout(m_auto_support_actions);
+    auto_actions->setContentsMargins(0, 0, 0, 0);
+    auto_actions->addWidget(generate_supports);
+    auto_actions->addWidget(rowOf({remove_supports, reset_supports}));
+    layout->addWidget(m_auto_support_actions);
+    m_continuous_support_update = new QCheckBox("Continuous update", m_auto_support_actions);
+    m_continuous_support_update->setToolTip(
+        "Update enabled supports as models and settings change. "
+        "When unchecked, use Generate support or Slice to calculate supports.");
+    m_continuous_support_update->setChecked(QSettings().value("supports/continuousUpdate", true).toBool());
+    auto_actions->addWidget(m_continuous_support_update);
+    connect(m_continuous_support_update, &QCheckBox::toggled, this, [this](bool enabled) {
+        QSettings().setValue("supports/continuousUpdate", enabled);
+        m_explicit_support_updates.clear();
+        if (!m_live)
+            return;
+        if (enabled)
+            scheduleLive();
+        else {
+            if (!m_slice_running)
+                m_live->cancel();
+            m_live_status->setText("Live supports: paused");
+        }
+    });
+
+    const auto support_heading = [content](const QString &title) {
+        auto *label = new QLabel(title, content);
+        auto font = label->font();
+        font.setBold(true);
+        label->setFont(font);
+        return label;
+    };
+    m_manual_support_list = new QWidget(content);
+    auto *contacts = new QVBoxLayout(m_manual_support_list);
+    contacts->setContentsMargins(0, 0, 0, 0);
+    contacts->addWidget(support_heading("Manual contact points"));
+    m_manual_supports = new QListWidget(m_manual_support_list);
+    m_manual_supports->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_manual_supports->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_manual_supports, &QListWidget::itemSelectionChanged,
+            this, &MainWindow::loadManualSupportControls);
+    connect(m_manual_supports, &QListWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        auto *hit = m_manual_supports->itemAt(pos);
+        if (hit && !hit->isSelected()) {
+            selectManualSupports({m_manual_supports->row(hit)});
+        }
+        QMenu menu(this);
+        auto *remove = menu.addAction("Delete");
+        remove->setEnabled(!m_manual_supports->selectedItems().isEmpty());
+        if (menu.exec(m_manual_supports->viewport()->mapToGlobal(pos)) == remove)
+            removeManualSupport();
+    });
+    contacts->addWidget(m_manual_supports);
+    layout->addWidget(m_manual_support_list);
+    m_manual_support_list->hide();
+
+    m_manual_edit_tools = new QWidget(content);
+    auto *tools = new SettingsFormLayout(m_manual_edit_tools);
+    tools->setContentsMargins(0, 0, 0, 0);
+    auto *hint = new QLabel("Drag to select contacts. Ctrl+click to add, Shift+click to delete. "
+                            "Alt+click a contact to edit it, then Alt+click the model to move it.",
+                            m_manual_edit_tools);
+    hint->setWordWrap(true);
+    tools->addRow(hint);
+    m_manual_anchor_size = new QSpinBox(m_manual_edit_tools);
+    m_manual_anchor_size->setRange(3, 16);
+    m_manual_anchor_size->setValue(6);
+    m_manual_anchor_size->setSuffix(" px");
+    tools->addRow("Anchor display size", m_manual_anchor_size);
+    connect(m_manual_anchor_size, &QSpinBox::valueChanged, this, &MainWindow::updateManualSupportMarkers);
+    layout->addWidget(m_manual_edit_tools);
+    m_manual_edit_tools->hide();
+
     m_support_forms.clear();
     auto *form = new SettingsFormLayout;
     layout->addLayout(form);
@@ -1676,7 +2106,8 @@ QWidget *MainWindow::buildSupportPanel() {
     for (const QJsonValue &value : supportEnginePresets()) {
         const auto entry = value.toObject();
         m_builtin_support_presets.push_back(
-            {entry.value("name").toString(), supportFromJson(entry.value("settings").toObject())});
+            {entry.value("name").toString(), supportFromJson(entry.value("settings").toObject()),
+             entry.value("archived_profile").toObject()});
     }
     refreshSupportPresetCombo();
     m_support_preset->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -1763,6 +2194,8 @@ QWidget *MainWindow::buildSupportPanel() {
     m_support_center_balance->setChecked(true);
     m_support_detect_thin = new QCheckBox;
     m_support_detect_thin->setChecked(true);
+    m_ws_only_ground = new QCheckBox;
+    m_ws_only_ground->setToolTip("Restrict automatic supports to the build plate. Clear to allow bases on the model.");
     m_support_detect_suction = new QCheckBox;
     m_support_detect_suction->setChecked(true);
     m_support_detect_bridges = new QCheckBox;
@@ -1827,7 +2260,7 @@ QWidget *MainWindow::buildSupportPanel() {
         m_support_preset, m_support_enabled, m_support_auto,
         m_support_angle, m_support_spacing, m_support_contact_offset,
         m_support_auto_island, m_support_min_spacing, m_ws_reinforce_radius,
-        m_support_detect_suction, m_support_penetration, m_support_tip,
+        m_ws_only_ground, m_support_detect_suction, m_support_penetration, m_support_tip,
         m_ws_top_contact_width, m_ws_top_ball_contact, m_ws_top_ball_diameter,
         m_support_tip_height, m_ws_top_tip_type, m_ws_bottom_distance,
         m_ws_bottom_top_width, m_ws_bottom_contact_width,
@@ -1858,8 +2291,12 @@ QWidget *MainWindow::buildSupportPanel() {
     // not expose the experimental UI which never existed in Workshop.
     form->addRow("Support script", m_support_preset);
     auto *pages = new QTabWidget;
+    m_support_parameter_tabs = pages;
     pages->setDocumentMode(true);
     pages->setUsesScrollButtons(true);
+    auto tab_font = pages->tabBar()->font();
+    tab_font.setBold(true);
+    pages->tabBar()->setFont(tab_font);
     const auto page = [this, pages](const QString &name) {
         auto *widget = new QWidget;
         auto *page_form = new SettingsFormLayout(widget);
@@ -1881,10 +2318,11 @@ QWidget *MainWindow::buildSupportPanel() {
     detail_row(anchors, "Reinforce lowest points", m_support_auto_island, "anchors");
     detail_row(anchors, "Lowest anchor distance (mm)", m_support_min_spacing, "anchors");
     detail_row(anchors, "Reinforce radius (mm)", m_ws_reinforce_radius, "anchors");
+    detail_row(anchors, "Only ground supports", m_ws_only_ground, "anchors");
     detail_row(anchors, "Support inside hollowed model", m_support_detect_suction, "anchors");
 
     auto *connection = page("Connection");
-    connection->addRow(new QLabel("Top model connection"));
+    connection->addRow(support_heading("Top model connection"));
     detail_row(connection, "Distance in model (mm)", m_support_penetration, "tip");
     detail_row(connection, "Top width (mm)", m_support_tip, "tip");
     detail_row(connection, "Contact width (mm)", m_ws_top_contact_width, "tip");
@@ -1892,7 +2330,7 @@ QWidget *MainWindow::buildSupportPanel() {
     detail_row(connection, "Ball diameter (mm)", m_ws_top_ball_diameter, "tip");
     detail_row(connection, "Top length (mm)", m_support_tip_height, "tip");
     detail_row(connection, "Tip type", m_ws_top_tip_type, "tip");
-    connection->addRow(new QLabel("Bottom model connection"));
+    connection->addRow(support_heading("Bottom model connection"));
     detail_row(connection, "Distance in model (mm)", m_ws_bottom_distance, "bottom");
     detail_row(connection, "Top width (mm)", m_ws_bottom_top_width, "bottom");
     detail_row(connection, "Contact width (mm)", m_ws_bottom_contact_width, "bottom");
@@ -1901,15 +2339,15 @@ QWidget *MainWindow::buildSupportPanel() {
     detail_row(connection, "Length (mm)", m_ws_bottom_length, "bottom");
     detail_row(connection, "Min angle to surface (°)", m_ws_bottom_min_surface_angle, "bottom");
     detail_row(connection, "Max angle to vertical (°)", m_ws_bottom_max_vertical_angle, "bottom");
-    connection->addRow(new QLabel("Filter supports"));
+    connection->addRow(support_heading("Filter supports"));
     detail_row(connection, "Max small pillar height (mm)", m_ws_small_pillar_height, "short");
     detail_row(connection, "Small pillar width (mm)", m_ws_small_pillar_width, "short");
     detail_row(connection, "Remove short supports", m_ws_remove_short, "short");
     detail_row(connection, "Short support length (mm)", m_ws_short_length, "short");
-    connection->addRow(new QLabel("Platform connection"));
+    connection->addRow(support_heading("Platform connection"));
     detail_row(connection, "Enable platform connection", m_ws_platform_connection, "foot");
     detail_row(connection, "Height (mm)", m_ws_platform_height, "foot");
-    detail_row(connection, "Radius (mm)", m_ws_platform_radius, "foot");
+    detail_row(connection, "Bottom diameter (mm)", m_ws_platform_radius, "foot");
     detail_row(connection, "Slope angle (°)", m_ws_platform_slope, "foot");
 
     auto *bar = page("Bar");
@@ -1943,47 +2381,31 @@ QWidget *MainWindow::buildSupportPanel() {
     detail_row(advanced, "Max. offset from contact (mm)", m_support_max_unsupported, "branch");
     detail_row(advanced, "Auto-reduction scale", m_support_pillar_taper, "trunk");
     detail_row(advanced, "Min. contact width (mm)", m_support_min_wall, "tip");
-    advanced->addRow(new QLabel("Thin-wall detection"));
+    advanced->addRow(support_heading("Thin-wall detection"));
     detail_row(advanced, "Scale of distance in thin-wall", m_ws_thin_wall_scale, "anchors");
     detail_row(advanced, "Min. distance in thin-wall (mm)", m_ws_thin_wall_min_distance, "anchors");
-    advanced->addRow(new QLabel("Simplified support"));
+    m_simplified_support_heading = support_heading("Simplified support");
+    advanced->addRow(m_simplified_support_heading);
     detail_row(advanced, "Self-support offset (mm)", m_ws_self_support_offset, "anchors");
     detail_row(advanced, "Lowest surface self-support offset (mm)", m_ws_lowest_surface_offset, "anchors");
     detail_row(advanced, "Min. support line length (mm)", m_ws_min_line_length, "anchors");
     detail_row(advanced, "Min. overhang area (mm²)", m_support_island_area, "anchors");
     detail_row(advanced, "Min. lowest surface (mm²)", m_ws_min_lowest_surface, "anchors");
-    advanced->addRow(new QLabel("Reinforce single support"));
+    advanced->addRow(support_heading("Reinforce single support"));
     detail_row(advanced, "Reinforce single support", m_support_auto_trunk_scaling, "trunk");
     detail_row(advanced, "Reinforce support height (mm)", m_support_branch_max_distance, "trunk");
     detail_row(advanced, "Spacing from reinforce support (mm)", m_support_reinforcement_max_span, "trunk");
     advanced->addRow(m_ws_honeycomb);
     m_ws_honeycomb->setProperty("supportPreviewRegion", "hole");
     layout->addWidget(pages);
-    auto *generate_supports = new QPushButton("Generate supports");
-    auto *regenerate_supports = new QPushButton("Regenerate");
-    auto *remove_supports = new QPushButton("Remove");
-    auto *reset_supports = new QPushButton("Reset defaults");
-    layout->addWidget(rowOf({generate_supports, regenerate_supports}));
-    layout->addWidget(rowOf({remove_supports, reset_supports}));
-    layout->addWidget(new QLabel("Manual contact points"));
-    m_manual_supports = new QListWidget;
-    layout->addWidget(m_manual_supports);
-    auto *add = new QPushButton("Add point…");
-    add->setToolTip("Add X,Y,Z[,BASE_Z]");
-    auto *remove = new QPushButton("Remove point");
-    layout->addWidget(rowOf({add, remove}));
-    auto *note = new QLabel(
-        "Supports are object state. Slice generates them automatically and lifts the model "
-        "above the platform by the configured support clearance; no Apply step is needed.");
-    note->setWordWrap(true);
-    note->setStyleSheet("color: #8e9bad;");
-    layout->addWidget(note);
     layout->addStretch();
 
     connect(m_support_preset, &QComboBox::activated, this,
             [this](int index) { applySupportPreset(index); });
     connect(m_support_preset, &QComboBox::customContextMenuRequested, this,
             [this](const QPoint &position) {
+                if (m_manual_edit)
+                    return;
                 QMenu menu(this);
                 QAction *remove = menu.addAction("Delete current preset");
                 const int custom_index = m_support_preset->currentIndex() - 1 - static_cast<int>(m_builtin_support_presets.size());
@@ -1994,49 +2416,48 @@ QWidget *MainWindow::buildSupportPanel() {
                     remove->isEnabled())
                     deleteCurrentSupportPreset();
             });
-    connect(add, &QPushButton::clicked, this, [this] { addManualSupport(); });
-    connect(remove, &QPushButton::clicked, this, [this] { removeManualSupport(); });
     connect(generate_supports, &QPushButton::clicked, this, [this] {
-        if (!firstSelectedModel())
-            return;
-        m_support_enabled->setChecked(true);
-        scheduleLive();
-    });
-    connect(regenerate_supports, &QPushButton::clicked, this, [this] {
-        if (!firstSelectedModel())
+        const auto targets = selectedModelEditTargets();
+        if (targets.empty())
             return;
         recordHistory(false);
-        for (SceneObject *object : selectedObjects()) {
-            if (!object->isModel())
-                continue;
+        QSet<quint64> requested;
+        for (SceneObject *object : targets) {
+            requested.insert(object->id);
             if (!object->supports.manual.empty()) {
                 const auto placement = object->manualSupportTransform();
-                for (auto &point : object->supports.manual)
+                for (auto &point : object->supports.manual) {
                     point.contact = placement.map(point.contact);
+                    if (point.surface_normal)
+                        point.surface_normal = placement.mapVector(*point.surface_normal).normalized();
+                }
             }
             object->support_rotation_z = object->rotate.z();
             object->workshop_saved_supports = false;
-            if (object->support_source_xy) {
-                object->support_source_xy.reset();
-                object->live_key.reset();
-            }
+            object->support_source_xy.reset();
+            object->supports.enabled = true;
+            object->supports.automatic = true;
+            object->supports.automatic_contacts.reset();
+            object->support_settings_revision = m_next_support_settings_revision++;
+            syncLinkedCopies(*object);
         }
-        refreshManualSupports();
-        m_support_enabled->setChecked(true);
-        invalidateSlice();
+        loadSupportControls();
+        invalidateSlice(false);
+        scheduleLive(requested);
     });
     connect(remove_supports, &QPushButton::clicked, this, [this] {
         m_support_enabled->setChecked(false);
-        for (SceneObject *object : selectedObjects())
-            if (object->isModel())
-                object->visual.support_vertices.clear();
+        for (SceneObject *object : selectedModelEditTargets()) {
+            object->visual.support_vertices.clear();
+            syncLinkedCopies(*object);
+        }
         invalidateSlice();
         refreshView();
     });
     connect(reset_supports, &QPushButton::clicked, this, [this] {
-        const int medium = m_support_preset->findText("Medium");
-        if (medium > 0)
-            applySupportPreset(medium);
+        const int heavy = m_support_preset->findText("Heavy");
+        if (heavy > 0)
+            applySupportPreset(heavy);
     });
     for (QCheckBox *box : {m_support_enabled,
                            m_support_auto,
@@ -2056,6 +2477,7 @@ QWidget *MainWindow::buildSupportPanel() {
                            m_support_adaptive_diameter,
                            m_support_center_balance,
                            m_support_detect_thin,
+                           m_ws_only_ground,
                            m_support_detect_suction,
                            m_support_detect_bridges,
                            m_support_edge_reinforcement,
@@ -2167,7 +2589,7 @@ QWidget *MainWindow::buildSupportPanel() {
             });
     m_support_density->setToolTip("Target contacts per cm² of projected downward surface. Pitch = sqrt(100 / density) mm, limited by spacing. Mandatory islands are additional.");
     m_support_contact_offset->setToolTip("Minimum distance from the boundary of eligible downward surfaces. Internal STL triangle seams are ignored. Mandatory island contacts can override this inset.");
-    m_support_detect_suction->setToolTip("Workshop's shell-support setting is saved per model. Matching the original shell-surface classification is pending.");
+    m_support_detect_suction->setToolTip("Allow contacts on the inner shell produced by Hollow.");
     m_support_raft_shape->setToolTip("Minimum Area connects pads beneath the support roots. Project Area currently uses a convex envelope of the projection.");
     for (QWidget *field : {m_ws_self_support_offset, m_ws_lowest_surface_offset, m_ws_min_line_length, m_ws_min_lowest_surface})
         field->setToolTip("Saved with the support script. The original simplified-support filter is pending.");
@@ -2562,6 +2984,10 @@ QWidget *MainWindow::buildCloudPanel() {
 void MainWindow::connectActions() {
     connect(m_object_list, &QListWidget::itemSelectionChanged, this,
             [this] { selectionFromList(); });
+    connect(m_object_list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *item) {
+        if (!m_loading_controls && !m_manual_edit && item && item->isSelected())
+            updateSelectionOrder(item->data(Qt::UserRole).toULongLong());
+    });
     connect(m_object_list, &QListWidget::customContextMenuRequested, this, &MainWindow::showPartsMenu);
     connect(m_object_list, &QListWidget::itemDoubleClicked, this,
             [this] { m_tabs->setCurrentWidget(m_transform_panel); });
@@ -2582,6 +3008,14 @@ void MainWindow::connectActions() {
 
 void MainWindow::loadSettings() {
     QSettings settings;
+    m_layout_spacing->setValue(settings.value("layout/spacing", 1.0).toDouble());
+    m_layout_margin->setValue(settings.value("layout/margin", 1.0).toDouble());
+    m_layout_rotation_step->setValue(settings.value("layout/rotationStep", 90).toInt());
+    m_layout_order->setCurrentIndex(settings.value("layout/orderByHeight", false).toBool() ? 1 : 0);
+    const int layout_start_position = m_layout_start_position->findData(
+        settings.value("layout/corner", int(LayoutStartPosition::BottomLeft)).toInt());
+    m_layout_start_position->setCurrentIndex(layout_start_position >= 0 ? layout_start_position :
+                                             m_layout_start_position->findData(int(LayoutStartPosition::BottomLeft)));
     const QByteArray geometry = settings.value("window/geometry").toByteArray();
     const QByteArray state = settings.value("window/state").toByteArray();
     if (!geometry.isEmpty())
@@ -2685,18 +3119,46 @@ void MainWindow::loadSettings() {
     // intentionally retained as a migration fallback for existing installs.
     const QJsonDocument default_support_document = QJsonDocument::fromJson(
         settings.value("supports/defaultV4", settings.value("supports/defaultV3")).toByteArray());
-    if (default_support_document.isObject())
+    if (default_support_document.isObject()) {
         m_default_supports = supportFromJson(default_support_document.object());
-    // V6 replaces the collapsed compatibility controls with the one-to-one
-    // Photon Workshop parameter contract. Do not silently keep a former
-    // Workshop-style/Prusa/custom heuristic as the default after the UI
-    // migration: start existing installations from the factory Medium script.
-    if (support_config_version < 6) {
-        const auto medium = std::find_if(
-            m_builtin_support_presets.begin(), m_builtin_support_presets.end(),
-            [](const NamedSupportPreset &preset) { return preset.name == "Medium"; });
-        if (medium != m_builtin_support_presets.end())
-            m_default_supports = medium->settings;
+        // The application default may have been based on the old built-in
+        // profile. Migrate only the dimensions of an unmodified profile.
+        if (support_config_version < 8 && m_default_supports.workshop_enabled) {
+            for (const auto &preset : m_builtin_support_presets) {
+                auto previous = preset.archived_profile;
+                if (support_config_version == 7) {
+                    if (preset.settings.support_type != "medium")
+                        continue;
+                    previous = workshopSupportJson(preset.settings.workshop);
+                    previous["shpTrunkBottWidth"] = 1.5;
+                }
+                if (sameWorkshopProfile(workshopSupportJson(m_default_supports.workshop), previous)) {
+                    m_default_supports.workshop = preset.settings.workshop;
+                    m_default_supports.support_type = preset.settings.support_type;
+                    synchronizeNativeFromWorkshop(m_default_supports);
+                    break;
+                }
+            }
+        }
+    } else {
+        settings.beginGroup("supports");
+        const QStringList keys = settings.childKeys();
+        settings.endGroup();
+        const bool legacy = std::any_of(keys.cbegin(), keys.cend(), [](const QString &key) {
+            return key != "customPresets" && key != "continuousUpdate" &&
+                   key != "defaultV4" && key != "defaultV3";
+        });
+        if (legacy) {
+            // Early releases only saved individual keys, without a Workshop profile.
+            m_default_supports.workshop_enabled = false;
+        } else {
+            for (const auto &preset : m_builtin_support_presets) {
+                if (preset.name == "Heavy") {
+                    m_default_supports = preset.settings;
+                    break;
+                }
+            }
+        }
     }
     m_default_supports.trunk =
         std::max(m_default_supports.tip, m_default_supports.trunk);
@@ -2788,6 +3250,11 @@ void MainWindow::loadSettings() {
 
 void MainWindow::saveSettings() const {
     QSettings settings;
+    settings.setValue("layout/spacing", m_layout_spacing->value());
+    settings.setValue("layout/margin", m_layout_margin->value());
+    settings.setValue("layout/rotationStep", m_layout_rotation_step->value());
+    settings.setValue("layout/orderByHeight", m_layout_order->currentIndex() == 1);
+    settings.setValue("layout/corner", m_layout_start_position->currentData());
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("window/state", saveState());
     settings.setValue("window/layoutVersion", 2);
@@ -2809,7 +3276,7 @@ void MainWindow::saveSettings() const {
     settings.setValue("print/offTime", m_off_time->value());
     settings.setValue("print/settings", QJsonDocument(printSettingsJson()).toJson(QJsonDocument::Compact));
     settings.setValue("supports/enabled", m_default_supports.enabled);
-    settings.setValue("supports/configVersion", 6);
+    settings.setValue("supports/configVersion", 8);
     settings.setValue(
         "supports/defaultV4",
         QJsonDocument(supportJson(m_default_supports)).toJson(QJsonDocument::Compact));
@@ -2885,13 +3352,15 @@ void MainWindow::saveSettings() const {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    if (m_manual_edit)
+        finishManualSupportEdit(false);
     cancelSlice();
     saveSettings();
     QMainWindow::closeEvent(event);
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
-    if (!event->mimeData()->hasUrls())
+    if (m_manual_edit || !event->mimeData()->hasUrls())
         return;
     for (const QUrl &url : event->mimeData()->urls()) {
         const QString path = url.toLocalFile();
@@ -2907,6 +3376,8 @@ void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
 }
 
 void MainWindow::dropEvent(QDropEvent *event) {
+    if (m_manual_edit)
+        return;
     QStringList paths;
     for (const QUrl &url : event->mimeData()->urls())
         if (url.isLocalFile())
@@ -2917,7 +3388,10 @@ void MainWindow::dropEvent(QDropEvent *event) {
 
 void MainWindow::keyPressEvent(QKeyEvent *event) {
     if (event->key() == Qt::Key_Delete) {
-        deleteSelection();
+        if (m_manual_edit)
+            removeManualSupport();
+        else
+            deleteSelection();
         event->accept();
         return;
     }
@@ -2929,15 +3403,45 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         && QApplication::activeWindow() == this) {
         auto *key = static_cast<QKeyEvent *>(event);
         const auto *focus = QApplication::focusWidget();
+        const auto *line_edit = qobject_cast<const QLineEdit *>(focus);
+        if (m_manual_edit && key->key() == Qt::Key_Escape) {
+            if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                selectManualSupports({});
+            key->accept();
+            return true;
+        }
+        const auto shortcut = QKeySequence(key->keyCombination());
+        const bool undo_shortcut = shortcut == m_undo_action->shortcut();
+        if (undo_shortcut || shortcut == m_redo_action->shortcut()) {
+            // Handle history before Qt dispatches a shortcut to the menu or focused editor.
+            if (event->type() == QEvent::ShortcutOverride) {
+                key->accept();
+                return true;
+            }
+            if (line_edit && m_object_list->isAncestorOf(line_edit))
+                return QMainWindow::eventFilter(watched, event);
+            if (m_manual_edit) {
+                key->accept();
+                return true;
+            }
+            if (!undo_shortcut)
+                redo();
+            else if (m_undo_history.empty() && m_slice_overlay_active)
+                exitSliceOverlay();
+            else
+                undo();
+            key->accept();
+            return true;
+        }
         const auto *combo = qobject_cast<const QComboBox *>(focus);
-        const bool input_focused = qobject_cast<const QLineEdit *>(focus) ||
+        const bool input_focused = line_edit ||
                                    qobject_cast<const QPlainTextEdit *>(focus) ||
                                    qobject_cast<const QTextEdit *>(focus) ||
                                    qobject_cast<const QAbstractSpinBox *>(focus) ||
                                    (combo && combo->isEditable());
         if (!input_focused) {
             if (key->key() == Qt::Key_F2 && key->modifiers() == Qt::NoModifier) {
-                if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                if (!m_manual_edit && event->type() == QEvent::KeyPress && !key->isAutoRepeat())
                     renameSelectedPart();
                 event->accept();
                 return true;
@@ -2946,7 +3450,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
             const bool cut = key->matches(QKeySequence::Cut);
             const bool paste = key->matches(QKeySequence::Paste);
             if (copy || cut || paste) {
-                if (event->type() == QEvent::KeyPress && !key->isAutoRepeat()) {
+                if (!m_manual_edit && event->type() == QEvent::KeyPress && !key->isAutoRepeat()) {
                     if (paste)
                         pasteObjects(m_view->mapFromGlobal(QCursor::pos()));
                     else
@@ -2958,12 +3462,16 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         }
         if (!input_focused && key->matches(QKeySequence::SelectAll)) {
             if (event->type() == QEvent::KeyPress) {
-                for (auto &object : m_objects)
-                    object->selected = object->visible && object->editable;
-                refreshObjectList();
-                refreshView(false);
-                refreshPropertyPanels(focus != m_object_list);
-                updateActions();
+                if (m_manual_edit) {
+                    m_manual_supports->selectAll();
+                } else {
+                    for (auto &object : m_objects)
+                        object->selected = object->visible && object->editable;
+                    refreshObjectList();
+                    refreshView(false);
+                    refreshPropertyPanels(focus != m_object_list);
+                    updateActions();
+                }
             }
             event->accept();
             return true;
@@ -3005,9 +3513,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         if (line_edit && m_object_list->isAncestorOf(line_edit))
             return QMainWindow::eventFilter(watched, event);
         auto *key = static_cast<QKeyEvent *>(event);
-        const auto modifiers = key->modifiers() &
-                               (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier |
-                                Qt::MetaModifier);
         if (m_zoom_box_action->isChecked() && key->key() == Qt::Key_Escape) {
             m_zoom_box_action->setChecked(false);
             return true;
@@ -3018,19 +3523,6 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         }
         if (m_slice_overlay_active && key->key() == Qt::Key_Escape) {
             exitSliceOverlay();
-            return true;
-        }
-        if (key->key() == Qt::Key_Z &&
-            modifiers == (Qt::ControlModifier | Qt::ShiftModifier)) {
-            redo();
-            return true;
-        }
-        if (key->key() == Qt::Key_Z && modifiers == Qt::ControlModifier) {
-            if (m_slice_overlay_active) {
-                exitSliceOverlay();
-                return true;
-            }
-            undo();
             return true;
         }
     }
@@ -3080,7 +3572,7 @@ bool MainWindow::writeWorkshopProject(const QString &output, QString &error) {
         error = stage.errorString();
         return false;
     }
-    auto project = QJsonDocument::fromJson(projectJson(nullptr, false, true)).object();
+    auto project = QJsonDocument::fromJson(projectJson()).object();
     QJsonArray names;
     QJsonObject geometry_partitions;
     for (const auto &object : m_objects) {
@@ -3093,6 +3585,9 @@ bool MainWindow::writeWorkshopProject(const QString &output, QString &error) {
         names.append(object->display_name);
     }
     project.insert("names", names);
+    const auto patterns = linearPatternsJson();
+    if (!patterns.isEmpty())
+        project.insert("linear_patterns", patterns);
     if (!geometry_partitions.isEmpty())
         project.insert("geometry_partitions", geometry_partitions);
     const QString request = stage.filePath("project.json");
@@ -3174,6 +3669,8 @@ bool MainWindow::writeWorkshopProject(const QString &output, QString &error) {
 }
 
 void MainWindow::importPaths(const QStringList &paths) {
+    if (m_manual_edit)
+        return;
     if (m_busy_depth > 0) {
         appendLog("Import ignored while another operation is running.");
         return;
@@ -3378,12 +3875,67 @@ bool MainWindow::importPath(const QString &source) {
         filenameSuggestsFrontMirror(object->path)) {
         appendLog("Auto-mirror X enabled for front-side KiCad layer " + object->display_name);
     }
-    if (object->editable && !rebuildObject(*object, !m_non_interactive)) {
+    ImportParts parts;
+    if (object->editable && !rebuildObject(*object, !m_non_interactive,
+                                          object->isModel() && !m_non_interactive ? &parts : nullptr)) {
         appendLog("Import failed for " + object->path);
         return false;
     }
+    if (parts.size() > 1) {
+        QMessageBox choice(QMessageBox::Question, tr("Import model"), QString(),
+                           QMessageBox::NoButton, this);
+        choice.setTextFormat(Qt::PlainText);
+        choice.setText(tr("%1 contains %2 separate parts.").arg(info.fileName()).arg(parts.size()));
+        choice.setInformativeText(tr("How would you like to import them? Their relative positions will be preserved."));
+        auto *one = choice.addButton(tr("One object"), QMessageBox::AcceptRole);
+        auto *separate = choice.addButton(tr("Separate objects"), QMessageBox::ActionRole);
+        choice.addButton(QMessageBox::Cancel);
+        choice.setDefaultButton(one);
+        choice.exec();
+        if (choice.clickedButton() == separate)
+            return importSeparateParts(*object, parts);
+        if (choice.clickedButton() != one)
+            return false;
+    }
     appendLog("Imported " + typeName(object->type) + " object " + object->path);
     m_objects.push_back(std::move(object));
+    return true;
+}
+
+bool MainWindow::importSeparateParts(const SceneObject &source, const ImportParts &parts) {
+    ++m_busy_depth;
+    updateActions();
+    const auto busy = qScopeGuard([this] { --m_busy_depth; updateActions(); });
+    auto directory = std::make_shared<QTemporaryDir>();
+    if (!directory->isValid()) {
+        QMessageBox::critical(this, tr("Import model"), directory->errorString());
+        return false;
+    }
+    // Stage all meshes first. Cancelling or failing must leave the plate intact.
+    std::vector<std::unique_ptr<SceneObject>> objects;
+    objects.reserve(parts.size());
+    QProgressDialog progress(tr("Separating %1").arg(source.display_name), tr("Cancel"),
+                             0, int(parts.size()), this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(500);
+    for (qsizetype i = 0; i < parts.size(); ++i) {
+        progress.setValue(int(i));
+        if (progress.wasCanceled())
+            return false;
+        auto part = std::make_unique<SceneObject>(source);
+        part->display_name = tr("%1 — Part %2").arg(source.display_name).arg(i + 1);
+        QString error;
+        if (!extractModelPart(*part, parts.at(i), directory, i + 1, error)) {
+            QMessageBox::critical(this, tr("Import model"), error);
+            return false;
+        }
+        objects.push_back(std::move(part));
+    }
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        objects[i]->id = i == 0 ? source.id : m_next_object_id++;
+        m_objects.push_back(std::move(objects[i]));
+    }
+    appendLog(tr("Imported %1 as %2 separate objects.").arg(source.path).arg(parts.size()));
     return true;
 }
 
@@ -3458,7 +4010,10 @@ bool MainWindow::importWorkshopScene(const QString &path) {
         object->supports = supportFromJson(data.value("supports").toObject());
         QString error;
         const QString base = previews.filePath(QString::number(node));
-        if (!loadScene(base + ".acv", object->visual, error))
+        const auto shared_source = data.value("copy_source").toInteger(-1);
+        const bool linked = shared_source >= 0 && shared_source < entries.size() &&
+            shared_source != i && !entries.at(shared_source).toObject().contains("copy_source");
+        if (!linked && !loadScene(base + ".acv", object->visual, error))
             return failed(error);
         const auto partitions = geometry_partitions.value(QString::number(node)).toArray();
         if (partitions.size() == 2) {
@@ -3475,8 +4030,8 @@ bool MainWindow::importWorkshopScene(const QString &path) {
             vertices = std::move(preview.model_vertices);
             return true;
         };
-        if (!read_preview(".preview.acv", object->visual.model_preview_vertices) ||
-            !read_preview(".motion.acv", object->visual.model_motion_vertices))
+        if (!linked && (!read_preview(".preview.acv", object->visual.model_preview_vertices) ||
+            !read_preview(".motion.acv", object->visual.model_motion_vertices)))
             return failed(error);
         object->updateModelTransform();
         objects.push_back(std::move(object));
@@ -3496,10 +4051,28 @@ bool MainWindow::importWorkshopScene(const QString &path) {
         m_view->setBuildVolume(QVector3D(m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()));
         syncPrintSettingsHistoryBaseline();
     }
-    for (auto &object : objects) {
+    const auto first_imported = m_objects.size();
+    const quint64 first_id = m_next_object_id;
+    QSet<quint64> sources;
+    for (qsizetype i = 0; i < entries.size(); ++i) {
+        auto &object = objects[i];
         object->id = m_next_object_id++;
+        const auto source = entries.at(i).toObject().value("copy_source").toInteger(-1);
+        if (source >= 0 && source < entries.size() && source != i &&
+            !entries.at(source).toObject().contains("copy_source")) {
+            object->copy_source_id = first_id + source;
+            const auto rotation = entries.at(i).toObject().value("transform").toObject()
+                .value("rotation_deg").toArray();
+            if (rotation.size() == 3)
+                object->copy_yaw_offset = rotation.at(2).toDouble();
+            sources.insert(object->copy_source_id);
+        }
         m_objects.push_back(std::move(object));
     }
+    restoreLinearPatterns(imported.value("linear_patterns").toObject(), first_imported);
+    for (const auto &object : m_objects)
+        if (sources.contains(object->id))
+            syncLinkedCopies(*object);
     return true;
 }
 
@@ -3520,6 +4093,8 @@ std::vector<const SceneObject *> MainWindow::selectedObjects() const {
 }
 
 SceneObject *MainWindow::firstSelectedModel() {
+    if (m_manual_edit)
+        return m_manual_edit->model;
     for (SceneObject *object : selectedObjects())
         if (object->isModel())
             return object;
@@ -3534,10 +4109,17 @@ SceneObject *MainWindow::firstSelectedArtwork() {
 }
 
 void MainWindow::selectionFromList() {
-    if (m_loading_controls)
+    if (m_loading_controls || m_manual_edit)
         return;
-    for (int index = 0; index < static_cast<int>(m_objects.size()); ++index)
-        m_objects[index]->selected = m_object_list->item(index)->isSelected();
+    const int current = m_object_list->currentRow();
+    quint64 latest = 0;
+    for (int index = 0; index < static_cast<int>(m_objects.size()); ++index) {
+        const bool selected = m_object_list->item(index)->isSelected();
+        if (index == current && selected && !m_objects[index]->selected)
+            latest = m_objects[index]->id;
+        m_objects[index]->selected = selected;
+    }
+    updateSelectionOrder(latest);
     refreshView(false);
     refreshPropertyPanels(false);
     updateActions();
@@ -3591,7 +4173,7 @@ void MainWindow::renameSelectedPart() {
 }
 
 void MainWindow::applyPartNames(const QSet<quint64> &ids, const QString &text) {
-    const QString base = text.trimmed();
+    const QString base = (text.startsWith("(s) ") ? text.mid(4) : text).trimmed();
     if (m_loading_controls || ids.isEmpty() || base.isEmpty())
         return;
     QSet<QString> occupied;
@@ -3619,7 +4201,7 @@ void MainWindow::applyPartNames(const QSet<quint64> &ids, const QString &text) {
             changed = true;
         }
         object.display_name = name;
-        m_object_list->item(row)->setText(name);
+        m_object_list->item(row)->setText(partListName(object));
     }
 }
 
@@ -3651,6 +4233,8 @@ void MainWindow::setSelectedPartsVisible(bool visible) {
 }
 
 void MainWindow::selectionFromView(int index, Qt::KeyboardModifiers modifiers) {
+    if (m_manual_edit)
+        return;
     const bool extend = modifiers & (Qt::ControlModifier | Qt::ShiftModifier);
     const bool keep_group = !extend && index >= 0 &&
                             index < static_cast<int>(m_objects.size()) &&
@@ -3664,20 +4248,28 @@ void MainWindow::selectionFromView(int index, Qt::KeyboardModifiers modifiers) {
         else
             m_objects[index]->selected = true;
     }
+    updateSelectionOrder(index >= 0 && index < int(m_objects.size()) ? m_objects[index]->id : 0);
     refreshObjectList();
     refreshView(false);
     refreshPropertyPanels();
+    updateActions();
 }
 
 void MainWindow::selectionFromBox(const std::vector<int> &indices,
                                   Qt::KeyboardModifiers modifiers) {
+    if (m_manual_edit)
+        return;
     const bool extend = modifiers & (Qt::ControlModifier | Qt::ShiftModifier);
     if (!extend)
         for (auto &object : m_objects)
             object->selected = false;
+    quint64 latest = 0;
     for (int index : indices)
-        if (index >= 0 && index < static_cast<int>(m_objects.size()))
+        if (index >= 0 && index < static_cast<int>(m_objects.size()) && !m_objects[index]->selected) {
             m_objects[index]->selected = true;
+            latest = m_objects[index]->id;
+        }
+    updateSelectionOrder(latest);
     refreshObjectList();
     refreshView(false);
     refreshPropertyPanels();
@@ -3685,19 +4277,25 @@ void MainWindow::selectionFromBox(const std::vector<int> &indices,
 }
 
 void MainWindow::refreshObjectList() {
+    updateSelectionOrder();
     m_loading_controls = true;
     m_object_list->clear();
     const QIcon model_icon(":/icons/part.png");
     const QIcon artwork_icon(":/icons/part2D.png");
+    QSet<quint64> sources;
+    for (const auto &object : m_objects)
+        if (object->copy_source_id)
+            sources.insert(object->copy_source_id);
     QListWidgetItem *first_selected = nullptr;
     for (const auto &object : m_objects) {
         const auto &icon = object->isArtwork() ? artwork_icon : model_icon;
-        auto *item = new QListWidgetItem(icon, object->display_name);
+        auto *item = new QListWidgetItem(
+            icon, sources.contains(object->id) ? "(s) " + object->display_name : object->display_name);
         item->setFlags(item->flags() | Qt::ItemIsEditable);
         item->setData(Qt::UserRole, QVariant::fromValue(object->id));
         m_object_list->addItem(item);
         item->setSelected(object->selected);
-        if (object->selected && !first_selected)
+        if (object->selected && (!first_selected || object->id == m_selection_order.back()))
             first_selected = item;
         item->setToolTip(object->path);
         if (!object->visible)
@@ -3733,7 +4331,10 @@ void MainWindow::refreshPropertyPanels(bool select_default_tab) {
                                     [](const SceneObject *object) { return object->isModel(); });
     const bool artwork = std::any_of(selected.begin(), selected.end(),
                                      [](const SceneObject *object) { return object->isArtwork(); });
-    setContextTabAvailable(m_tabs, m_transform_panel, any);
+    const bool can_layout = std::any_of(m_objects.begin(), m_objects.end(), [](const auto &object) {
+        return object->visible && object->editable;
+    });
+    setContextTabAvailable(m_tabs, m_transform_panel, any || can_layout);
     setContextTabAvailable(m_tabs, m_support_panel, models);
     setContextTabAvailable(m_tabs, m_pcb_panel, artwork);
     if (select_default_tab || !any)
@@ -3746,6 +4347,8 @@ void MainWindow::refreshPropertyPanels(bool select_default_tab) {
 void MainWindow::loadTransformControls() {
     const auto selected = selectedObjects();
     const SceneObject *object = selected.empty() ? nullptr : selected.front();
+    m_break_copy_link->setVisible(std::any_of(selected.begin(), selected.end(),
+        [](const SceneObject *item) { return item->copy_source_id != 0; }));
     const bool gerber_front_group = std::any_of(
         m_objects.begin(), m_objects.end(), [](const auto &candidate) {
             return candidate->visible && candidate->type == SceneObjectType::Gerber &&
@@ -3785,26 +4388,33 @@ void MainWindow::loadTransformControls() {
         m_scale[2]->setEnabled(false);
         m_mirror[2]->setEnabled(false);
     }
+    loadPatternControls();
     m_loading_controls = false;
     updateHollowPanel();
 }
 
-void MainWindow::loadSupportControls() {
-    const bool was_loading = m_loading_controls;
-    m_loading_controls = true;
+void MainWindow::resetSupportControlLimits() {
+    // Drop the previous profile's dynamic bounds before assigning dimensions.
     m_support_min_spacing->setRange(0.1, 100.0);
     m_support_max_spacing->setRange(0.1, 100.0);
     m_support_branch_diameter->setRange(0.05, 50.0);
     m_support_raft_bevel->setRange(0.0, 50.0);
-    m_loading_controls = was_loading;
-    SceneObject *model = firstSelectedModel();
-    m_loading_controls = true;
     m_support_tip->setRange(0.05, 20.0);
     m_support_trunk->setRange(0.05, 30.0);
     m_support_base->setRange(0.05, 50.0);
     m_support_min_height->setRange(0.0, 500.0);
     m_support_max_height->setRange(0.01, 1000.0);
     m_support_branch_max_trunk->setRange(0.05, 50.0);
+    m_ws_top_contact_width->setMinimum(0.01);
+    m_ws_bottom_contact_width->setMinimum(0.01);
+    m_ws_branch_bottom_width->setMinimum(0.01);
+    m_support_min_wall->setMaximum(20.0);
+}
+
+void MainWindow::loadSupportControls() {
+    SceneObject *model = firstSelectedModel();
+    m_loading_controls = true;
+    resetSupportControlLimits();
     QList<QWidget *> widgets;
     for (QWidget *widget : m_support_preview_controls)
         widgets.append(widget);
@@ -3889,6 +4499,7 @@ void MainWindow::loadSupportControls() {
         m_support_auto_island->setChecked(w.reinforce_lowest_points);
         m_support_min_spacing->setValue(w.lowest_anchor_distance);
         m_ws_reinforce_radius->setValue(w.reinforce_radius);
+        m_ws_only_ground->setChecked(w.only_ground_supports);
         m_support_detect_suction->setChecked(w.support_inside_hollowed);
         m_support_penetration->setValue(w.top_distance_in_model);
         m_support_tip->setValue(w.top_width);
@@ -4006,20 +4617,35 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
                    candidate->pcb.auto_mirror &&
                    filenameSuggestsFrontMirror(candidate->path);
         });
+    const bool move_xy = changed == m_move[0] || changed == m_move[1];
+    const bool rotate_z = changed == m_rotate[2];
+    const bool local_placement = move_xy || rotate_z;
     bool constrained = false;
-    for (SceneObject *object : selectedObjects()) {
-        if (!object->editable)
+    for (SceneObject *representative : local_placement ? selectedObjects() : selectedEditRepresentatives()) {
+        if (!representative->editable)
             continue;
+        SceneObject *object = local_placement ? representative : linkedSource(*representative);
         if (object->isModel()) {
-            // Spin boxes round stored placements for display. Leave precise
-            // values on the other axes intact when editing a single field.
+            if (move_xy) {
+                const int axis = changed == m_move[0] ? 0 : 1;
+                QVector2D delta;
+                delta[axis] = float(m_move[axis]->value()) - object->move[axis];
+                constrained |= moveModelXY(*object, delta);
+                continue;
+            }
+            if (rotate_z) {
+                setLocalModelYaw(*object, float(m_rotate[2]->value()));
+                object->updateModelTransform();
+                continue;
+            }
             bool *mirrors[]{&object->mirror_x, &object->mirror_y, &object->mirror_z};
             for (int axis = 0; axis < 3; ++axis) {
-                if (!changed || changed == m_move[axis]) object->move[axis] = m_move[axis]->value();
-                if (!changed || changed == m_rotate[axis]) object->rotate[axis] = m_rotate[axis]->value();
-                if (!changed || changed == m_scale[axis] || uniform_scale_edit)
+                if (axis < 2 && changed == m_rotate[axis])
+                    object->rotate[axis] = m_rotate[axis]->value();
+                if (changed == m_scale[axis] || uniform_scale_edit)
                     object->scale[axis] = m_scale[axis]->value();
-                if (!changed || changed == m_mirror[axis]) *mirrors[axis] = m_mirror[axis]->isChecked();
+                if (changed == m_mirror[axis])
+                    *mirrors[axis] = m_mirror[axis]->isChecked();
             }
             if (constrainModelZ(*object)) {
                 constrained = true;
@@ -4027,6 +4653,7 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
                 object->updateModelTransform();
                 updateAutomaticSupportLift(*object);
             }
+            syncLinkedCopies(*object);
             continue;
         }
         const QVector3D old_move = object->move;
@@ -4094,8 +4721,10 @@ void MainWindow::applyTransformLive(const QWidget *changed) {
     m_view->updateObjectTransforms(m_objects);
     if (constrained)
         loadTransformControls();
+    else if (!move_xy)
+        loadPatternControls();
     updateGizmoScaleLimits();
-    if (changed == m_rotate[2])
+    if (local_placement)
         refreshManualSupports();
 }
 
@@ -4105,11 +4734,11 @@ void MainWindow::applyZOffsetLive() {
     recordHistory(true);
     const float requested_z = m_move[2]->value();
     bool changed = false;
-    for (SceneObject *object : selectedObjects()) {
-        if (!object->editable)
-            continue;
-        const float target_z = object->isModel() && !m_constrain_positive_z->isChecked()
-            ? requested_z : std::max(0.0f, requested_z);
+    bool constrained = false;
+    for (SceneObject *representative : selectedEditRepresentatives()) {
+        SceneObject *object = linkedSource(*representative);
+        const float target_z = boundedZOffset(*object, requested_z);
+        constrained |= target_z != requested_z;
         const float delta_z = target_z - object->move.z();
         if (delta_z == 0.0f)
             continue;
@@ -4117,12 +4746,24 @@ void MainWindow::applyZOffsetLive() {
         transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move),
                         QVector3D(0.0f, 0.0f, delta_z));
         updateAutomaticSupportLift(*object);
+        syncLinkedCopies(*object);
         changed = true;
     }
+    if (constrained)
+        loadTransformControls();
     if (!changed)
         return;
     invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
+}
+
+float MainWindow::boundedZOffset(const SceneObject &object, float requested) const {
+    if (!object.isModel())
+        return std::max(0.0f, requested);
+    const float minimum = m_constrain_positive_z->isChecked() ? 0.0f : float(m_move[2]->minimum());
+    const float height = object.visual.maximum.z() - object.visual.minimum.z();
+    const float maximum = std::max(0.0f, float(m_zone[2]->value()) - height);
+    return std::clamp(requested, minimum, maximum);
 }
 
 bool MainWindow::constrainModelZ(SceneObject &object) {
@@ -4144,99 +4785,200 @@ bool MainWindow::constrainPlateZ(bool record_history) {
             continue;
         if (!changed && record_history)
             recordHistory(false);
-        changed |= constrainModelZ(*object);
+        if (constrainModelZ(*object)) {
+            changed = true;
+            auto *source = linkedSource(*object);
+            if (source == object.get())
+                syncLinkedCopies(*source);
+            else
+                syncLinkedCopy(*object, *source);
+        }
     }
     return changed;
+}
+
+SupportSettings MainWindow::supportSettingsFromControls(SupportSettings support) const {
+    support.enabled = m_support_enabled->isChecked();
+    support.automatic = m_support_auto->isChecked();
+    support.workshop_enabled = true;
+    WorkshopSupportSettings &w = support.workshop;
+    w.critical_angle = m_support_angle->value();
+    w.anchor_distance = m_support_spacing->value();
+    w.border_offset = m_support_contact_offset->value();
+    w.reinforce_lowest_points = m_support_auto_island->isChecked();
+    w.lowest_anchor_distance = m_support_min_spacing->value();
+    w.reinforce_radius = m_ws_reinforce_radius->value();
+    w.only_ground_supports = m_ws_only_ground->isChecked();
+    w.support_inside_hollowed = m_support_detect_suction->isChecked();
+    w.top_distance_in_model = m_support_penetration->value();
+    w.top_width = m_support_tip->value();
+    w.top_contact_width = m_ws_top_contact_width->value();
+    w.top_ball_contact = m_ws_top_ball_contact->isChecked();
+    w.top_ball_diameter = m_ws_top_ball_diameter->value();
+    w.top_length = m_support_tip_height->value();
+    w.top_tip_type = m_ws_top_tip_type->currentData().toInt();
+    w.bottom_distance_in_model = m_ws_bottom_distance->value();
+    w.bottom_top_width = m_ws_bottom_top_width->value();
+    w.bottom_contact_width = m_ws_bottom_contact_width->value();
+    w.bottom_ball_contact = m_ws_bottom_ball_contact->isChecked();
+    w.bottom_ball_diameter = m_ws_bottom_ball_diameter->value();
+    w.bottom_length = m_ws_bottom_length->value();
+    w.bottom_min_angle_to_surface = m_ws_bottom_min_surface_angle->value();
+    w.bottom_max_angle_to_vertical = m_ws_bottom_max_vertical_angle->value();
+    w.max_small_pillar_height = m_ws_small_pillar_height->value();
+    w.small_pillar_width = m_ws_small_pillar_width->value();
+    w.remove_short_supports = m_ws_remove_short->isChecked();
+    w.short_support_length = m_ws_short_length->value();
+    w.platform_connection_enabled = m_ws_platform_connection->isChecked();
+    w.platform_connection_height = m_ws_platform_height->value();
+    w.platform_connection_radius = m_ws_platform_radius->value();
+    w.platform_connection_slope = m_ws_platform_slope->value();
+    w.polygon_edge_number = m_support_segments->value();
+    w.max_branch_number = m_support_branch_max_children->value();
+    w.branch_top_width = m_support_branch_diameter->value();
+    w.branch_bottom_width = m_ws_branch_bottom_width->value();
+    w.trunk_top_width = m_support_trunk->value();
+    w.trunk_bottom_width = m_support_branch_max_trunk->value();
+    w.branch_min_angle = m_support_branch_angle->value();
+    w.branch_max_start_height = m_support_branch_merge_distance->value();
+    w.cross_connection_enabled = m_support_reinforcement->isChecked();
+    w.cross_start_height = m_support_min_bracing_height->value();
+    w.cross_width = m_support_reinforcement_thickness->value();
+    w.cross_angle = m_support_bracing_angle->value();
+    w.cross_interval = m_support_reinforcement_interval->value();
+    w.base_plate_enabled = m_ws_base_enabled->isChecked();
+    w.base_plate_offset = m_support_platform_outset->value();
+    w.base_plate_height = m_support_platform_thickness->value();
+    w.base_plate_slope = m_ws_base_slope->value();
+    w.base_plate_type = m_support_raft_shape->currentData().toString();
+    w.base_perforation_enabled = m_ws_base_perforation->isChecked();
+    w.base_hole_radius = m_ws_hole_radius->value();
+    w.base_hole_interval = m_ws_hole_interval->value();
+    w.base_hole_edge_number = m_ws_hole_edges->value();
+    w.honeycomb_perforation = m_ws_honeycomb->isChecked();
+    w.min_spacing_from_model = m_support_collision_clearance->value();
+    w.max_offset_from_contact = m_support_max_unsupported->value();
+    w.auto_reduction_scale = m_support_pillar_taper->value();
+    w.min_contact_width = m_support_min_wall->value();
+    w.thin_wall_distance_scale = m_ws_thin_wall_scale->value();
+    w.thin_wall_min_distance = m_ws_thin_wall_min_distance->value();
+    w.self_support_offset = m_ws_self_support_offset->value();
+    w.lowest_surface_self_support_offset = m_ws_lowest_surface_offset->value();
+    w.min_support_line_length = m_ws_min_line_length->value();
+    w.min_overhang_area = m_support_island_area->value();
+    w.min_lowest_surface = m_ws_min_lowest_surface->value();
+    w.reinforce_single_support = m_support_auto_trunk_scaling->isChecked();
+    w.reinforce_single_support_height = m_support_branch_max_distance->value();
+    w.reinforce_single_support_spacing = m_support_reinforcement_max_span->value();
+    synchronizeNativeFromWorkshop(support);
+    return support;
 }
 
 void MainWindow::applySupportsLive() {
     if (m_loading_controls)
         return;
+    if (m_manual_edit) {
+        if (!m_manual_supports->selectedItems().isEmpty())
+            applyManualSupportProfile(supportSettingsFromControls(m_manual_edit->model->supports), false);
+        return;
+    }
     recordHistory(true);
-    for (SceneObject *object : selectedObjects()) {
-        if (!object->isModel())
-            continue;
-        SupportSettings &support = object->supports;
-        support.enabled = m_support_enabled->isChecked();
-        support.automatic = m_support_auto->isChecked();
-        support.workshop_enabled = true;
-        WorkshopSupportSettings &w = support.workshop;
-        w.critical_angle = m_support_angle->value();
-        w.anchor_distance = m_support_spacing->value();
-        w.border_offset = m_support_contact_offset->value();
-        w.reinforce_lowest_points = m_support_auto_island->isChecked();
-        w.lowest_anchor_distance = m_support_min_spacing->value();
-        w.reinforce_radius = m_ws_reinforce_radius->value();
-        w.support_inside_hollowed = m_support_detect_suction->isChecked();
-        w.top_distance_in_model = m_support_penetration->value();
-        w.top_width = m_support_tip->value();
-        w.top_contact_width = m_ws_top_contact_width->value();
-        w.top_ball_contact = m_ws_top_ball_contact->isChecked();
-        w.top_ball_diameter = m_ws_top_ball_diameter->value();
-        w.top_length = m_support_tip_height->value();
-        w.top_tip_type = m_ws_top_tip_type->currentData().toInt();
-        w.bottom_distance_in_model = m_ws_bottom_distance->value();
-        w.bottom_top_width = m_ws_bottom_top_width->value();
-        w.bottom_contact_width = m_ws_bottom_contact_width->value();
-        w.bottom_ball_contact = m_ws_bottom_ball_contact->isChecked();
-        w.bottom_ball_diameter = m_ws_bottom_ball_diameter->value();
-        w.bottom_length = m_ws_bottom_length->value();
-        w.bottom_min_angle_to_surface = m_ws_bottom_min_surface_angle->value();
-        w.bottom_max_angle_to_vertical = m_ws_bottom_max_vertical_angle->value();
-        w.max_small_pillar_height = m_ws_small_pillar_height->value();
-        w.small_pillar_width = m_ws_small_pillar_width->value();
-        w.remove_short_supports = m_ws_remove_short->isChecked();
-        w.short_support_length = m_ws_short_length->value();
-        w.platform_connection_enabled = m_ws_platform_connection->isChecked();
-        w.platform_connection_height = m_ws_platform_height->value();
-        w.platform_connection_radius = m_ws_platform_radius->value();
-        w.platform_connection_slope = m_ws_platform_slope->value();
-        w.polygon_edge_number = m_support_segments->value();
-        w.max_branch_number = m_support_branch_max_children->value();
-        w.branch_top_width = m_support_branch_diameter->value();
-        w.branch_bottom_width = m_ws_branch_bottom_width->value();
-        w.trunk_top_width = m_support_trunk->value();
-        w.trunk_bottom_width = m_support_branch_max_trunk->value();
-        w.branch_min_angle = m_support_branch_angle->value();
-        w.branch_max_start_height = m_support_branch_merge_distance->value();
-        w.cross_connection_enabled = m_support_reinforcement->isChecked();
-        w.cross_start_height = m_support_min_bracing_height->value();
-        w.cross_width = m_support_reinforcement_thickness->value();
-        w.cross_angle = m_support_bracing_angle->value();
-        w.cross_interval = m_support_reinforcement_interval->value();
-        w.base_plate_enabled = m_ws_base_enabled->isChecked();
-        w.base_plate_offset = m_support_platform_outset->value();
-        w.base_plate_height = m_support_platform_thickness->value();
-        w.base_plate_slope = m_ws_base_slope->value();
-        w.base_plate_type = m_support_raft_shape->currentData().toString();
-        w.base_perforation_enabled = m_ws_base_perforation->isChecked();
-        w.base_hole_radius = m_ws_hole_radius->value();
-        w.base_hole_interval = m_ws_hole_interval->value();
-        w.base_hole_edge_number = m_ws_hole_edges->value();
-        w.honeycomb_perforation = m_ws_honeycomb->isChecked();
-        w.min_spacing_from_model = m_support_collision_clearance->value();
-        w.max_offset_from_contact = m_support_max_unsupported->value();
-        w.auto_reduction_scale = m_support_pillar_taper->value();
-        w.min_contact_width = m_support_min_wall->value();
-        w.thin_wall_distance_scale = m_ws_thin_wall_scale->value();
-        w.thin_wall_min_distance = m_ws_thin_wall_min_distance->value();
-        w.self_support_offset = m_ws_self_support_offset->value();
-        w.lowest_surface_self_support_offset = m_ws_lowest_surface_offset->value();
-        w.min_support_line_length = m_ws_min_line_length->value();
-        w.min_overhang_area = m_support_island_area->value();
-        w.min_lowest_surface = m_ws_min_lowest_surface->value();
-        w.reinforce_single_support = m_support_auto_trunk_scaling->isChecked();
-        w.reinforce_single_support_height = m_support_branch_max_distance->value();
-        w.reinforce_single_support_spacing = m_support_reinforcement_max_span->value();
-        synchronizeNativeFromWorkshop(support);
+    for (SceneObject *object : selectedModelEditTargets()) {
+        auto &support = object->supports;
+        support = supportSettingsFromControls(std::move(support));
         object->support_settings_revision = m_next_support_settings_revision++;
         updateAutomaticSupportLift(*object);
+        syncLinkedCopies(*object);
         m_default_supports = support;
         m_default_supports.manual.clear();
+        m_default_supports.automatic_contacts.reset();
     }
     if (const SceneObject *model = firstSelectedModel())
         m_support_preset->setCurrentIndex(supportPresetIndexFor(model->supports));
     invalidateSlice();
+    m_view->updateObjectTransforms(m_objects);
+    syncSupportPreview();
+}
+
+void MainWindow::loadManualSupportControls() {
+    if (!m_manual_edit)
+        return;
+    auto &edit = *m_manual_edit;
+    const auto selected = m_manual_supports->selectedItems();
+    m_support_parameter_tabs->setEnabled(!selected.isEmpty());
+    m_support_preset->setEnabled(!selected.isEmpty());
+    if (!selected.isEmpty()) {
+        auto *item = m_manual_supports->currentItem();
+        if (!item || !item->isSelected())
+            item = selected.front();
+        const auto &point = supportEditorPoint(m_manual_supports->row(item));
+        SupportSettings support = point.profile.isEmpty() ? edit.model->supports : supportFromJson(point.profile);
+        support.manual.clear();
+        support.automatic_contacts.reset();
+        applySupportSettingsToControls(support);
+        {
+            const QSignalBlocker blocker(m_support_preset);
+            m_support_preset->setCurrentIndex(supportPresetIndexFor(support));
+        }
+        edit.controls = workshopSupportJson(supportSettingsFromControls(std::move(support)).workshop);
+        if (selected.size() != 1 || m_manual_supports->row(selected.front()) != edit.moving_anchor)
+            edit.moving_anchor = -1;
+    } else {
+        edit.moving_anchor = -1;
+    }
+    updateManualSupportMarkers();
+    syncSupportPreview();
+}
+
+void MainWindow::applyManualSupportProfile(const SupportSettings &support, bool replace) {
+    const auto selected = m_manual_supports->selectedItems();
+    if (selected.isEmpty())
+        return;
+    auto &edit = *m_manual_edit;
+    const auto values = workshopSupportJson(support.workshop);
+    QJsonObject changes;
+    for (auto value = values.begin(); value != values.end(); ++value)
+        if (value.value() != edit.controls.value(value.key()))
+            changes.insert(value.key(), value.value());
+    if (!replace && changes.isEmpty())
+        return;
+
+    beginManualSupportChange();
+    auto inherited = edit.model->supports;
+    inherited.manual.clear();
+    inherited.automatic_contacts.reset();
+    auto preset = support;
+    preset.manual.clear();
+    preset.automatic_contacts.reset();
+    const auto inherited_json = supportJson(inherited);
+    const auto preset_json = supportJson(preset);
+    std::vector<int> rows;
+    for (auto *item : selected)
+        rows.push_back(m_manual_supports->row(item));
+    std::sort(rows.rbegin(), rows.rend());
+    const int manual_count = int(edit.model->supports.manual.size());
+    int converted = 0;
+    for (int &row : rows) {
+        if (row >= manual_count)
+            row = makeManualSupportEditable(row + converted++);
+        auto &point = edit.model->supports.manual[row];
+        if (replace) {
+            point.profile = preset_json;
+        } else {
+            auto profile = point.profile.isEmpty() ? inherited_json : point.profile;
+            auto settings = workshopSupportJson(supportFromJson(profile).workshop);
+            for (auto change = changes.begin(); change != changes.end(); ++change)
+                settings.insert(change.key(), change.value());
+            profile.insert("workshop", settings);
+            point.profile = supportJson(supportFromJson(profile));
+        }
+    }
+    edit.controls = values;
+    updateManualSupportDraft();
+    if (converted)
+        selectManualSupports(rows);
+    else if (replace)
+        loadManualSupportControls();
     syncSupportPreview();
 }
 
@@ -4265,13 +5007,18 @@ void MainWindow::centreSelection() {
         return;
     recordHistory(false);
     for (SceneObject *object : selected) {
-        if (!object->editable || object->move.toVector2D().isNull())
+        const auto delta = -object->move.toVector2D();
+        if (!object->editable || delta.isNull())
             continue;
-        const QVector3D delta(-object->move.x(), -object->move.y(), 0);
-        object->move += delta;
-        transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move), delta);
+        if (object->isModel()) {
+            moveModelXY(*object, delta);
+        } else {
+            object->move += QVector3D(delta);
+            transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move), QVector3D(delta));
+        }
     }
     loadTransformControls();
+    refreshManualSupports();
     invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
 }
@@ -4363,6 +5110,10 @@ void MainWindow::applySupportPreset(int index) {
         return;
     const int first_custom = 1 + static_cast<int>(m_builtin_support_presets.size());
     const int add_index = first_custom + static_cast<int>(m_custom_support_presets.size());
+    if (m_manual_edit && index >= add_index) {
+        m_support_preset->setCurrentIndex(supportPresetIndexFor(m_manual_edit->model->supports));
+        return;
+    }
     if (index == add_index) { addSupportPreset(); return; }
     if (index == add_index + 1) { chooseSupportScript(); return; }
     SupportSettings support;
@@ -4372,16 +5123,20 @@ void MainWindow::applySupportPreset(int index) {
         support = m_builtin_support_presets[index - 1].settings;
     else
         return;
+    if (m_manual_edit) {
+        applyManualSupportProfile(support, true);
+        return;
+    }
     recordHistory(false);
-    for (SceneObject *object : selectedObjects()) {
-        if (object->isModel()) {
-            object->supports = support;
-            object->support_settings_revision = m_next_support_settings_revision++;
-            updateAutomaticSupportLift(*object);
-        }
+    for (SceneObject *object : selectedModelEditTargets()) {
+        object->supports = support;
+        object->support_settings_revision = m_next_support_settings_revision++;
+        updateAutomaticSupportLift(*object);
+        syncLinkedCopies(*object);
     }
     m_default_supports = support;
     m_default_supports.manual.clear();
+    m_default_supports.automatic_contacts.reset();
     applySupportSettingsToControls(support);
     refreshManualSupports();
     invalidateSlice();
@@ -4391,22 +5146,8 @@ void MainWindow::applySupportPreset(int index) {
 }
 
 void MainWindow::applySupportSettingsToControls(const SupportSettings &support) {
-    const bool was_loading = m_loading_controls;
     m_loading_controls = true;
-    m_support_min_spacing->setRange(0.1, 100.0);
-    m_support_max_spacing->setRange(0.1, 100.0);
-    m_support_branch_diameter->setRange(0.05, 50.0);
-    m_support_raft_bevel->setRange(0.0, 50.0);
-    m_loading_controls = was_loading;
-    m_loading_controls = true;
-    // Presets may move all related values at once. Temporarily relax the live
-    // editor bounds so assignment order cannot clamp an otherwise valid set.
-    m_support_tip->setRange(0.05, 20.0);
-    m_support_trunk->setRange(0.05, 30.0);
-    m_support_base->setRange(0.05, 50.0);
-    m_support_min_height->setRange(0.0, 500.0);
-    m_support_max_height->setRange(0.01, 1000.0);
-    m_support_branch_max_trunk->setRange(0.05, 50.0);
+    resetSupportControlLimits();
     m_support_enabled->setChecked(support.enabled);
     m_support_auto->setChecked(support.automatic);
     m_support_structure->setCurrentText(support.structure);
@@ -4482,6 +5223,7 @@ void MainWindow::applySupportSettingsToControls(const SupportSettings &support) 
     m_support_auto_island->setChecked(w.reinforce_lowest_points);
     m_support_min_spacing->setValue(w.lowest_anchor_distance);
     m_ws_reinforce_radius->setValue(w.reinforce_radius);
+    m_ws_only_ground->setChecked(w.only_ground_supports);
     m_support_detect_suction->setChecked(w.support_inside_hollowed);
     m_support_penetration->setValue(w.top_distance_in_model);
     m_support_tip->setValue(w.top_width);
@@ -4588,7 +5330,8 @@ void MainWindow::enforceSupportConstraints(QWidget *changed) {
         m_support_base->setValue(m_support_branch_max_trunk->value());
     else
         m_support_base->setValue(std::max(m_support_branch_max_trunk->value(),
-                                          m_ws_platform_radius->value() * 2.0));
+                                          platformTopDiameter(m_ws_platform_radius->value(),
+                                              m_ws_platform_height->value(), m_ws_platform_slope->value())));
 
     // Resolve programmatic transitions first, then publish hard spin-box
     // bounds. Keyboard entry and mouse-wheel stepping can no longer construct
@@ -4711,6 +5454,7 @@ void MainWindow::updateSupportControlVisibility() {
     const bool reinforce_single = m_support_auto_trunk_scaling->isChecked();
     show(m_support_branch_max_distance, reinforce_single);
     show(m_support_reinforcement_max_span, reinforce_single);
+    show(m_ws_only_ground, !m_manual_edit);
     show(m_support_min_spacing, m_support_auto_island->isChecked());
     show(m_ws_reinforce_radius, m_support_auto_island->isChecked());
     show(m_support_tip_angle, m_support_tip_shape->currentText() != "sphere");
@@ -4718,12 +5462,18 @@ void MainWindow::updateSupportControlVisibility() {
     const bool load_analysis = m_support_peel_estimation->isChecked();
     show(m_support_max_layer_area, load_analysis);
     show(m_support_load_safety, load_analysis);
+    for (QWidget *field : {m_ws_self_support_offset, m_ws_lowest_surface_offset,
+                           m_ws_min_line_length, m_support_island_area, m_ws_min_lowest_surface})
+        show(field, !m_manual_edit);
+    m_simplified_support_heading->setVisible(!m_manual_edit);
 }
 
-double MainWindow::automaticSupportLift(const SceneObject &object) const {
+double MainWindow::automaticSupportLift(const SceneObject &object, bool preview) const {
     const SupportSettings &supports = object.supports;
-    if (!object.isModel() || !supports.enabled ||
-        (!supports.automatic && supports.manual.empty()))
+    const bool automatic_contacts = supports.automatic &&
+        (!supports.automatic_contacts || !supports.automatic_contacts->empty());
+    if (!object.isModel() ||
+        (!preview && (!supports.enabled || (!automatic_contacts && supports.manual.empty()))))
         return 0.0;
 
     // Z=0 is the explicit Auto sentinel. Any user-supplied offset is an
@@ -4744,7 +5494,8 @@ double MainWindow::automaticSupportLift(const SceneObject &object) const {
     const double foundation = supports.base_type == "raft"
         ? supports.platform_thickness
         : 0.0;
-    return foundation + std::max(supports.minimum_height, geometry_clearance);
+    const double clearance = foundation + std::max(supports.minimum_height, geometry_clearance);
+    return supports.workshop_enabled ? std::max(5.0, clearance) : clearance;
 }
 
 void MainWindow::updateAutomaticSupportLift(SceneObject &object) {
@@ -4764,6 +5515,15 @@ int MainWindow::supportPresetIndexFor(const SupportSettings &support) const {
     for (int i = 0; i < static_cast<int>(m_custom_support_presets.size()); ++i)
         if (sameSupportSettings(support, m_custom_support_presets[i].settings))
             return first_custom + i;
+    if (support.workshop_enabled) {
+        const auto profile = workshopSupportJson(support.workshop);
+        for (int i = 0; i < static_cast<int>(m_builtin_support_presets.size()); ++i) {
+            const auto &preset = m_builtin_support_presets[i];
+            if (sameWorkshopProfile(profile, workshopSupportJson(preset.settings.workshop)) ||
+                sameWorkshopProfile(profile, preset.archived_profile))
+                return i + 1;
+        }
+    }
     return 0;
 }
 
@@ -4876,69 +5636,6 @@ void MainWindow::deleteCurrentSupportPreset() {
     appendLog("Deleted support preset: " + name);
 }
 
-void MainWindow::addManualSupport() {
-    SceneObject *model = firstSelectedModel();
-    if (!model)
-        return;
-    bool accepted = false;
-    const QString value = QInputDialog::getText(
-        this, "Manual support", "Contact X,Y,Z[,BASE_Z] in millimetres:",
-        QLineEdit::Normal, QString(), &accepted);
-    if (!accepted)
-        return;
-    const QStringList fields = value.split(',', Qt::SkipEmptyParts);
-    if (fields.size() != 3 && fields.size() != 4) {
-        QMessageBox::warning(this, "Manual support", "Enter three or four numbers.");
-        return;
-    }
-    double values[4]{};
-    for (int index = 0; index < fields.size(); ++index) {
-        bool ok = false;
-        values[index] = fields[index].trimmed().toDouble(&ok);
-        if (!ok || !std::isfinite(values[index])) {
-            QMessageBox::warning(this, "Manual support", "Invalid numeric coordinate.");
-            return;
-        }
-    }
-    ManualSupport point;
-    point.contact = model->manualSupportTransform().inverted().map(
-        QVector3D(values[0], values[1], values[2]));
-    if (fields.size() == 4)
-        point.base_z = values[3];
-    recordHistory(false);
-    model->supports.manual.push_back(point);
-    model->supports.enabled = true;
-    model->support_settings_revision = m_next_support_settings_revision++;
-    refreshManualSupports();
-    invalidateSlice();
-}
-
-void MainWindow::removeManualSupport() {
-    SceneObject *model = firstSelectedModel();
-    const int row = m_manual_supports->currentRow();
-    if (!model || row < 0 || row >= static_cast<int>(model->supports.manual.size()))
-        return;
-    recordHistory(false);
-    model->supports.manual.erase(model->supports.manual.begin() + row);
-    model->support_settings_revision = m_next_support_settings_revision++;
-    refreshManualSupports();
-    invalidateSlice();
-}
-
-void MainWindow::refreshManualSupports() {
-    m_manual_supports->clear();
-    SceneObject *model = firstSelectedModel();
-    if (!model || model->supports.manual.empty())
-        return;
-    const auto placement = model->manualSupportTransform();
-    for (const ManualSupport &point : model->supports.manual) {
-        QString label = triplet(placement.map(point.contact));
-        if (point.base_z)
-            label += ", base Z=" + number(*point.base_z);
-        m_manual_supports->addItem(label);
-    }
-}
-
 QStringList MainWindow::pcbSources() const {
     QStringList sources;
     bool front = false;
@@ -4955,6 +5652,193 @@ QStringList MainWindow::pcbSources() const {
     if (front)
         sources.prepend(QString());
     return sources;
+}
+
+SceneObject *MainWindow::linkedSource(SceneObject &object) const {
+    if (object.copy_source_id)
+        for (const auto &candidate : m_objects)
+            if (candidate->id == object.copy_source_id)
+                return candidate.get();
+    return &object;
+}
+
+std::vector<SceneObject *> MainWindow::selectedEditRepresentatives(bool visible_only) {
+    std::vector<SceneObject *> representatives;
+    QSet<quint64> sources;
+    for (auto *object : selectedObjects()) {
+        if (!object->editable || (visible_only && !object->visible))
+            continue;
+        const auto id = object->copy_source_id ? object->copy_source_id : object->id;
+        if (!sources.contains(id)) {
+            sources.insert(id);
+            representatives.push_back(object);
+        }
+    }
+    return representatives;
+}
+
+std::vector<SceneObject *> MainWindow::selectedModelEditTargets() {
+    if (m_manual_edit)
+        return {m_manual_edit->model};
+    std::vector<SceneObject *> targets;
+    for (auto *representative : selectedEditRepresentatives())
+        if (representative->isModel())
+            targets.push_back(linkedSource(*representative));
+    return targets;
+}
+
+bool MainWindow::moveModelXY(SceneObject &object, const QVector2D &delta) {
+    if (!std::isfinite(delta.x()) || !std::isfinite(delta.y()))
+        return true;
+    const auto previous = object.move.toVector2D();
+    const auto requested = previous + delta;
+    auto bounded = requested;
+    const auto dimensions = object.model_linear_transform
+        ? object.model_linear_maximum - object.model_linear_minimum
+        : object.visual.maximum - object.visual.minimum;
+    for (int axis = 0; axis < 2; ++axis) {
+        const float limit = std::max(0.0f, (float(m_zone[axis]->value()) - dimensions[axis]) * 0.5f);
+        bounded[axis] = std::clamp(requested[axis], -limit, limit);
+    }
+    if (bounded == previous)
+        return bounded != requested;
+    if (!object.support_source_xy && (!object.supports.manual.empty() || object.supports.automatic_contacts)) {
+        object.support_source_xy = object.move.toVector2D();
+        for (auto &copy : m_objects)
+            if (copy->copy_source_id == object.id)
+                copy->support_source_xy = object.support_source_xy;
+    }
+    object.move.setX(bounded.x());
+    object.move.setY(bounded.y());
+    object.updateModelTransform();
+    return bounded != requested;
+}
+
+void MainWindow::setLocalModelYaw(SceneObject &object, float yaw) {
+    if (yaw == object.rotate.z())
+        return;
+    if (object.copy_source_id) {
+        object.copy_yaw_offset = yaw - linkedSource(object)->rotate.z();
+    } else {
+        // Keep every other instance at its current absolute angle.
+        for (auto &copy : m_objects)
+            if (copy->copy_source_id == object.id)
+                copy->copy_yaw_offset = copy->rotate.z() - yaw;
+    }
+    object.rotate.setZ(yaw);
+}
+
+void MainWindow::syncLinkedCopy(SceneObject &copy, const SceneObject &source,
+                               std::optional<QVector2D> source_origin_delta) {
+    const float yaw = copy.copy_yaw_offset;
+    const auto pattern_cell = copy.pattern_cell;
+    const auto placement = copy.move;
+    const auto origin = copy.display_transform.column(3).toVector2D();
+    const auto id = copy.id;
+    const auto name = copy.display_name;
+    const bool visible = copy.visible;
+    const bool selected = copy.selected;
+    const bool keep_rotated_bounds = yaw != 0.0f &&
+        copy.visual.model_vertices.constData() == source.visual.model_vertices.constData();
+    const auto linear = copy.model_linear_transform;
+    const auto minimum = copy.model_linear_minimum;
+    const auto maximum = copy.model_linear_maximum;
+    // Qt's implicitly shared buffers retain their allocation across instances.
+    copy = source;
+    copy.id = id;
+    copy.copy_source_id = source.id;
+    copy.pattern = {};
+    copy.pattern_cell = pattern_cell;
+    copy.copy_yaw_offset = yaw;
+    const float rotation = source.rotate.z() + yaw;
+    copy.rotate.setZ(std::abs(rotation) <= 360.0f ? rotation : std::fmod(rotation, 360.0f));
+    copy.display_name = name;
+    copy.visible = visible;
+    copy.selected = selected;
+    copy.move = placement;
+    copy.move.setZ(source.move.z());
+    copy.support_source_xy = source.support_source_xy.value_or(source.live_valid
+        ? source.live_source_xy.value_or(source.live_requested_xy) : source.move.toVector2D());
+    if (keep_rotated_bounds) {
+        copy.model_linear_transform = linear;
+        copy.model_linear_minimum = minimum;
+        copy.model_linear_maximum = maximum;
+    }
+    copy.updateModelTransform();
+    if (source_origin_delta) {
+        // Changes to the local origin follow the orientation of each instance.
+        const auto displacement = copy.placementFrom(source)
+            .mapVector(QVector3D(*source_origin_delta));
+        copy.move += QVector3D(origin - copy.display_transform.column(3).toVector2D()) + displacement;
+        copy.updateModelTransform();
+    }
+}
+
+void MainWindow::syncLinkedCopies(const SceneObject &source, std::optional<QVector2D> source_origin_delta) {
+    for (auto &copy : m_objects)
+        if (copy->copy_source_id == source.id)
+            syncLinkedCopy(*copy, source, source_origin_delta);
+}
+
+bool MainWindow::breakCopyLink(SceneObject &object) {
+    if (!object.copy_source_id)
+        return false;
+    // Keep the immutable mesh and current support reference for planar edits.
+    object.copy_source_id = 0;
+    object.pattern_cell = {};
+    object.copy_yaw_offset = 0.0f;
+    return true;
+}
+
+// Keep the grid anchored to its first surviving pattern member, even if an
+// unrelated Ctrl+V copy appears earlier in the Parts list.
+void MainWindow::promoteLinkedCopy(SceneObject &source, bool deleting) {
+    SceneObject *next = nullptr;
+    int columns = 1;
+    for (const auto &candidate : m_objects) {
+        if (candidate->copy_source_id != source.id || (deleting && candidate->selected))
+            continue;
+        const auto cell = candidate->pattern_cell;
+        columns = std::max(columns, cell.x() + 1);
+        const auto order = [](QPoint p) { return std::pair{p.y(), p.x()}; };
+        if (!next || (!cell.isNull() &&
+                      (next->pattern_cell.isNull() || order(cell) < order(next->pattern_cell))))
+            next = candidate.get();
+    }
+    if (!next)
+        return;
+
+    const float yaw = next->copy_yaw_offset;
+    const auto first = next->pattern_cell;
+    breakCopyLink(*next);
+    next->pattern = std::exchange(source.pattern, std::nullopt);
+    for (auto &copy : m_objects) {
+        if (copy->copy_source_id != source.id)
+            continue;
+        copy->copy_source_id = next->id;
+        copy->copy_yaw_offset -= yaw;
+        if (!copy->pattern_cell.isNull() && !(deleting && copy->selected)) {
+            // Wrap earlier columns in later rows without moving any objects.
+            const auto cell = copy->pattern_cell - first;
+            copy->pattern_cell = QPoint((cell.x() + columns) % columns, cell.y());
+        }
+    }
+    if (!deleting)
+        return;
+    for (auto &item : m_object_clipboard)
+        if (item.copy_source_id == source.id || item.id == source.id) {
+            item.copy_source_id = next->id;
+            item.copy_yaw_offset -= yaw;
+        }
+    syncLinkedCopies(*next);
+}
+
+QString MainWindow::partListName(const SceneObject &object) const {
+    if (object.isModel() && std::any_of(m_objects.begin(), m_objects.end(), [&](const auto &copy) {
+            return copy->copy_source_id == object.id;
+        }))
+        return "(s) " + object.display_name;
+    return object.display_name;
 }
 
 void MainWindow::copySelectedObjects(bool cut) {
@@ -4993,11 +5877,34 @@ void MainWindow::pasteObjects(const QPointF &position) {
         object->selected = false;
     std::vector<int> indices;
     bool pasted_pcb = false;
-    for (const auto &source : m_object_clipboard) {
+    bool clipboard_geometry_matches = true;
+    for (auto &source : m_object_clipboard) {
         auto copy = std::make_unique<SceneObject>(source);
+        copy->pattern = {};
+        copy->pattern_cell = {};
         copy->id = m_next_object_id++;
         copy->selected = true;
         if (copy->isModel()) {
+            const auto found = std::find_if(m_objects.begin(), m_objects.end(), [&](const auto &item) {
+                return item->id == (source.copy_source_id ? source.copy_source_id : source.id);
+            });
+            if (found != m_objects.end()) {
+                const auto &root = *linkedSource(**found);
+                copy->copy_source_id = root.id;
+                copy->copy_yaw_offset = copy->rotate.z() - root.rotate.z();
+                clipboard_geometry_matches &= source.visual.model_vertices.constData() ==
+                    root.visual.model_vertices.constData();
+            } else {
+                copy->copy_source_id = 0;
+                const float yaw = copy->copy_yaw_offset;
+                copy->copy_yaw_offset = 0.0f;
+                const quint64 missing_source = source.copy_source_id ? source.copy_source_id : source.id;
+                for (auto &item : m_object_clipboard)
+                    if ((item.copy_source_id ? item.copy_source_id : item.id) == missing_source) {
+                        item.copy_source_id = copy->id;
+                        item.copy_yaw_offset -= yaw;
+                    }
+            }
             if (!copy->support_source_xy && (copy->supports.enabled || !copy->supports.manual.empty())) {
                 copy->support_source_xy = source.live_valid
                     ? source.live_source_xy.value_or(source.live_requested_xy)
@@ -5006,11 +5913,17 @@ void MainWindow::pasteObjects(const QPointF &position) {
             if (!copy->live_valid && copy->supports.enabled)
                 copy->live_dirty = true;
         }
-        copy->move += shift;
-        transformVisual(*copy, static_cast<int>(PrintView::GizmoMode::Move), shift);
+        if (copy->isModel()) {
+            moveModelXY(*copy, shift.toVector2D());
+        } else {
+            copy->move += shift;
+            transformVisual(*copy, static_cast<int>(PrintView::GizmoMode::Move), shift);
+        }
         constrainModelZ(*copy);
         pasted_pcb |= copy->visible && usesSharedPcbOrigin(*copy);
         indices.push_back(int(m_objects.size()));
+        if (copy->copy_source_id)
+            syncLinkedCopy(*copy, *linkedSource(*copy));
         m_objects.push_back(std::move(copy));
     }
     invalidateSlice(false);
@@ -5019,7 +5932,7 @@ void MainWindow::pasteObjects(const QPointF &position) {
     if ((!pcb_before.isEmpty() && pcb_before != pcb_after) ||
         (pasted_pcb && m_clipboard_pcb_sources != pcb_after)) {
         rebuildArtworkPreviews(true);
-    } else if (m_view->appendClipboardInstances(m_objects)) {
+    } else if (clipboard_geometry_matches && m_view->appendClipboardInstances(m_objects)) {
         refreshView(false);
     } else {
         refreshView();
@@ -5031,7 +5944,7 @@ void MainWindow::pasteObjects(const QPointF &position) {
 }
 
 void MainWindow::deleteSelection(bool clipboard_cut) {
-    if (m_busy_depth > 0)
+    if (m_busy_depth > 0 || m_manual_edit)
         return;
     const auto removing = [clipboard_cut](const auto &object) {
         return object->selected && (!clipboard_cut || object->editable);
@@ -5054,6 +5967,11 @@ void MainWindow::deleteSelection(bool clipboard_cut) {
             return removing(object) && object->type == SceneObjectType::PrintJob &&
                    object->path == m_imported_pwsz_path;
         });
+    for (const auto &source : m_objects) {
+        if (source->copy_source_id || !removing(source))
+            continue;
+        promoteLinkedCopy(*source, true);
+    }
     m_objects.erase(std::remove_if(m_objects.begin(), m_objects.end(), removing), m_objects.end());
     if (deleting_imported_job) {
         const QString deleted_path = m_imported_pwsz_path;
@@ -5088,8 +6006,8 @@ void MainWindow::deleteSelection(bool clipboard_cut) {
     refreshPropertyPanels();
 }
 
-void MainWindow::autoLayout() {
-    if (m_busy_depth > 0)
+void MainWindow::autoLayout(const QString &title) {
+    if (m_busy_depth > 0 || m_slice_running)
         return;
     std::vector<SceneObject *> objects;
     for (auto &object : m_objects)
@@ -5097,42 +6015,64 @@ void MainWindow::autoLayout() {
             objects.push_back(object.get());
     if (objects.empty())
         return;
-    const double margin = 5.0;
-    const double min_x = -m_zone[0]->value() * 0.5 + margin;
-    const double max_x = m_zone[0]->value() * 0.5 - margin;
-    const double min_y = -m_zone[1]->value() * 0.5 + margin;
-    const double max_y = m_zone[1]->value() * 0.5 - margin;
-    double cursor_x = min_x;
-    double cursor_y = min_y;
-    double row_depth = 0.0;
-    std::vector<QVector3D> deltas;
-    deltas.reserve(objects.size());
-    for (SceneObject *object : objects) {
-        const double width = object->visual.maximum.x() - object->visual.minimum.x();
-        const double depth = object->visual.maximum.y() - object->visual.minimum.y();
-        if (cursor_x + width > max_x) {
-            cursor_x = min_x;
-            cursor_y += row_depth + margin;
-            row_depth = 0.0;
-        }
-        if (cursor_y + depth > max_y) {
-            QMessageBox::warning(this, "Auto layout", "Objects do not fit the printing zone.");
-            return;
-        }
-        const QVector3D current = (object->visual.minimum + object->visual.maximum) * 0.5f;
-        const QVector3D target(cursor_x + width * 0.5, cursor_y + depth * 0.5, current.z());
-        deltas.push_back(target - current);
-        cursor_x += width + margin;
-        row_depth = std::max(row_depth, depth);
+
+    const PlatformLayoutOptions options{
+        {m_zone[0]->value(), m_zone[1]->value()}, m_layout_spacing->value(),
+        m_layout_margin->value(), m_layout_rotation_step->value(),
+        m_layout_order->currentIndex() == 1,
+        static_cast<LayoutStartPosition>(m_layout_start_position->currentData().toInt())};
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto placements = layoutPlatform(objects, options);
+    QApplication::restoreOverrideCursor();
+    if (!placements) {
+        QMessageBox::warning(this, title,
+                             "No layout was found on the current platform with these settings.");
+        return;
     }
-    recordHistory(false);
+
+    bool changed = false;
     for (std::size_t index = 0; index < objects.size(); ++index) {
-        SceneObject *object = objects[index];
-        const QVector3D delta = deltas[index];
-        object->move += delta;
-        transformVisual(*object, static_cast<int>(PrintView::GizmoMode::Move), delta);
+        auto &object = *objects[index];
+        const auto &placement = (*placements)[index];
+        const auto pivot = layoutPivot(object);
+        const QVector2D delta(placement.pivot - pivot);
+        if (placement.rotation == 0 && delta.lengthSquared() < 1e-8f)
+            continue;
+        if (!changed) {
+            recordHistory(false);
+            changed = true;
+        }
+
+        const float yaw = std::remainder(object.rotate.z() + placement.rotation, 360.0f);
+        const QVector3D turn(0, 0, float(placement.rotation));
+        if (object.isModel()) {
+            if (placement.rotation == 0) {
+                moveModelXY(object, delta);
+                continue;
+            }
+            // Changing yaw recentres the mesh bounds around object.move.
+            // Align its mesh origin with the rotation computed by the layout.
+            const auto old_origin = object.display_transform.column(3).toVector2D();
+            QMatrix4x4 rotation;
+            rotation.rotate(turn.z(), 0, 0, 1);
+            const auto target_origin = QVector2D(placement.pivot) +
+                rotation.mapVector(QVector3D(old_origin - QVector2D(pivot))).toVector2D();
+            setLocalModelYaw(object, yaw);
+            object.updateModelTransform();
+            moveModelXY(object, target_origin - object.display_transform.column(3).toVector2D());
+        } else {
+            if (placement.rotation != 0) {
+                transformVisual(object, static_cast<int>(PrintView::GizmoMode::Rotate), turn);
+                object.rotate.setZ(yaw);
+            }
+            object.move += QVector3D(delta);
+            transformVisual(object, static_cast<int>(PrintView::GizmoMode::Move), QVector3D(delta));
+        }
     }
+    if (!changed)
+        return;
     loadTransformControls();
+    refreshManualSupports();
     invalidateSlice();
     m_view->updateObjectTransforms(m_objects);
 }
@@ -5154,37 +6094,96 @@ void MainWindow::updateGizmoScaleLimits() {
 void MainWindow::gizmoTransform(int mode, const QVector3D &direction, float amount, const QVector3D &pivot) {
     if (m_busy_depth > 0)
         return;
+    const bool moving = mode == static_cast<int>(PrintView::GizmoMode::Move);
     const bool rotating = mode == static_cast<int>(PrintView::GizmoMode::Rotate);
+    const bool rotate_z = rotating && direction.x() == 0.0f && direction.y() == 0.0f;
+    const bool local_placement = moving || rotate_z;
+    const auto targets = local_placement ? selectedObjects() : selectedEditRepresentatives(true);
+    QVector3D bounded_direction = direction;
+    if (moving) {
+        for (int axis = 0; axis < 2; ++axis) {
+            if (direction[axis] == 0.0f)
+                continue;
+            float minimum = std::numeric_limits<float>::max(), maximum = -minimum;
+            for (const auto *object : targets) {
+                if (object->visible && object->editable && object->isModel()) {
+                    minimum = std::min(minimum, object->visual.minimum[axis]);
+                    maximum = std::max(maximum, object->visual.maximum[axis]);
+                }
+            }
+            const float size = m_zone[axis]->value();
+            if (minimum <= maximum && maximum - minimum <= size)
+                bounded_direction[axis] = limitPlatformOffset(direction[axis], minimum, maximum, size);
+        }
+    }
     if (!m_gizmo_history_recorded) {
         recordHistory(false);
         m_gizmo_history_recorded = true;
         m_gizmo_z_corrections.clear();
+        const bool shape_changes = !local_placement || (moving && direction.z() != 0.0f);
+        if (!shape_changes)
+            m_view->keepPreparedSupportsForMove(m_objects);
         invalidateSlice(false);
-        if (rotating && m_live)
-            m_live->cancel();
-    }
-    const bool planar = direction.x() == 0.0f && direction.y() == 0.0f;
-    QMatrix4x4 turn;
-    if (rotating) {
-        turn.translate(pivot);
-        turn.rotate(amount, direction);
-        turn.translate(-pivot);
-    }
-    for (SceneObject *object : selectedObjects()) {
-        if (!object->editable || !object->visible)
-            continue;
-        QVector3D applied = direction;
-        if (mode == static_cast<int>(PrintView::GizmoMode::Move)) {
-            if (object->isArtwork() && object->move.z() + applied.z() < 0.0f)
-                applied.setZ(-object->move.z());
-            object->move += applied;
-        } else if (rotating) {
-            if (object->isArtwork() && !planar)
+        QSet<quint64> affected_sources;
+        QSet<quint64> hidden_supports;
+        for (const auto *object : targets) {
+            if (!object->editable || !object->visible || !object->isModel())
                 continue;
-            object->rotate = rotateInWorld(object->rotate, direction, amount);
+            if (shape_changes)
+                affected_sources.insert(object->copy_source_id ? object->copy_source_id : object->id);
+        }
+        if (!affected_sources.isEmpty()) {
+            for (const auto &object : m_objects)
+                if (affected_sources.contains(object->copy_source_id ? object->copy_source_id : object->id))
+                    hidden_supports.insert(object->id);
+            if (m_live && m_live->pending())
+                m_live->cancel();
+        }
+        m_view->setHiddenLiveSupports(std::move(hidden_supports), m_objects);
+    }
+    QSet<quint64> moved_z;
+    for (SceneObject *representative : targets) {
+        if (!representative->visible || !representative->editable)
+            continue;
+        SceneObject *object = local_placement ? representative : linkedSource(*representative);
+        QVector3D applied = bounded_direction;
+        if (moving) {
             if (object->isModel()) {
+                if (!applied.toVector2D().isNull())
+                    moveModelXY(*object, applied.toVector2D());
+                if (applied.z() == 0.0f)
+                    continue;
+                object = linkedSource(*object);
+                if (moved_z.contains(object->id))
+                    continue;
+                moved_z.insert(object->id);
+                object->move.setZ(boundedZOffset(*object, object->move.z() + applied.z()));
+                updateAutomaticSupportLift(*object);
+            } else {
+                if (object->isArtwork() && object->move.z() + applied.z() < 0.0f)
+                    applied.setZ(-object->move.z());
+                object->move += applied;
+            }
+        } else if (rotating) {
+            if (object->isArtwork() && !rotate_z)
+                continue;
+            const auto to_source = object->placementFrom(*representative);
+            const auto axis = to_source.mapVector(direction);
+            const auto source_pivot = to_source.map(pivot);
+            QMatrix4x4 turn;
+            turn.translate(source_pivot);
+            turn.rotate(amount, axis);
+            turn.translate(-source_pivot);
+            if (object->isModel() && rotate_z) {
+                const float delta = axis.z() * amount;
+                setLocalModelYaw(*object, std::fmod(object->rotate.z() + delta, 360.0f));
+            } else {
+                object->rotate = rotateInWorld(object->rotate, axis, amount);
+            }
+            if (object->isModel()) {
+                const auto previous_origin = object->display_transform.column(3).toVector2D();
                 auto origin = object->modelDisplayTransform().column(3).toVector3D();
-                if (!planar) {
+                if (!rotate_z) {
                     const auto extra = m_gizmo_z_corrections.find(object->id);
                     if (extra != m_gizmo_z_corrections.end())
                         origin.setZ(origin.z() - extra->second);
@@ -5195,30 +6194,29 @@ void MainWindow::gizmoTransform(int mode, const QVector3D &direction, float amou
                 // Compensate for the centring and grounding of the new bounds.
                 object->updateModelTransform();
                 auto correction = target - object->display_transform.column(3).toVector3D();
-                if (planar) {
-                    correction.setZ(0.0f);
+                if (rotate_z) {
                     if (!object->support_source_xy && correction.toVector2D().lengthSquared() > 1.0e-12f &&
                         (object->supports.enabled || !object->supports.manual.empty())) {
                         object->support_source_xy = object->live_valid
                             ? object->live_source_xy.value_or(object->live_requested_xy) : old_position;
                     }
-                } else {
-                    // A tilt places the mesh in Z explicitly. Keep the visible
-                    // lift in that placement so the support refresh agrees.
-                    object->live_lift = 0.0;
+                    moveModelXY(*object, correction.toVector2D());
+                    continue;
                 }
+                // A tilt places the mesh in Z explicitly. Keep the visible
+                // lift in that placement so the support refresh agrees.
+                object->live_lift = 0.0;
                 object->move += correction;
                 const float unconstrained_z = object->move.z();
                 if (constrainModelZ(*object)) {
-                    if (!planar) {
-                        // Keep the floor correction out of the next rotation
-                        // increment so reversing a drag cannot ratchet upward.
-                        m_gizmo_z_corrections[object->id] = float(object->live_lift) - unconstrained_z;
-                    }
+                    // Keep the floor correction out of the next rotation
+                    // increment so reversing a drag cannot ratchet upward.
+                    m_gizmo_z_corrections[object->id] = float(object->live_lift) - unconstrained_z;
                 } else {
                     m_gizmo_z_corrections.erase(object->id);
                     object->updateModelTransform();
                 }
+                syncLinkedCopies(*object, object->display_transform.column(3).toVector2D() - previous_origin);
             } else {
                 const auto center = turn.map(object->move);
                 object->move.setX(center.x());
@@ -5231,6 +6229,7 @@ void MainWindow::gizmoTransform(int mode, const QVector3D &direction, float amou
                 object->scale *= amount;
                 object->updateModelTransform(amount);
                 constrainModelZ(*object);
+                syncLinkedCopies(*object);
                 continue;
             }
             applied = {amount, amount, 1.0f};
@@ -5238,6 +6237,8 @@ void MainWindow::gizmoTransform(int mode, const QVector3D &direction, float amou
         }
         if (!constrainModelZ(*object))
             transformVisual(*object, mode, applied);
+        if (object->isModel())
+            syncLinkedCopies(*object);
     }
     loadTransformControls();
     m_view->updateObjectTransforms(m_objects);
@@ -5251,6 +6252,8 @@ void MainWindow::transformGestureFinished() {
     updateGizmoScaleLimits();
     refreshManualSupports();
     scheduleLive();
+    if (m_non_interactive && !m_live_test)
+        m_view->setHiddenLiveSupports({}, m_objects);
 }
 
 void MainWindow::transformVisual(SceneObject &object, int mode, const QVector3D &delta,
@@ -5339,7 +6342,7 @@ void MainWindow::updateArtworkPreviews(bool registered_layers_only) {
             appendLog("PCB preview rebuild failed for " + object->display_name);
 }
 
-bool MainWindow::rebuildObject(SceneObject &object, bool show_error) {
+bool MainWindow::rebuildObject(SceneObject &object, bool show_error, ImportParts *parts) {
     QString project_path;
     QString error;
     if (!writeTemporaryProject(project_path, error, &object,
@@ -5354,6 +6357,8 @@ bool MainWindow::rebuildObject(SceneObject &object, bool show_error) {
     QStringList arguments{operation, project_path};
     arguments.append("0");
     arguments.append(scene_path);
+    if (parts)
+        arguments.append("--detect-parts");
     const ProcessResult result = runRust(arguments, "Preparing " + object.display_name,
                                          60 * 60 * 1000);
     QFile::remove(project_path);
@@ -5364,7 +6369,7 @@ bool MainWindow::rebuildObject(SceneObject &object, bool show_error) {
         return false;
     }
     SceneData visual;
-    const bool loaded = loadScene(scene_path, visual, error);
+    const bool loaded = loadScene(scene_path, visual, error, parts);
     QFile::remove(scene_path);
     if (!loaded) {
         if (show_error)
@@ -5696,14 +6701,18 @@ void MainWindow::updateActions() {
     const bool sliceable = std::any_of(m_objects.begin(), m_objects.end(), [](const auto &object) {
         return object->editable && object->visible;
     });
-    const bool idle = m_busy_depth == 0;
+    const bool idle = m_busy_depth == 0 && !m_manual_edit;
+    m_manual_edit_button->setEnabled(idle && !m_slice_running && manualSupportTarget());
     const bool can_save = idle && !m_slice_running && std::any_of(m_objects.begin(), m_objects.end(),
         [](const auto &object) { return object->editable && object->isModel(); });
     m_save_action->setEnabled(can_save);
     m_save_as_action->setEnabled(can_save);
     m_import_action->setEnabled(idle);
     m_open_recent_action->setEnabled(idle);
-    m_layout_action->setEnabled(idle && sliceable);
+    const bool can_layout = idle && sliceable && !m_slice_running;
+    m_layout_action->setEnabled(can_layout);
+    m_layout_platform->setEnabled(can_layout);
+    m_layout_all->setEnabled(can_layout);
     m_slice_action->setEnabled(idle && sliceable && !m_slice_running);
     const bool has_config = QFileInfo(m_cloud_config->text()).isFile();
     const bool has_target = has_config && m_printer_id->text().trimmed().toULongLong() != 0;
@@ -5742,15 +6751,27 @@ void MainWindow::updateActions() {
 void MainWindow::sliceScene() {
     if (!m_slice_action->isEnabled())
         return;
-    QString suggested = QDir::current().filePath("plate.pwsz");
-    for (const auto &object : m_objects) {
-        if (object->editable) {
-            suggested = QFileInfo(object->path).absoluteDir().filePath("plate.pwsz");
-            break;
-        }
-    }
     QString output = m_slice_output_path;
     if (output.isEmpty()) {
+        const auto first_model = std::find_if(m_objects.begin(), m_objects.end(),
+            [](const auto &object) { return object->editable && object->isModel(); });
+        const auto source = first_model != m_objects.end() ? first_model :
+            std::find_if(m_objects.begin(), m_objects.end(),
+                [](const auto &object) { return object->editable; });
+        QDir directory = QDir::current();
+        QString stem = "plate";
+        if (source != m_objects.end()) {
+            const QFileInfo file((*source)->path);
+            directory = file.absoluteDir();
+            if (source == first_model) {
+                const QFileInfo name((*source)->workshop_node ? (*source)->display_name : file.fileName());
+                const QString filename = name.fileName();
+                const QString model_stem = supportedModel(filename) ? name.completeBaseName() : filename;
+                if (!model_stem.isEmpty())
+                    stem = model_stem;
+            }
+        }
+        const QString suggested = directory.filePath(stem + ".pwsz");
         output = QFileDialog::getSaveFileName(this, "Write sliced job", suggested,
                                               "Anycubic print job (*.pwsz)");
         if (output.isEmpty())
@@ -5860,7 +6881,7 @@ void MainWindow::sliceScene() {
         QJsonArray ids;
         bool include_viewer_models = false;
         for (const auto &object : m_objects) {
-            if (!object->editable || !object->visible) continue;
+            if (!object->editable) continue;
             ids.append(qint64(object->id));
             if (object->isModel() && !include_viewer_models) {
                 const QFileInfo source(object->sourcePath());
@@ -5931,14 +6952,24 @@ void MainWindow::finishSlice(const QString &output, SceneData scene, const QStri
             break;
         }
     }
-    m_view->setSlicedModel(scene.model_vertices);
+    // Project indices omit read-only print jobs and inspection layers.
+    std::vector<int> editable;
+    for (int i = 0; i < int(m_objects.size()); ++i)
+        if (m_objects[i]->editable)
+            editable.push_back(i);
+    for (auto &part : scene.prepared_parts) {
+        part.index = part.index >= 0 && part.index < int(editable.size()) ? editable[part.index] : -1;
+    }
+    m_view->setSlicedModel(scene.model_vertices, scene.prepared_parts);
     m_view->setSlicedSupports(scene.support_vertices);
     for (const auto &[id, lift] : scene.prepared_model_lifts) {
         const auto object = std::find_if(m_objects.begin(), m_objects.end(), [id](const auto &item) {
             return item->id == id;
         });
-        if (object != m_objects.end())
+        if (object != m_objects.end()) {
             (*object)->live_lift = lift;
+            syncLinkedCopies(**object);
+        }
     }
     m_view->setLayers(m_sliced_layers);
     m_slice_overlay_active = !m_sliced_layers.isEmpty();
@@ -6609,8 +7640,7 @@ QString MainWindow::rustCli() const {
     return {};
 }
 
-QByteArray MainWindow::projectJson(const SceneObject *isolated,
-                                   bool expose_isolated_drill, bool include_hidden) const {
+QByteArray MainWindow::projectJson(const SceneObject *isolated, bool expose_isolated_drill) const {
     const std::array<double, 3> zone{m_zone[0]->value(), m_zone[1]->value(), m_zone[2]->value()};
     const auto print = isolated ? QJsonObject{{"layer_height_mm", m_layer_height->value()}}
                                 : printSettingsJson();
@@ -6625,8 +7655,13 @@ QByteArray MainWindow::projectJson(const SceneObject *isolated,
                    filenameSuggestsFrontMirror(candidate->path);
         });
     QJsonArray objects;
+    QHash<quint64, int> index_by_id;
+    if (!isolated)
+        for (const auto &owned : m_objects)
+            if (owned->editable)
+                index_by_id.insert(owned->id, index_by_id.size());
     const auto append_object = [&](const SceneObject *object) {
-        if (!object || !object->editable || (!isolated && !include_hidden && !object->visible))
+        if (!object || !object->editable)
             return;
         QString drill_mode = object->pcb.drill_mode;
         if (isolated == object && expose_isolated_drill)
@@ -6634,8 +7669,11 @@ QByteArray MainWindow::projectJson(const SceneObject *isolated,
         const auto transform = isolated && object->isModel() ? defaultProjectTransform()
                                                              : transformJson(*object, gerber_front_group);
         const auto &supports = isolated ? disabled : object->supports;
-        objects.append(projectObjectJson(*object, transform, supports, drill_mode,
-                                         !include_hidden || object->visible));
+        auto data = projectObjectJson(*object, transform, supports, drill_mode,
+                                      isolated || object->visible);
+        if (object->copy_source_id && index_by_id.contains(object->copy_source_id))
+            data["copy_source"] = index_by_id.value(object->copy_source_id);
+        objects.append(data);
     };
     if (isolated) {
         // A newly imported object is previewed before ownership is transferred
@@ -6727,6 +7765,7 @@ void MainWindow::restoreSnapshot(const EditorSnapshot &snapshot) {
         } else if (ready != previous.end()) {
             auto &cached = **ready;
             restored->live_supports = std::move(cached.live_supports);
+            restored->live_automatic_contacts = std::move(cached.live_automatic_contacts);
             restored->live_key = std::move(cached.live_key);
             restored->live_requested_xy = cached.live_requested_xy;
             restored->live_source_xy = cached.live_source_xy;
@@ -6750,6 +7789,9 @@ void MainWindow::restoreSnapshot(const EditorSnapshot &snapshot) {
         maximum_id = std::max(maximum_id, object.id);
     }
     m_next_object_id = std::max(m_next_object_id, maximum_id + 1);
+    for (auto &object : m_objects)
+        if (object->copy_source_id)
+            syncLinkedCopy(*object, *linkedSource(*object));
     const QString previous_imported_path = m_imported_pwsz_path;
     m_imported_pwsz_path.clear();
     m_imported_pwsz_is_pcb = false;
@@ -6838,9 +7880,9 @@ void MainWindow::redo() {
 
 void MainWindow::updateHistoryActions() {
     if (m_undo_action)
-        m_undo_action->setEnabled(m_busy_depth == 0 && !m_undo_history.empty());
+        m_undo_action->setEnabled(m_busy_depth == 0 && !m_manual_edit && !m_undo_history.empty());
     if (m_redo_action)
-        m_redo_action->setEnabled(m_busy_depth == 0 && !m_redo_history.empty());
+        m_redo_action->setEnabled(m_busy_depth == 0 && !m_manual_edit && !m_redo_history.empty());
 }
 
 bool MainWindow::runNavigationSmokeTest(QString &error) {
@@ -6994,10 +8036,18 @@ bool MainWindow::runHistorySmokeTest(QString &error) {
 }
 
 bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
+    if (!PrintView::runSupportPickingSmokeTest(error))
+        return false;
     if (!supportPreviewDepthRegression()) {
         error = "Support preview depth ordering or coplanar seam regression";
         return false;
     }
+    const QSignalBlocker continuous_signals(m_continuous_support_update);
+    const bool continuous = m_continuous_support_update->isChecked();
+    m_continuous_support_update->setChecked(true);
+    const auto restore_continuous = qScopeGuard([&] {
+        m_continuous_support_update->setChecked(continuous);
+    });
     SceneObject *model = nullptr;
     for (auto &candidate : m_objects) {
         candidate->selected = false;
@@ -7012,6 +8062,17 @@ bool MainWindow::runSupportPreviewSmokeTest(QString &error) {
     refreshObjectList();
     refreshPropertyPanels();
     m_tabs->setCurrentWidget(m_support_panel);
+    if (model->workshop_saved_supports) {
+        const auto preset = std::find_if(
+            m_builtin_support_presets.begin(), m_builtin_support_presets.end(),
+            [&](const NamedSupportPreset &entry) {
+                return entry.settings.support_type == model->supports.support_type;
+            });
+        if (preset != m_builtin_support_presets.end() && m_support_preset->currentText() != preset->name) {
+            error = "imported support preset did not appear in the selector: " + preset->name;
+            return false;
+        }
+    }
     // Exercise the worker and UI events without requiring a GL context.
     m_view->hide();
     setAttribute(Qt::WA_DontShowOnScreen, true);

@@ -7,6 +7,7 @@
 pub(crate) mod estimate;
 mod ffi;
 mod geometry;
+mod import_parts;
 pub mod live;
 mod mesh;
 mod parallel;
@@ -15,13 +16,16 @@ mod render;
 mod spatial;
 mod support;
 mod timing;
+pub mod geometry_edit;
 pub(crate) mod viewer_scene;
 mod viewport_mesh;
 pub mod workshop;
-mod workshop_runner;
 mod writer;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +34,6 @@ use crate::{Error, Result};
 use self::{
     mesh::Mesh,
     render::RenderedImage,
-    support::generate_supports_with_layers,
     viewer_scene::{write_sliced_viewer_scene, write_viewer_scene},
     writer::{write_pwsz, write_pwsz_with_previews},
 };
@@ -290,12 +293,16 @@ pub struct WorkshopSupportConfig {
     pub border_offset_mm: f64,
     #[serde(rename = "reinforceLowestPts")]
     pub reinforce_lowest_points: bool,
+    #[serde(default = "default_true", rename = "reinforceLowestLine")]
+    pub reinforce_lowest_lines: bool,
     #[serde(rename = "lowestAnchorDistance")]
     pub lowest_anchor_distance_mm: f64,
     #[serde(rename = "reinforceHeight")]
     pub reinforce_radius_mm: f64,
     #[serde(rename = "sptInsideHollowed")]
     pub support_inside_hollowed: bool,
+    #[serde(default, rename = "onlyGroundSupports")]
+    pub only_ground_supports: bool,
     #[serde(rename = "reinforceHorizontalSurface")]
     pub reinforce_horizontal_surfaces: bool,
     #[serde(rename = "horizontalSurfaceAnchorDistance")]
@@ -434,6 +441,59 @@ fn default_lowest_point_search_error() -> f64 {
 }
 
 impl WorkshopSupportConfig {
+    // FUN_180049d10 reads the historical pltRadius field as a full width.
+    // The connection flares out towards the top by height / tan(angle).
+    fn platform_radii(&self) -> [f64; 2] {
+        let bottom = self.platform_connection_radius_mm * 0.5;
+        let slope = self.platform_connection_slope_deg.to_radians();
+        let run = if slope > 1.0e-6 { self.platform_connection_height_mm / slope.tan() } else { 0.0 };
+        [bottom, bottom + run]
+    }
+
+    // Keep factory values for partially specified legacy scripts. The
+    // editor defaults follow the user's PWSS and the Windows print plates.
+    fn working_preset(name: &str) -> Option<Self> {
+        Some(match name {
+            "light" => Self { min_contact_width_mm: 0.2, ..Self::light() },
+            "medium" => Self {
+                trunk_bottom_width_mm: 2.2,
+                min_contact_width_mm: 0.2,
+                ..Self::medium()
+            },
+            "heavy" => Self {
+                trunk_bottom_width_mm: 2.2,
+                min_contact_width_mm: 0.35,
+                ..Self::heavy()
+            },
+            _ => return None,
+        })
+    }
+
+    fn archived_preset(&self) -> Option<&'static str> {
+        let fields = serde_json::to_value(self).expect("Workshop support profile");
+        [
+            ("light", Self::light()),
+            ("medium", Self::medium()),
+            ("heavy", Self::heavy()),
+            // Earlier Windows projects can contain straight Medium trunks.
+            ("medium", Self { min_contact_width_mm: 0.2, ..Self::medium() }),
+            ("light", Self::working_preset("light").unwrap()),
+            ("medium", Self::working_preset("medium").unwrap()),
+            ("heavy", Self::working_preset("heavy").unwrap()),
+        ]
+        .into_iter()
+        .find_map(|(name, profile)| {
+            let profile = serde_json::to_value(profile).expect("Workshop support profile");
+            let matches = profile.as_object().unwrap().iter().all(|(key, expected)| {
+                let actual = &fields[key];
+                match (actual.as_f64(), expected.as_f64()) {
+                    (Some(a), Some(b)) => (a as f32) == (b as f32),
+                    _ => actual == expected,
+                }
+            });
+            matches.then_some(name)
+        })
+    }
     fn validate(&self) -> Result<()> {
         for (name, value, allow_zero) in [
             ("anchorDistance", self.anchor_distance_mm, false),
@@ -592,12 +652,14 @@ impl WorkshopSupportConfig {
         Self {
             critical_angle_deg: 45.0,
             anchor_distance_mm: 3.0,
-            border_anchor_distance_mm: 2.5,
+            border_anchor_distance_mm: 2.0,
             border_offset_mm: 0.5,
             reinforce_lowest_points: true,
+            reinforce_lowest_lines: true,
             lowest_anchor_distance_mm: 2.0,
             reinforce_radius_mm: 2.3,
             support_inside_hollowed: true,
+            only_ground_supports: false,
             reinforce_horizontal_surfaces: true,
             horizontal_surface_anchor_distance_mm: 3.0,
             lowest_point_search_horizontal_error_mm: default_lowest_point_search_error(),
@@ -629,7 +691,7 @@ impl WorkshopSupportConfig {
             branch_top_width_mm: 1.2,
             branch_bottom_width_mm: 1.5,
             trunk_top_width_mm: 1.5,
-            trunk_bottom_width_mm: 2.2,
+            trunk_bottom_width_mm: 1.5,
             branch_min_angle_deg: 45.0,
             branch_max_start_height_mm: 10.0,
             cross_connection_enabled: true,
@@ -650,7 +712,7 @@ impl WorkshopSupportConfig {
             min_spacing_from_model_mm: 0.5,
             max_offset_from_contact_mm: 15.0,
             auto_reduction_scale: 0.5,
-            min_contact_width_mm: 0.2,
+            min_contact_width_mm: 0.1,
             thin_wall_distance_scale: 0.5,
             thin_wall_min_distance_mm: 0.1,
             self_support_offset_mm: 1.0,
@@ -667,6 +729,7 @@ impl WorkshopSupportConfig {
     pub fn heavy() -> Self {
         Self {
             critical_angle_deg: 50.0,
+            border_anchor_distance_mm: 2.5,
             lowest_anchor_distance_mm: 1.5,
             reinforce_radius_mm: 2.0,
             top_distance_in_model_mm: 0.4,
@@ -676,11 +739,10 @@ impl WorkshopSupportConfig {
             branch_top_width_mm: 1.4,
             branch_bottom_width_mm: 1.6,
             trunk_top_width_mm: 1.6,
-            trunk_bottom_width_mm: 2.2,
+            trunk_bottom_width_mm: 1.6,
             cross_width_mm: 0.8,
             base_plate_height_mm: 0.8,
             base_hole_interval_mm: 0.3,
-            min_contact_width_mm: 0.35,
             thin_wall_min_distance_mm: 0.2,
             ..Self::medium()
         }
@@ -688,6 +750,7 @@ impl WorkshopSupportConfig {
 
     pub fn light() -> Self {
         Self {
+            border_anchor_distance_mm: 2.5,
             reinforce_radius_mm: 2.2,
             top_width_mm: 0.3,
             top_contact_width_mm: 0.4,
@@ -702,7 +765,6 @@ impl WorkshopSupportConfig {
             branch_max_start_height_mm: 7.0,
             base_plate_offset_mm: 2.0,
             platform_connection_radius_mm: 6.0,
-            min_contact_width_mm: 0.1,
             min_support_line_length_mm: 0.5,
             min_overhang_area_mm2: 0.5,
             min_lowest_surface_mm2: 0.5,
@@ -724,6 +786,11 @@ pub struct SupportPoint {
     /// `None` lets the generator find the nearest model surface below the
     /// contact, falling back to the build plate.
     pub base_z_mm: Option<f64>,
+    /// Outward surface normal in the same support pose as `contact_mm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<SupportConfig>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -870,6 +937,10 @@ pub struct SupportConfig {
     pub radial_segments: u32,
     #[serde(default)]
     pub manual_points: Vec<SupportPoint>,
+    /// An edited set of automatic contacts. An empty list means the user
+    /// deleted them all, whereas no list requests automatic sampling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_points: Option<Vec<SupportPoint>>,
 }
 
 fn default_support_density_percent() -> f64 {
@@ -981,6 +1052,14 @@ fn default_support_reinforcement_thickness_mm() -> f64 {
 }
 
 impl SupportConfig {
+    fn wants_supports(&self) -> bool {
+        self.enabled && (!self.manual_points.is_empty() || self.wants_automatic_contacts())
+    }
+
+    fn wants_automatic_contacts(&self) -> bool {
+        self.auto_generate && self.automatic_points.as_ref().is_none_or(|points| !points.is_empty())
+    }
+
     /// Produces the single native configuration used by validation, preview,
     /// live supports and final slicing.  The Workshop block remains attached
     /// so emitters can consume parameters which have no legacy equivalent.
@@ -1026,7 +1105,7 @@ impl SupportConfig {
             0.0
         };
         config.base_diameter_mm = if workshop.platform_connection_enabled {
-            workshop.platform_connection_radius_mm * 2.0
+            workshop.platform_radii()[1] * 2.0
         } else {
             workshop.trunk_bottom_width_mm
         }
@@ -1068,9 +1147,9 @@ impl SupportConfig {
         // The exact four-way choice remains in `workshop`; the legacy enum is
         // only a compatibility fallback for projects without that block.
         config.raft_shape = SupportRaftShape::ConvexHull;
-        config.raft_edge_bevel_mm = (workshop.base_plate_height_mm
-            / workshop.base_plate_slope_deg.to_radians().tan().max(1.0e-6))
-        .min(workshop.base_plate_height_mm);
+        config.raft_edge_bevel_mm = support::workshop_raft_bevel(
+            workshop.base_plate_height_mm, workshop.base_plate_slope_deg,
+        );
         config.detect_thin_features = true;
         config.minimum_feature_size_mm = workshop.thin_wall_min_distance_mm;
         config.edge_reinforcement = workshop.reinforce_lowest_points;
@@ -1078,10 +1157,17 @@ impl SupportConfig {
         config
     }
 
-    /// Photon Workshop 4.1.8 factory profiles.  The values below are mapped
-    /// from support_type/support_config.json; keep this list deliberately
-    /// limited to the three profiles exposed by that installation.
+    /// The three Workshop profiles exposed by the editor.
     pub fn named_preset(name: &str) -> Option<Self> {
+        let mut config = Self::factory_preset(name)?;
+        if let Some(working) = WorkshopSupportConfig::working_preset(name) {
+            config.workshop = Some(working);
+            config = config.with_workshop_parameters();
+        }
+        Some(config)
+    }
+
+    fn factory_preset(name: &str) -> Option<Self> {
         let mut config = match name {
             "none" => Self::default(),
             "light" => Self::light(),
@@ -1105,7 +1191,8 @@ impl SupportConfig {
                 .into_iter()
                 .map(|(name, id)| {
                     serde_json::json!({
-                        "name": name, "id": id, "settings": Self::named_preset(id).unwrap()
+                        "name": name, "id": id, "settings": Self::named_preset(id).unwrap(),
+                        "archived_profile": Self::factory_preset(id).unwrap().workshop
                     })
                 })
                 .collect(),
@@ -1183,6 +1270,7 @@ impl SupportConfig {
             validate_support_printability: true,
             radial_segments: 6,
             manual_points: Vec::new(),
+            automatic_points: None,
         }
     }
 
@@ -1234,18 +1322,17 @@ impl SupportConfig {
         self.manual_points.push(SupportPoint {
             contact_mm,
             base_z_mm,
+            surface_normal: None,
+            profile: None,
         });
     }
 }
 
 impl Default for SupportConfig {
     fn default() -> Self {
-        Self {
-            support_type: SupportStrength::Auto,
-            support_structure: SupportStructure::Branch,
-            support_density_percent: 55.0,
-            ..Self::medium()
-        }
+        // The CLI also uses this for jobs without supports. Keep them
+        // disabled until requested, with the same profile as a new project.
+        Self { enabled: false, ..Self::named_preset("heavy").unwrap() }
     }
 }
 
@@ -1277,8 +1364,17 @@ pub enum SceneObjectType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneObjectConfig {
     pub input: PathBuf,
+    /// Index of the editable source in the same project's object list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_source: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workshop_node: Option<u32>,
+    /// First triangle of a tagged hollow interior, before mesh repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cavity_start: Option<usize>,
+    /// First separately sliced solid infill triangle in the source mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lattice_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workshop_supports: Option<WorkshopSupportSource>,
     /// Keep generating supports in this orientation and place them with the model.
@@ -1386,6 +1482,9 @@ struct PreparedScene {
     supports: Mesh,
     layers: Vec<geometry::LayerSlice>,
     support_count: usize,
+    // Project index and contiguous model/support triangle counts, per
+    // visible instance (including linked copies), in viewer export order.
+    viewer_parts: Vec<[usize; 3]>,
     bounds: [f64; 6],
     volume_mm3: f64,
     previews: Option<Vec<RenderedImage>>,
@@ -1396,6 +1495,8 @@ struct PreparedScene {
 #[derive(Clone)]
 struct PreparedModel {
     mesh: Mesh,
+    cavity_start: Option<usize>,
+    lattice_start: Option<usize>,
     layers: Vec<geometry::LayerSlice>,
     planar_origin: [f64; 2],
 }
@@ -1517,6 +1618,7 @@ fn write_project_with_viewer(
         &scene.supports,
         &scene.layers,
         &estimates,
+        &scene.viewer_parts,
     )?;
     Ok((
         slice_report(scene, output, estimates.resin_ml.unwrap_or_default())?,
@@ -1618,6 +1720,16 @@ pub fn export_project_model_viewer_scene(
     object_index: usize,
     output: impl AsRef<Path>,
 ) -> Result<ViewerSceneReport> {
+    export_model_preview(project, object_index, output, false)
+}
+
+/// Optionally include a triangle-to-part map for the interactive import dialog.
+pub fn export_model_preview(
+    project: &SceneProject,
+    object_index: usize,
+    output: impl AsRef<Path>,
+    detect_parts: bool,
+) -> Result<ViewerSceneReport> {
     let object = project.objects.get(object_index).ok_or_else(|| {
         Error::InvalidModel(format!("scene object index {object_index} is out of range"))
     })?;
@@ -1644,6 +1756,11 @@ pub fn export_project_model_viewer_scene(
         triangles: Vec::new(),
     };
     write_viewer_scene(output, &config, &mesh, &empty, &[])?;
+    if detect_parts && object.workshop_node.is_none()
+        && let Some((count, labels)) = import_parts::detect(&mesh)
+    {
+        viewer_scene::append_import_parts(output, count, &labels)?;
+    }
     Ok(ViewerSceneReport {
         model_triangle_count: mesh.triangles.len(),
         support_triangle_count: 0,
@@ -1691,9 +1808,12 @@ fn prepare_scene(input: &Path, config: &SlicerConfig) -> Result<PreparedScene> {
         objects: vec![SceneObjectConfig {
             input: input.to_owned(),
             workshop_node: None,
+            cavity_start: None,
+            lattice_start: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
             support_source_xy_mm: None,
+            copy_source: None,
             source_type,
             visible: true,
             transform: config.transform.clone(),
@@ -1751,16 +1871,22 @@ fn prepare_model_geometry(
     let planar_origin = instance_mesh.apply_transform(&instance_config.transform)?;
     live::check_cancelled()?;
     timings.lap("transform");
-    instance_mesh.repair_for_slicing(weld_tolerance)?;
+    let lattice_start = instance
+        .lattice_start
+        .filter(|&start| start > 0 && start < instance_mesh.triangles.len());
+    let lattice = lattice_start.map(|start| Mesh {
+        triangles: instance_mesh.triangles.split_off(start),
+    });
+    let source_boundary = instance.cavity_start
+        .filter(|&i| i > 0 && i < instance_mesh.triangles.len());
+    let mut cavity_start = instance_mesh.weld_partitioned(weld_tolerance, false, source_boundary)?;
     timings.lap("repair");
     // A support platform is a separate printable foundation, not a slab
     // fused through the first millimetres of the model. Lift only as much
     // as required to place the transformed model above the platform and
     // leave enough room for the configured foot/trunk/tip transition.
     // An explicit positive Z offset already contributes to that clearance.
-    let supports_requested = instance_config.supports.enabled
-        && (instance_config.supports.auto_generate
-            || !instance_config.supports.manual_points.is_empty());
+    let supports_requested = instance_config.supports.wants_supports();
     let support_lift = if supports_requested {
         support_model_lift(
             &instance_config.supports,
@@ -1791,16 +1917,50 @@ fn prepare_model_geometry(
         &instance_config,
         tessellation_error,
     );
-    let instance_layers = geometry::slice_model_contours(
+    let layers = geometry::slice_model_contours(
         &instance_mesh,
         instance_config.print.layer_height_mm,
         stitch_tolerance,
         model_gap,
-    )?;
+    );
+    let instance_layers = match layers {
+        Err(Error::InvalidModel(message)) if instance.workshop_node.is_some()
+            && message.contains("open/non-manifold contour") => {
+            // Workshop can save paired coincident triangles at a perforation seam.
+            // Dropping just one of the pair changes the parity of that section.
+            let mut saved_mesh = instance.load_model(&instance_config.gmsh_path, tessellation_error)?;
+            saved_mesh.apply_transform(&instance_config.transform)?;
+            if let Some(first) = lattice_start {
+                saved_mesh.triangles.truncate(first);
+            }
+            cavity_start = saved_mesh.weld_partitioned(weld_tolerance, true, source_boundary)?;
+            translate_mesh_z(&mut saved_mesh, support_lift);
+            let layers = geometry::slice_model_contours(&saved_mesh,
+                instance_config.print.layer_height_mm, stitch_tolerance, model_gap)?;
+            instance_mesh = saved_mesh;
+            layers
+        }
+        result => result?,
+    };
+    let (instance_layers, lattice_start) = if let Some(mut lattice_mesh) = lattice {
+        if support_lift > 0.0 {
+            translate_mesh_z(&mut lattice_mesh, support_lift);
+        }
+        let layer_height = instance_config.print.layer_height_mm;
+        let lattice_layers = geometry::slice_infill_contours(&lattice_mesh, layer_height, stitch_tolerance)?;
+        let layers = geometry::merge_layers(instance_layers, lattice_layers, layer_height)?;
+        let start = instance_mesh.triangles.len();
+        instance_mesh.triangles.extend(lattice_mesh.triangles);
+        (layers, Some(start))
+    } else {
+        (instance_layers, None)
+    };
     timings.lap("model analysis layers");
     Ok((
         PreparedModel {
             mesh: instance_mesh,
+            cavity_start,
+            lattice_start,
             layers: instance_layers,
             planar_origin,
         },
@@ -1812,7 +1972,7 @@ fn prepare_model_geometry(
 fn lifted_support_config(config: &SupportConfig, lift: f64) -> SupportConfig {
     let mut config = config.clone();
     if lift > 0.0 {
-        for point in &mut config.manual_points {
+        for point in config.manual_points.iter_mut().chain(config.automatic_points.iter_mut().flatten()) {
             point.contact_mm[2] += lift;
             if let Some(base_z) = point.base_z_mm.as_mut()
                 && *base_z > 1.0e-6
@@ -1834,12 +1994,17 @@ fn restore_unsupported_model(
     if generated.count == 0 && lift > 0.0 {
         // Auto lift is only part of the final placement when a route exists.
         translate_mesh_z(&mut model.mesh, -lift);
-        model.layers = geometry::slice_model_contours(
-            &model.mesh,
-            config.print.layer_height_mm,
-            contour_tolerance_mm(config),
-            gap,
-        )?;
+        let layer_height = config.print.layer_height_mm;
+        let tolerance = contour_tolerance_mm(config);
+        if let Some(start) = model.lattice_start {
+            let lattice = Mesh { triangles: model.mesh.triangles.split_off(start) };
+            let shell = geometry::slice_model_contours(&model.mesh, layer_height, tolerance, gap)?;
+            let infill = geometry::slice_infill_contours(&lattice, layer_height, tolerance)?;
+            model.layers = geometry::merge_layers(shell, infill, layer_height)?;
+            model.mesh.triangles.extend(lattice.triangles);
+        } else {
+            model.layers = geometry::slice_model_contours(&model.mesh, layer_height, tolerance, gap)?;
+        }
     }
     Ok(model)
 }
@@ -1877,16 +2042,214 @@ fn generate_uncached_supports(
     model: &PreparedModel,
     lift: f64,
 ) -> Result<support::GeneratedSupports> {
-    Ok(match workshop::original_scene_supports(instance, config, &model.mesh)? {
+    Ok(match workshop::restore_scene_supports(instance, config, &model.mesh)? {
         Some(generated) => generated,
-        None => generate_supports_with_layers(
+        None => support::generate_supports_cached(
             &model.mesh,
             &lifted_support_config(&config.supports, lift),
             config.machine.build_volume_mm,
             config.print.layer_height_mm,
             Some(&model.layers),
+            &mut support::SupportCache::for_geometry(model.cavity_start),
         )?,
     })
+}
+
+struct PreparedPart {
+    raft_plan: Option<support::RaftPlan>,
+    model: Mesh,
+    supports: Mesh,
+    layers: Vec<Vec<geometry::LayerSlice>>,
+    support_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CopyPlacement {
+    yaw_deg: f64,
+    sin: f64,
+    cos: f64,
+    translation: [f64; 2],
+}
+
+impl CopyPlacement {
+    fn between(source: &Transform, copy: &Transform, model: &Mesh) -> Result<Self> {
+        let from = source.translation_mm;
+        let to = copy.translation_mm;
+        let yaw_deg = (copy.rotation_deg[2] - source.rotation_deg[2]) % 360.0;
+        if !yaw_deg.is_finite()
+            || !to.iter().all(|value| value.is_finite())
+            || from[2] != to[2]
+            || source.scale != copy.scale
+            || source.rotation_deg[..2] != copy.rotation_deg[..2]
+        {
+            return Err(Error::InvalidModel(
+                "linked model shape or height differs from its source".into(),
+            ));
+        }
+        let (sin, cos) = yaw_deg.to_radians().sin_cos();
+        let mut placement = Self {
+            yaw_deg,
+            sin,
+            cos,
+            translation: [to[0] - from[0], to[1] - from[1]],
+        };
+        if yaw_deg != 0.0 {
+            // The Move fields specify the XY centre of the rotated bounds.
+            // Recenter the same mesh and apply that placement to its supports
+            // and contours, including for asymmetric models.
+            let (min, max) = model.bounds();
+            let mut rotated_min = [f64::INFINITY; 2];
+            let mut rotated_max = [f64::NEG_INFINITY; 2];
+            for point in model.triangles.iter().flat_map(|triangle| triangle.0) {
+                let [x, y] = placement.rotate(point.x, point.y);
+                rotated_min = [rotated_min[0].min(x), rotated_min[1].min(y)];
+                rotated_max = [rotated_max[0].max(x), rotated_max[1].max(y)];
+            }
+            placement.translation[0] += (min.x + max.x - rotated_min[0] - rotated_max[0]) * 0.5;
+            placement.translation[1] += (min.y + max.y - rotated_min[1] - rotated_max[1]) * 0.5;
+        }
+        Ok(placement)
+    }
+
+    fn rotate(self, x: f64, y: f64) -> [f64; 2] {
+        [self.cos * x - self.sin * y, self.sin * x + self.cos * y]
+    }
+
+    fn place(self, x: f64, y: f64) -> [f64; 2] {
+        let [x, y] = self.rotate(x, y);
+        [x + self.translation[0], y + self.translation[1]]
+    }
+
+    fn matrix(self) -> [f64; 16] {
+        let Self {
+            sin,
+            cos,
+            translation: [x, y],
+            ..
+        } = self;
+        [
+            cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, 0.0, 1.0,
+        ]
+    }
+}
+
+fn section_part(
+    model: PreparedModel,
+    mut supports: support::GeneratedSupports,
+    config: &SlicerConfig,
+    tolerance: f64,
+    gap: f64,
+) -> Result<PreparedPart> {
+    supports.fit_raft(config)?;
+    let height = config.print.layer_height_mm;
+    let mut layers = vec![model.layers];
+    if !supports.mesh.triangles.is_empty() {
+        let base_start = supports.mesh.triangles.len() - supports.base_triangle_count;
+        let base = Mesh {
+            triangles: supports.mesh.triangles.split_off(base_start),
+        };
+        if !supports.mesh.triangles.is_empty() {
+            layers.push(geometry::slice_support_mesh(
+                &supports.mesh,
+                height,
+                tolerance,
+                gap,
+                &supports.raft_holes,
+            )?);
+        }
+        if !base.triangles.is_empty() {
+            layers.push(geometry::slice_support_base_contours(
+                &base, height, tolerance,
+            )?);
+        }
+        for hole in &supports.raft_holes {
+            hole.append_walls(&mut supports.mesh.triangles);
+        }
+        supports.mesh.triangles.extend(base.triangles);
+    }
+    Ok(PreparedPart {
+        raft_plan: supports.raft_plan,
+        model: model.mesh,
+        supports: supports.mesh,
+        layers,
+        support_count: supports.count,
+    })
+}
+
+fn append_copy_placement(
+    config: &SlicerConfig,
+    gap: f64,
+    part: &PreparedPart,
+    placement: CopyPlacement,
+    model: &mut Mesh,
+    supports: &mut Mesh,
+    layers: &mut Vec<Vec<geometry::LayerSlice>>,
+) -> Result<()> {
+    let start = supports.triangles.len();
+    for (target, source) in [
+        (&mut model.triangles, &part.model.triangles),
+        (&mut supports.triangles, &part.supports.triangles),
+    ] {
+        for chunk in source.chunks(8192) {
+            live::check_cancelled()?;
+            target.extend(chunk.iter().copied().map(|mut triangle| {
+                for point in &mut triangle.0 {
+                    [point.x, point.y] = placement.place(point.x, point.y);
+                }
+                triangle
+            }));
+        }
+    }
+    let refit = part.raft_plan.as_ref().filter(|plan| {
+        plan.outside(&supports.triangles[start..], config.machine.build_volume_mm)
+    });
+    let streams = if refit.is_some() { &part.layers[..1] } else { &part.layers };
+    for stream in streams {
+        live::check_cancelled()?;
+        layers.push(
+            stream
+                .iter()
+                .map(|layer| {
+                    geometry::LayerSlice {
+                        index: layer.index,
+                        z: layer.z,
+                        contours: layer
+                            .contours
+                            .iter()
+                            .map(|contour| {
+                                contour
+                                    .iter()
+                                    .map(|point| {
+                                        let [x, y] = placement.place(point.x, point.y);
+                                        geometry::Vec2 { x, y }
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                        // Encode segments once after combining the entire plate.
+                        segments: Vec::new(),
+                        signed_twice_area: layer.signed_twice_area,
+                        bounds: layer.bounds,
+                    }
+                })
+                .collect(),
+        );
+    }
+    if let Some(plan) = refit {
+        let mut plan = plan.clone();
+        plan.transform(|x, y| placement.place(x, y));
+        let mut copy = Mesh { triangles: supports.triangles.split_off(start) };
+        let holes = plan.rebuild(&mut copy.triangles, config)?;
+        let tolerance = contour_tolerance_mm(config);
+        layers.push(geometry::slice_support_mesh(
+            &copy, config.print.layer_height_mm, tolerance, gap, &holes,
+        )?);
+        for hole in holes {
+            hole.append_walls(&mut copy.triangles);
+        }
+        supports.triangles.extend(copy.triangles);
+    }
+    Ok(())
 }
 
 fn prepare_project_using(
@@ -1945,7 +2308,12 @@ fn prepare_project_using(
         // inverse-scaled step. Scale the assembled plate (including support
         // tips and holes) exactly once into printer coordinates afterwards.
         effective_config.print.layer_height_mm /= scale[2];
-        for (size, factor) in effective_config.machine.build_volume_mm.iter_mut().zip(scale) {
+        for (size, factor) in effective_config
+            .machine
+            .build_volume_mm
+            .iter_mut()
+            .zip(scale)
+        {
             *size /= factor;
         }
     }
@@ -1956,32 +2324,103 @@ fn prepare_project_using(
     let mut supports = Mesh {
         triangles: Vec::new(),
     };
-    let mut support_bases = Vec::new();
-    let mut support_raft_holes = Vec::new();
+    let linked_sources = project
+        .objects
+        .iter()
+        .filter(|object| object.visible)
+        .filter_map(|object| object.copy_source)
+        .collect::<HashSet<_>>();
+    let mut copy_sources = HashMap::<usize, PreparedPart>::new();
+    let mut remaining = HashMap::<usize, usize>::new();
+    for &(index, instance) in &visible_models {
+        *remaining
+            .entry(instance.copy_source.unwrap_or(index))
+            .or_default() += 1;
+    }
     let mut support_count = 0;
     let stitch_tolerance = contour_tolerance_mm(&effective_config);
     let mut warnings = Vec::new();
+    let gap = effective_config
+        .machine
+        .pixel_size_um
+        .iter()
+        .copied()
+        .fold(0.0, f64::max)
+        / 1000.0
+        * 8.0;
+    let mut viewer_parts = Vec::with_capacity(visible_models.len());
     for (index, instance) in visible_models {
         live::check_cancelled()?;
-        let config = instance_config(&effective_config, instance)?;
-        let (model, mut generated) = prepare_model(index, instance, &config)?;
-        warnings.extend(
-            generated
-                .warnings
-                .iter()
-                .map(|warning| format!("Support warning: {warning}")),
-        );
-        support_count += generated.count;
-        model_mesh.triangles.extend(model.mesh.triangles);
-        model_layers.push(model.layers);
-        if generated.base_triangle_count > 0 {
-            let start = generated.mesh.triangles.len() - generated.base_triangle_count;
-            support_bases.push(Mesh {
-                triangles: generated.mesh.triangles.split_off(start),
-            });
+        let model_start = model_mesh.triangles.len();
+        let support_start = supports.triangles.len();
+        if let Some(source_index) = instance
+            .copy_source
+            .or_else(|| linked_sources.contains(&index).then_some(index))
+        {
+            let source = project
+                .objects
+                .get(source_index)
+                .filter(|source| {
+                    source.source_type == SceneObjectType::Model && source.copy_source.is_none()
+                })
+                .ok_or_else(|| Error::InvalidModel("invalid linked model source".into()))?;
+            let part = match copy_sources.entry(source_index) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let config = instance_config(&effective_config, source)?;
+                    let (model, supports) = prepare_model(source_index, source, &config)?;
+                    warnings.extend(
+                        supports
+                            .warnings
+                            .iter()
+                            .map(|warning| format!("Support warning: {warning}")),
+                    );
+                    entry.insert(section_part(
+                        model,
+                        supports,
+                        &config,
+                        stitch_tolerance,
+                        gap,
+                    )?)
+                }
+            };
+            support_count += part.support_count;
+            let placement =
+                CopyPlacement::between(&source.transform, &instance.transform, &part.model)?;
+            append_copy_placement(
+                &instance_config(&effective_config, source)?,
+                gap,
+                part,
+                placement,
+                &mut model_mesh,
+                &mut supports,
+                &mut model_layers,
+            )?;
+            let remaining = remaining.get_mut(&source_index).unwrap();
+            *remaining -= 1;
+            if *remaining == 0 {
+                copy_sources.remove(&source_index);
+            }
+        } else {
+            let config = instance_config(&effective_config, instance)?;
+            let (model, generated) = prepare_model(index, instance, &config)?;
+            warnings.extend(
+                generated
+                    .warnings
+                    .iter()
+                    .map(|warning| format!("Support warning: {warning}")),
+            );
+            support_count += generated.count;
+            let part = section_part(model, generated, &config, stitch_tolerance, gap)?;
+            model_mesh.triangles.extend(part.model.triangles);
+            supports.triangles.extend(part.supports.triangles);
+            model_layers.extend(part.layers);
         }
-        supports.triangles.extend(generated.mesh.triangles);
-        support_raft_holes.extend(generated.raft_holes);
+        viewer_parts.push([
+            index,
+            model_mesh.triangles.len() - model_start,
+            supports.triangles.len() - support_start,
+        ]);
     }
     let pcb_only = model_layers.is_empty();
     let artwork = if visible_artwork.is_empty() {
@@ -2002,6 +2441,7 @@ fn prepare_project_using(
             supports,
             layers: Vec::new(),
             support_count,
+            viewer_parts: Vec::new(),
             bounds: [0.0; 6],
             volume_mm3: 0.0,
             previews: None,
@@ -2013,13 +2453,12 @@ fn prepare_project_using(
             model_mesh,
             model_layers,
             supports,
-            support_bases,
-            support_raft_holes,
             support_count,
             &effective_config,
             stitch_tolerance,
         )?
     };
+    scene.viewer_parts = viewer_parts;
     if let Some(artwork) = artwork {
         warnings.extend(
             artwork
@@ -2154,8 +2593,9 @@ fn support_model_lift(
     if transform.translation_mm[2].abs() > 1.0e-9 {
         0.0
     } else {
-        (required_support_model_minimum_z(supports, layer_height_mm) - transformed_minimum_z)
-            .max(0.0)
+        let clearance = required_support_model_minimum_z(supports, layer_height_mm);
+        let default_lift = if supports.workshop.is_some() { 5.0 } else { 0.0 };
+        (clearance.max(default_lift) - transformed_minimum_z).max(0.0)
     }
 }
 
@@ -2197,9 +2637,7 @@ fn translate_mesh_z(mesh: &mut Mesh, delta_z: f64) {
 fn prepare_loaded_scene(
     model: Mesh,
     model_layers: Vec<Vec<geometry::LayerSlice>>,
-    mut supports: Mesh,
-    support_bases: Vec<Mesh>,
-    support_raft_holes: Vec<support::RaftHole>,
+    supports: Mesh,
     support_count: usize,
     config: &SlicerConfig,
     stitch_tolerance: f64,
@@ -2211,11 +2649,8 @@ fn prepare_loaded_scene(
         ));
     }
     let (mut minimum, mut maximum) = model.bounds();
-    for mesh in std::iter::once(&supports).chain(&support_bases) {
-        if mesh.triangles.is_empty() {
-            continue;
-        }
-        let (support_min, support_max) = mesh.bounds();
+    if !supports.triangles.is_empty() {
+        let (support_min, support_max) = supports.bounds();
         minimum = minimum.min(support_min);
         maximum = maximum.max(support_max);
     }
@@ -2224,21 +2659,6 @@ fn prepare_loaded_scene(
         maximum.y - minimum.y,
         maximum.z - minimum.z,
     ];
-    // Imported STL files produced by sculpting/export tools commonly contain
-    // tiny T-junction cracks spanning a handful of LCD pixels.  Keep healing
-    // deliberately local: eight pixels closes those export seams while a
-    // genuinely open shell still leaves odd contour nodes and is rejected.
-    // Eight physical LCD pixels on the coarser axis. The M7 Pro pixels are
-    // rectangular (16.8 x 24.8 um); using only the finer X pitch incorrectly
-    // rejected otherwise local exporter seams in Production 3MF files.
-    let coarser_pixel_mm = config
-        .machine
-        .pixel_size_um
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        / 1000.0;
-    let generic_gap = coarser_pixel_mm * 8.0;
     if size
         .iter()
         .zip(config.machine.build_volume_mm)
@@ -2269,38 +2689,12 @@ fn prepare_loaded_scene(
         )));
     }
     timings.lap("bounds and validation");
-    let support_layers = if supports.triangles.is_empty() {
-        Vec::new()
-    } else {
-        let support_layers = geometry::slice_support_mesh(
-            &supports,
-            config.print.layer_height_mm,
-            stitch_tolerance,
-            generic_gap,
-            &support_raft_holes,
-        )?;
-        for hole in support_raft_holes {
-            hole.append_walls(&mut supports.triangles);
-        }
-        timings.lap("support layers");
-        support_layers
-    };
-    let mut base_layers = Vec::new();
-    for base in support_bases {
-        base_layers.push(geometry::slice_support_base_contours(
-            &base,
-            config.print.layer_height_mm,
-            stitch_tolerance,
-        )?);
-        supports.triangles.extend(base.triangles);
+    let mut layers = geometry::combine_layers(model_layers, config.print.layer_height_mm)?;
+    // The highest vertex may lie below the last candidate slice midpoint.
+    // Keep interior gaps and the original Z indices, omit empty exposures at EOF.
+    while layers.len() > 1 && layers.last().is_some_and(|layer| layer.segments.is_empty()) {
+        layers.pop();
     }
-    let layers = geometry::combine_layers(
-        model_layers
-            .into_iter()
-            .chain(std::iter::once(support_layers))
-            .chain(base_layers),
-        config.print.layer_height_mm,
-    )?;
     timings.lap("layers and merge");
     let volume_mm3 = layers
         .iter()
@@ -2312,6 +2706,7 @@ fn prepare_loaded_scene(
         supports,
         layers,
         support_count,
+        viewer_parts: Vec::new(),
         bounds: [
             minimum.x, minimum.y, minimum.z, maximum.x, maximum.y, maximum.z,
         ],
@@ -2542,7 +2937,7 @@ fn validate_config(config: &SlicerConfig) -> Result<()> {
             "branch diameter must satisfy contact <= branch <= maximum trunk".into(),
         ));
     }
-    if supports.raft_edge_bevel_mm > supports.platform_thickness_mm {
+    if supports.workshop.is_none() && supports.raft_edge_bevel_mm > supports.platform_thickness_mm {
         return Err(Error::InvalidModel(
             "raft edge bevel must not exceed raft thickness".into(),
         ));
@@ -2648,6 +3043,71 @@ fn validate_config(config: &SlicerConfig) -> Result<()> {
 mod scene_tests {
     use super::*;
 
+    #[test]
+    fn linked_copies_section_a_hidden_source_once() {
+        let mut source = object(fixture("test.stl"), SceneObjectType::Model);
+        source.visible = false;
+        source.supports.enabled = false;
+        source.transform.translation_mm = [-35.0, 0.0, 0.0];
+        let copies = [(-30.0, 0.0), (30.0, 0.0), (0.0, 67.0)].map(|(x, yaw)| {
+            let mut copy = source.clone();
+            copy.copy_source = Some(0);
+            copy.input = PathBuf::new();
+            copy.visible = true;
+            copy.transform.translation_mm = [x, 0.0, 0.0];
+            copy.transform.rotation_deg[2] = yaw;
+            copy
+        });
+        let project = SceneProject {
+            config: SlicerConfig::default(),
+            objects: std::iter::once(source).chain(copies).collect(),
+        };
+        let mut prepared = Vec::new();
+        let mut reference = None;
+        let linked = prepare_project_using(&project, None, |index, source, config| {
+            prepared.push(index);
+            let (model, supports) = prepare_uncached_model(source, config)?;
+            reference = Some(model.clone());
+            Ok((model, supports))
+        })
+        .unwrap();
+        assert_eq!(prepared, [0]);
+        let reference = reference.unwrap();
+        let (source_min, source_max) = reference.mesh.bounds();
+        assert_eq!(
+            linked.model.triangles.len(),
+            reference.mesh.triangles.len() * 3
+        );
+        for (instance, pose) in linked
+            .model
+            .triangles
+            .chunks_exact(reference.mesh.triangles.len())
+            .zip(&project.objects[1..])
+        {
+            let bounds = Mesh {
+                triangles: instance.to_vec(),
+            }
+            .bounds();
+            let dx = pose.transform.translation_mm[0] - project.objects[0].transform.translation_mm[0];
+            assert!(
+                ((bounds.0.x + bounds.1.x - source_min.x - source_max.x) * 0.5 - dx).abs() < 1e-9
+            );
+            assert!(((bounds.0.y + bounds.1.y - source_min.y - source_max.y) * 0.5).abs() < 1e-9);
+            let (sin, cos) = pose.transform.rotation_deg[2].to_radians().sin_cos();
+            for (actual, original) in instance.iter().zip(&reference.mesh.triangles) {
+                for (actual, original) in actual.0.iter().zip(original.0) {
+                    assert!((actual.z - original.z).abs() < 1.0e-9);
+                }
+                let actual_edge = actual.0[1] - actual.0[0];
+                let original_edge = original.0[1] - original.0[0];
+                assert!((actual_edge.x - (cos * original_edge.x - sin * original_edge.y)).abs() < 1e-9);
+                assert!((actual_edge.y - (sin * original_edge.x + cos * original_edge.y)).abs() < 1e-9);
+            }
+        }
+        assert!((linked.layers[0].area() - 3.0 * reference.layers[0].area()).abs() < 1.0e-7);
+        assert_eq!(linked.layers.len(), reference.layers.len());
+    }
+
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("test")
@@ -2658,9 +3118,12 @@ mod scene_tests {
         SceneObjectConfig {
             input: path,
             workshop_node: None,
+            cavity_start: None,
+            lattice_start: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
             support_source_xy_mm: None,
+            copy_source: None,
             source_type,
             visible: true,
             transform: Transform::default(),
@@ -2705,8 +3168,54 @@ mod scene_tests {
             ..Default::default()
         };
         let scene = prepare_scene(&fixture("BOSCH_12V_BATTERY_CHRG_5.3mf"), &config).unwrap();
-        assert_eq!(scene.layers.len(), 1372);
+        // Layer 1383 would expose an empty cross-section above the last face.
+        assert_eq!(scene.layers.len(), 1382);
+        assert!(scene.layers.last().unwrap().area() > 0.0);
         assert!(scene.support_count > 0);
+    }
+
+    #[test]
+    #[ignore = "requires test/test_first_print.pwscene"]
+    fn linked_button_refits_raft_without_moving_the_supports() {
+        use super::mesh::Triangle;
+        let mut project = workshop::import_scene(fixture("test_first_print.pwscene")).unwrap().project;
+        let source = project.objects[4].clone();
+        let mut copy = project.objects[8].clone();
+        copy.copy_source = Some(0);
+        let delta = copy.transform.translation_mm[1] - source.transform.translation_mm[1];
+        project.objects = vec![source, copy];
+        let scene = prepare_project(&project).unwrap();
+        let half_depth = scene.config.machine.build_volume_mm[1] * 0.5;
+        let n = scene.viewer_parts[0][2];
+        let (original, placed) = scene.supports.triangles.split_at(n);
+        let max_y = |mesh: &[Triangle]| mesh.iter().flat_map(|t| t.0)
+            .map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_y(original) + delta > half_depth);
+        assert!((max_y(placed) - half_depth).abs() < 1e-6);
+        let shafts = |mesh: &[Triangle]| mesh.iter().flat_map(|t| t.0)
+            .filter(|p| p.z > 1.).map(|p| p.y).collect::<Vec<_>>();
+        let (a, b) = (shafts(original), shafts(placed));
+        assert!(!a.is_empty());
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(y, moved)| (y + delta - moved).abs() < 1e-6));
+    }
+
+    #[test]
+    #[ignore = "requires test/test_first_print.pwscene"]
+    fn imported_bottom_retains_perforations_in_sliced_geometry() {
+        let scene = workshop::import_scene(fixture("test_first_print.pwscene")).unwrap();
+        let index = scene.names.iter().position(|name| name == "Bottom.STEP").unwrap();
+        let mut project = scene.project;
+        project.objects = vec![project.objects.swap_remove(index)];
+        let prepared = prepare_project(&project).unwrap();
+        assert_eq!(prepared.viewer_parts, [[0, prepared.model.triangles.len(), prepared.supports.triangles.len()]]);
+        for layer in &prepared.layers[..2] {
+            let negative = layer.contours.iter().filter(|c| {
+                c.iter().zip(c.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - a.y * b.x)
+                    .sum::<f64>() < 0.0
+            }).count();
+            assert!(negative > 0, "missing perforations at {}", layer.z);
+        }
     }
 
     #[test]
@@ -2729,7 +3238,7 @@ mod scene_tests {
     fn zero_z_selects_auto_lift_but_positive_z_is_fixed() {
         let supports = SupportConfig::medium();
         let automatic = Transform::default();
-        let expected = required_support_model_minimum_z(&supports, 0.05);
+        let expected = required_support_model_minimum_z(&supports, 0.05).max(5.0);
         assert!((support_model_lift(&supports, 0.05, &automatic, 0.0) - expected).abs() < 1.0e-9);
 
         let explicit = Transform {
@@ -2772,13 +3281,15 @@ mod scene_tests {
     }
 
     #[test]
-    fn screenshot_and_working_scene_overrides_are_preserved_in_presets() {
+    fn builtin_presets_use_verified_print_dimensions() {
         let medium = SupportConfig::named_preset("medium")
             .unwrap()
             .workshop
             .unwrap();
         assert_eq!(medium.critical_angle_deg, 45.0);
         assert_eq!(medium.trunk_bottom_width_mm, 2.2);
+        assert_eq!(medium.trunk_top_width_mm, 1.5);
+        assert_eq!(medium.border_anchor_distance_mm, 2.0);
         assert_eq!(medium.min_contact_width_mm, 0.2);
         assert_eq!(medium.base_plate_height_mm, 0.5);
         assert_eq!(medium.base_plate_type, WorkshopBasePlateType::ConvexHull);
@@ -2895,6 +3406,13 @@ mod scene_tests {
         assert_eq!(slice_report.layer_count, viewer_report.layer_count);
         assert!(slice_report.output_bytes > 0);
         assert!(viewer_report.output_bytes > 0);
+        let bytes = std::fs::read(&viewer).unwrap();
+        let trailer = &bytes[bytes.len() - 24..];
+        assert_eq!(&trailer[..8], b"ACVPART1");
+        let fields: Vec<_> = trailer[8..].chunks_exact(4)
+            .map(|n| u32::from_le_bytes(n.try_into().unwrap())).collect();
+        assert_eq!(fields, [1, 0, viewer_report.model_triangle_count as u32,
+                            viewer_report.support_triangle_count as u32]);
         std::fs::remove_file(output).unwrap();
         std::fs::remove_file(viewer).unwrap();
     }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
-use super::{mesh::Vec3, workshop::ReferenceMesh};
+use super::{mesh::{Triangle, Vec3}, workshop::{ReferenceMesh, indexed_triangles}};
 
 const SHARP_EDGE_COS: f64 = 0.766_044_443_119; // 40 degrees
 const FACE_ROTATION_COS: f64 = 0.994_521_895_368; // 6 degrees
@@ -370,6 +370,18 @@ pub(super) fn simplify(
 /// Average corner normals only along manifold edges having a smooth angle.
 /// A sharp rim has independent normal fans on its two sides.
 pub(super) fn corner_normals(mesh: &ReferenceMesh) -> Vec<[Vec3; 3]> {
+    indexed_corner_normals(&mesh.vertices, &mesh.faces)
+}
+
+pub(super) fn triangle_corner_normals(triangles: &[Triangle]) -> Vec<[Vec3; 3]> {
+    let (vertices, faces) = indexed_triangles(triangles);
+    indexed_corner_normals(&vertices, &faces)
+}
+
+fn indexed_corner_normals(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+) -> Vec<[Vec3; 3]> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
             parents[i] = parents[parents[i]];
@@ -377,26 +389,23 @@ pub(super) fn corner_normals(mesh: &ReferenceMesh) -> Vec<[Vec3; 3]> {
         }
         i
     }
-    let points: Vec<_> = mesh.vertices.iter().copied().map(point).collect();
-    let normals: Vec<_> = mesh
-        .faces
-        .iter()
-        .map(|&face| unit(face_normal(&points, face)))
-        .collect();
-    let mut parents: Vec<_> = (0..mesh.faces.len() * 3).collect();
+    let points: Vec<_> = vertices.iter().copied().map(point).collect();
+    let normals: Vec<_> = faces.iter().map(|&face| unit(face_normal(&points, face))).collect();
+    let mut parents: Vec<_> = (0..faces.len() * 3).collect();
     let corner =
-        |f: u32, v| f as usize * 3 + mesh.faces[f as usize].iter().position(|&i| i == v).unwrap();
-    for (edge, faces) in edge_incidence(&mesh.faces) {
-        if let Some(second) = faces.smooth_neighbour(&normals) {
+        |f: u32, v| f as usize * 3 + faces[f as usize].iter().position(|&i| i == v).unwrap();
+    let edges = edge_incidence(faces);
+    for (&edge, incidence) in &edges {
+        if let Some(second) = incidence.smooth_neighbour(&normals) {
             for v in edge {
-                let i = root(&mut parents, corner(faces.first, v));
+                let i = root(&mut parents, corner(incidence.first, v));
                 let j = root(&mut parents, corner(second, v));
                 parents[i.max(j)] = i.min(j);
             }
         }
     }
     let mut totals = vec![Vec3::default(); parents.len()];
-    for (i, face) in mesh.faces.iter().enumerate() {
+    for (i, face) in faces.iter().enumerate() {
         let vertices = face.map(|v| points[v as usize]);
         let normal = normals[i];
         for j in 0..3 {

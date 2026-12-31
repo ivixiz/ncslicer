@@ -26,7 +26,9 @@ struct PunchSettings {
 
 enum class GeometryEditResult { Changed, NoCavity, Cancelled, Failed };
 
-GeometryEditResult editWorkshopGeometry(QWidget *parent, SceneObject &object,
-                                        const HollowSettings &hollow,
-                                        const PunchSettings *punch, SceneObject &plug,
-                                        QString &error);
+bool extractModelPart(SceneObject &object, const QVector<qsizetype> &faces,
+                      const std::shared_ptr<QTemporaryDir> &directory, qsizetype number, QString &error);
+
+GeometryEditResult editGeometry(QWidget *parent, const QString &executable, SceneObject &object,
+                                const HollowSettings &hollow, const PunchSettings *punch,
+                                SceneObject &plug, QString &error);

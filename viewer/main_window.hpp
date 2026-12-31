@@ -37,8 +37,10 @@ class QSpinBox;
 class QTabWidget;
 class QTemporaryDir;
 class QTimer;
+class QActionGroup;
 class PrintView;
 class LiveSlicer;
+struct PunchSettings;
 class SupportPreview;
 
 class MainWindow final : public QMainWindow {
@@ -49,6 +51,7 @@ public:
     std::size_t importedObjectCount() const noexcept { return m_objects.size(); }
     std::size_t importedSourceCount() const noexcept { return m_imported_sources; }
     bool runHistorySmokeTest(QString &error);
+    bool runLinearPatternSmokeTest(QString &error);
     bool runNavigationSmokeTest(QString &error);
     bool runSupportPreviewSmokeTest(QString &error);
     bool runPwszWorkflowSmokeTest(QString &error);
@@ -66,6 +69,7 @@ private:
     struct NamedSupportPreset {
         QString name;
         SupportSettings settings;
+        QJsonObject archived_profile{};
     };
     std::vector<NamedSupportPreset> m_builtin_support_presets;
 
@@ -78,13 +82,29 @@ private:
         QJsonObject print;
     };
 
+    struct ManualSupportEdit {
+        SceneObject *model;
+        EditorSnapshot before;
+        bool was_slice_overlay;
+        QSet<quint64> changed_objects;
+        int moving_anchor = -1;
+        QJsonObject controls;
+        std::vector<ManualSupport> automatic_rows;
+    };
+
     void buildInterface();
     QWidget *buildCentre();
     QWidget *buildLayersPanel();
     QWidget *buildTransformPanel();
+    SceneObject *patternSource() const;
+    void loadPatternControls();
+    void applyLinearPattern(const QWidget *changed);
+    QJsonObject linearPatternsJson() const;
+    void restoreLinearPatterns(const QJsonObject &patterns, std::size_t first);
     QWidget *buildHollowPanel(QWidget *parent);
     void updateHollowPanel();
     void applyHollow();
+    PunchSettings punchSettings() const;
     void punchAt(int index, const QVector3D &contact, const QVector3D &normal);
     QWidget *buildSupportPanel();
     QWidget *buildPcbPanel();
@@ -101,14 +121,28 @@ private:
     void importDialog();
     void importPaths(const QStringList &paths);
     bool importPath(const QString &path);
+    bool importSeparateParts(const SceneObject &source, const ImportParts &parts);
     bool importWorkshopScene(const QString &path);
     void saveProject(bool choose_path);
     bool writeWorkshopProject(const QString &output, QString &error);
     void deleteSelection(bool clipboard_cut = false);
     void copySelectedObjects(bool cut);
     void pasteObjects(const QPointF &position);
+    SceneObject *linkedSource(SceneObject &object) const;
+    std::vector<SceneObject *> selectedEditRepresentatives(bool visible_only = false);
+    std::vector<SceneObject *> selectedModelEditTargets();
+    bool moveModelXY(SceneObject &object, const QVector2D &delta);
+    float boundedZOffset(const SceneObject &object, float requested) const;
+    void setLocalModelYaw(SceneObject &object, float yaw);
+    void syncLinkedCopy(SceneObject &copy, const SceneObject &source,
+                        std::optional<QVector2D> source_origin_delta = std::nullopt);
+    void syncLinkedCopies(const SceneObject &source,
+                          std::optional<QVector2D> source_origin_delta = std::nullopt);
+    bool breakCopyLink(SceneObject &object);
+    void promoteLinkedCopy(SceneObject &source, bool deleting);
+    QString partListName(const SceneObject &object) const;
     QStringList pcbSources() const;
-    void autoLayout();
+    void autoLayout(const QString &title);
     void selectionFromList();
     void showPartsMenu(const QPoint &position);
     void renameSelectedPart();
@@ -126,11 +160,14 @@ private:
     void loadTransformControls();
     void loadSupportControls();
     void loadPcbControls();
-    void applyTransformLive(const QWidget *changed = nullptr);
+    void applyTransformLive(const QWidget *changed);
     void applyZOffsetLive();
     bool constrainModelZ(SceneObject &object);
     bool constrainPlateZ(bool record_history = false);
     void applySupportsLive();
+    SupportSettings supportSettingsFromControls(SupportSettings support) const;
+    void loadManualSupportControls();
+    void applyManualSupportProfile(const SupportSettings &support, bool replace);
     void applyPcbLive();
     void centreSelection();
     void snapArtworkSelection();
@@ -141,23 +178,40 @@ private:
     bool importSupportScript(const QString &path, QString &error);
     void deleteCurrentSupportPreset();
     void applySupportSettingsToControls(const SupportSettings &support);
+    void resetSupportControlLimits();
     void enforceSupportConstraints(QWidget *changed = nullptr);
     void updateSupportControlVisibility();
-    double automaticSupportLift(const SceneObject &object) const;
+    double automaticSupportLift(const SceneObject &object, bool preview = false) const;
     void updateAutomaticSupportLift(SceneObject &object);
-    void scheduleLive();
+    void scheduleLive(const QSet<quint64> &requested = {});
     void syncSupportPreview();
     int supportPresetIndexFor(const SupportSettings &support) const;
-    void addManualSupport();
     void removeManualSupport();
     void refreshManualSupports();
+    void updateSelectionOrder(quint64 latest = 0);
+    SceneObject *manualSupportTarget() const;
+    void startManualSupportEdit();
+    void finishManualSupportEdit(bool apply);
+    void setupManualSupportEditor(bool active);
+    void beginManualSupportChange();
+    double manualSupportPreviewLift(const SceneObject &model) const;
+    void updateManualSupportDraft(int anchor = -1);
+    void editManualSupportAt(int anchor, const std::optional<SupportSurfaceHit> &hit,
+                             Qt::KeyboardModifiers modifiers);
+    void selectManualSupports(const std::vector<int> &anchors);
+    void deleteManualSupports(std::vector<int> anchors);
+    int storeManualSupport(const SupportSurfaceHit &hit, std::optional<double> base_z, int anchor = -1);
+    const ManualSupport &supportEditorPoint(int row) const;
+    std::vector<ManualSupport> &pinAutomaticSupportPoints();
+    int makeManualSupportEditable(int row);
+    void updateManualSupportMarkers();
     void gizmoTransform(int mode, const QVector3D &direction, float amount, const QVector3D &pivot);
     void updateGizmoScaleLimits();
     void transformVisual(SceneObject &object, int mode, const QVector3D &delta,
                          const std::optional<QVector3D> &pivot = std::nullopt);
     void rebuildArtworkPreviews(bool registered_layers_only = false);
     void updateArtworkPreviews(bool registered_layers_only);
-    bool rebuildObject(SceneObject &object, bool show_error = true);
+    bool rebuildObject(SceneObject &object, bool show_error = true, ImportParts *parts = nullptr);
 
     void updateLayerControls();
     void updateLayerLabel(int layer);
@@ -199,7 +253,7 @@ private:
                           const QByteArray &standard_input = {});
     QString rustCli() const;
     QByteArray projectJson(const SceneObject *isolated = nullptr,
-                           bool expose_isolated_drill = false, bool include_hidden = false) const;
+                           bool expose_isolated_drill = false) const;
     QString makeTemporaryPath(const QString &suffix) const;
     bool writeTemporaryProject(QString &path, QString &error,
                                const SceneObject *isolated = nullptr,
@@ -230,12 +284,27 @@ private:
     QSlider *m_support_opacity = nullptr;
     QSlider *m_model_opacity = nullptr;
     QDockWidget *m_layer_dock = nullptr;
+    QPushButton *m_break_copy_link = nullptr;
     QPlainTextEdit *m_log = nullptr;
 
     QDoubleSpinBox *m_move[3]{};
     QDoubleSpinBox *m_rotate[3]{};
     QDoubleSpinBox *m_scale[3]{};
+    QSpinBox *m_pattern_count_x = nullptr;
+    QSpinBox *m_pattern_count_y = nullptr;
+    QLabel *m_pattern_total = nullptr;
+    QDoubleSpinBox *m_pattern_direction = nullptr;
+    QDoubleSpinBox *m_pattern_offset_x = nullptr;
+    QDoubleSpinBox *m_pattern_offset_y = nullptr;
+    QDoubleSpinBox *m_pattern_angle = nullptr;
     QWidget *m_hollow_panel = nullptr;
+    QDoubleSpinBox *m_layout_spacing = nullptr;
+    QDoubleSpinBox *m_layout_margin = nullptr;
+    QSpinBox *m_layout_rotation_step = nullptr;
+    QComboBox *m_layout_order = nullptr;
+    QComboBox *m_layout_start_position = nullptr;
+    QPushButton *m_layout_platform = nullptr;
+    QPushButton *m_layout_all = nullptr;
     QDoubleSpinBox *m_hollow_thickness = nullptr;
     QDoubleSpinBox *m_hollow_accuracy = nullptr;
     QComboBox *m_hollow_filter = nullptr;
@@ -312,6 +381,7 @@ private:
     QCheckBox *m_support_adaptive_diameter = nullptr;
     QCheckBox *m_support_center_balance = nullptr;
     QCheckBox *m_support_detect_thin = nullptr;
+    QCheckBox *m_ws_only_ground = nullptr;
     QCheckBox *m_support_detect_suction = nullptr;
     QCheckBox *m_support_detect_bridges = nullptr;
     QDoubleSpinBox *m_support_min_feature = nullptr;
@@ -357,6 +427,19 @@ private:
     QDoubleSpinBox *m_ws_min_line_length = nullptr;
     QDoubleSpinBox *m_ws_min_lowest_surface = nullptr;
     QListWidget *m_manual_supports = nullptr;
+    QWidget *m_manual_support_list = nullptr;
+    QPushButton *m_manual_edit_button = nullptr;
+    QWidget *m_manual_edit_finish = nullptr;
+    QWidget *m_manual_edit_tools = nullptr;
+    QWidget *m_auto_support_actions = nullptr;
+    QCheckBox *m_continuous_support_update = nullptr;
+    QSet<quint64> m_explicit_support_updates;
+    QTabWidget *m_support_parameter_tabs = nullptr;
+    QSpinBox *m_manual_anchor_size = nullptr;
+    QLabel *m_simplified_support_heading = nullptr;
+    QActionGroup *m_gizmo_actions = nullptr;
+    std::optional<ManualSupportEdit> m_manual_edit;
+    std::vector<quint64> m_selection_order;
     QFormLayout *m_support_form = nullptr;
     std::vector<QFormLayout *> m_support_forms;
     std::vector<QWidget *> m_support_preview_controls;

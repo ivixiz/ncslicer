@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QString>
+#include <QJsonObject>
 #include <QMatrix4x4>
+#include <QPoint>
 #include <QVector>
 #include <QVector2D>
 #include <QVector3D>
@@ -36,7 +38,14 @@ struct PrintEstimates {
     std::optional<double> resin_ml;
 };
 
+struct PreparedPartRange {
+    int index;
+    int model_vertices;
+    int support_vertices;
+};
+
 struct SceneData {
+    std::vector<PreparedPartRange> prepared_parts;
     std::vector<std::pair<quint64, double>> prepared_model_lifts;
     QVector<float> model_vertices;
     QVector<float> model_preview_vertices;
@@ -55,6 +64,13 @@ struct SceneData {
 struct ManualSupport {
     QVector3D contact;
     std::optional<double> base_z;
+    QJsonObject profile;
+    std::optional<QVector3D> surface_normal;
+};
+
+struct SupportSurfaceHit {
+    QVector3D contact;
+    QVector3D outward_normal;
 };
 
 // One-to-one mirror of Photon Workshop 4.1.8's five support pages.  Do not
@@ -62,12 +78,14 @@ struct ManualSupport {
 struct WorkshopSupportSettings {
     double critical_angle = 45.0;
     double anchor_distance = 3.0;
-    double border_anchor_distance = 2.5; // retained although hidden by 4.1.8 QML
+    double border_anchor_distance = 2.0; // retained although hidden by Workshop QML
     double border_offset = 0.5;
     bool reinforce_lowest_points = true;
+    bool reinforce_lowest_lines = true;
     double lowest_anchor_distance = 2.0;
     double reinforce_radius = 2.3;
     bool support_inside_hollowed = true;
+    bool only_ground_supports = false;
     bool reinforce_horizontal_surfaces = true; // hidden by 4.1.8 QML
     double horizontal_surface_anchor_distance = 3.0;
     double lowest_point_search_horizontal_error = 0.1f;
@@ -101,7 +119,7 @@ struct WorkshopSupportSettings {
     double branch_top_width = 1.2;
     double branch_bottom_width = 1.5;
     double trunk_top_width = 1.5;
-    double trunk_bottom_width = 2.2;
+    double trunk_bottom_width = 1.5;
     double branch_min_angle = 45.0;
     double branch_max_start_height = 10.0;
     bool cross_connection_enabled = true;
@@ -124,7 +142,7 @@ struct WorkshopSupportSettings {
     double min_spacing_from_model = 0.5;
     double max_offset_from_contact = 15.0;
     double auto_reduction_scale = 0.5;
-    double min_contact_width = 0.2;
+    double min_contact_width = 0.1;
     double thin_wall_distance_scale = 0.5;
     double thin_wall_min_distance = 0.1;
     double self_support_offset = 1.0;
@@ -209,6 +227,7 @@ struct SupportSettings {
     // formula as the Rust scene builder. It is not a support preset field.
     double layer_height = 0.05;
     std::vector<ManualSupport> manual;
+    std::optional<std::vector<ManualSupport>> automatic_contacts;
 };
 
 enum class SceneObjectType { Model, Gerber, Drill, Svg, ViewerScene, PrintJob };
@@ -242,8 +261,20 @@ struct PcbSettings {
     double simplify = 0.012;
 };
 
+struct LinearPattern {
+    static constexpr int max_instances = 10000;
+    double direction = 0.0;
+    double offset_x = 0.0;
+    double offset_y = 0.0;
+    double angle = 0.0;
+};
+
 struct SceneObject {
     quint64 id = 0;
+    quint64 copy_source_id = 0;
+    float copy_yaw_offset = 0.0f;
+    std::optional<LinearPattern> pattern; // Settings belong to the source.
+    QPoint pattern_cell; // (0,0) for the source and for unrelated copies.
     SceneObjectType type = SceneObjectType::Model;
     QString path;
     // Keep imported mesh references stable when Save replaces their archive.
@@ -284,6 +315,7 @@ struct SceneObject {
     qint64 visual_source_modified = 0;
     // Transient production geometry; never serialized as a printable job.
     QVector<float> live_supports;
+    std::vector<ManualSupport> live_automatic_contacts;
     quint64 support_settings_revision = 0;
     std::optional<LiveShapeKey> live_key;
     QVector2D live_requested_xy;
@@ -309,6 +341,7 @@ struct SceneObject {
     QMatrix4x4 liveSupportTransform() const {
         return supportPlacementTransform(live_support_origin, live_support_rotation_z);
     }
+    QMatrix4x4 placementFrom(const SceneObject &other) const;
     QMatrix4x4 manualSupportTransform() const;
 
     QMatrix4x4 modelDisplayTransform() const {
@@ -342,6 +375,8 @@ bool supportedGerber(const QString &path);
 bool supportedDrill(const QString &path);
 bool supportedSvg(const QString &path);
 bool supportedArtwork(const QString &path);
-bool loadScene(const QString &path, SceneData &scene, QString &error);
+// Each entry lists the original triangle indices of one independent part.
+using ImportParts = QVector<QVector<qsizetype>>;
+bool loadScene(const QString &path, SceneData &scene, QString &error, ImportParts *parts = nullptr);
 QString number(double value);
 QString triplet(const QVector3D &value);

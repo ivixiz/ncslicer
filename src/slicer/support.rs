@@ -1,15 +1,16 @@
+mod projection;
+mod sampling;
+
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
 };
 
 use crate::{Error, Result};
-#[cfg(test)]
-use std::collections::HashSet;
 
 use super::{
     ReinforcementPattern, SupportBaseType, SupportConfig, SupportDistribution, SupportPoint,
-    SupportShape, SupportStructure, SupportTipShape, WorkshopBasePlateType,
+    SupportShape, SupportStructure, SupportTipShape, WorkshopBasePlateType, WorkshopSupportConfig,
     geometry::{LayerSlice, Vec2},
     mesh::{Mesh, Triangle, Vec3},
 };
@@ -22,6 +23,19 @@ fn foundation_top(config: &SupportConfig) -> f64 {
     match config.base_type {
         SupportBaseType::IndividualFeet => 0.0,
         SupportBaseType::Raft => config.platform_thickness_mm,
+    }
+}
+
+const SUPPORT_JOIN_OVERLAP_MM: f64 = 0.02;
+const WORKSHOP_SMALL_PILLAR_OVERLAP_MM: f64 = 0.01;
+
+fn raft_foot_bottom(z: f64, config: &SupportConfig) -> f64 {
+    let top = foundation_top(config);
+    if config.base_type == SupportBaseType::Raft && (z - top).abs() <= 1.0e-6 {
+        // Keep the closed foot cap behind the visible raft surface.
+        z - SUPPORT_JOIN_OVERLAP_MM.min(top * 0.25)
+    } else {
+        z
     }
 }
 
@@ -86,7 +100,13 @@ fn preview_model_connection(config: &SupportConfig) -> Option<serde_json::Value>
         contact,
         surface_normal: downward_normal(),
         base_z: base,
+        fixed_base_z: false,
+        manual_root: None,
+        manual_joint: None,
+        adjusted_shoulder: None,
+        ground_tip_clear: true,
         automatic: true,
+        kind: ContactKind::Regular,
         mandatory: false,
         risk: 1.0,
     };
@@ -98,6 +118,7 @@ fn preview_model_connection(config: &SupportConfig) -> Option<serde_json::Value>
         &CollisionIndex::new(&model),
         base - 1.0,
         &mut SupportObstacles::default(),
+        workshop.min_spacing_from_model_mm,
     );
     let transition = (base + workshop.bottom_length_mm + 0.7).min(height);
     let bounds = preview_bounds(
@@ -179,7 +200,13 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
             contact,
             surface_normal,
             base_z: foundation_top(&config),
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
             automatic: true,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 1.0,
         })
@@ -195,6 +222,7 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
             [200.0, 200.0, 1000.0],
             0.05,
             &mut columns,
+            &mut Vec::new(),
         );
     } else {
         let (c, surface_normal) = selected[0];
@@ -438,11 +466,166 @@ pub(super) fn preview(config: &SupportConfig) -> serde_json::Value {
 #[derive(Debug, Clone)]
 pub(crate) struct GeneratedSupports {
     pub mesh: Mesh,
+    pub automatic_points: Vec<SupportPoint>,
     /// Number of trailing triangles belonging to the Workshop base plate.
     pub base_triangle_count: usize,
     pub raft_holes: Vec<RaftHole>,
+    pub(super) raft_plan: Option<RaftPlan>,
     pub count: usize,
     pub warnings: Vec<String>,
+}
+
+pub(super) fn render_saved_trees(
+    model: &Mesh,
+    group: &super::workshop::TreeGroup,
+    settings: &SupportConfig,
+    build_volume_mm: [f64; 3],
+    point: impl Fn([f64; 3]) -> Vec3,
+    contacts: Vec<SupportPoint>,
+) -> Result<GeneratedSupports> {
+    let config = settings.with_workshop_parameters();
+    let workshop = config.workshop.as_ref().expect("saved trees have a Workshop profile");
+    let sides = section_sides(&config);
+    let mut output = Vec::new();
+    let mut columns = Vec::new();
+    for (_, tree) in group.tree_map.iter().filter(|(_, tree)| tree.is_valid) {
+        super::live::check_cancelled()?;
+        let nodes: HashMap<_, _> = tree.node_map.iter().map(|(id, node)| (*id, node)).collect();
+        let scale = tree.extra.get("wholeScale").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.05, 5.0);
+        let child_type = tree.extra.get("treeChildAttr").and_then(|v| v.as_i64());
+        let small = tree.extra.get("isSmallPillar").and_then(|v| v.as_bool()).unwrap_or(false)
+            || (child_type == Some(4) && tree.extra.get("treeAttribute").and_then(|v| v.as_i64()) == Some(1));
+        let model_root = !tree.is_ground_tree;
+        let reduction = tree
+            .extra
+            .get("retrogradeScale")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(if model_root {
+                workshop.auto_reduction_scale
+            } else {
+                1.0
+            })
+            .clamp(0.01, 1.0);
+        // A reduced border tree uses the raw contact diameter. When merged,
+        // its upper contact follows the minimum width of the normal branch.
+        let reduced_border = reduction < 1.0 && child_type == Some(3);
+        // An adaptive link can also be attached to a ground tree. Its
+        // contact must still meet the profile minimum after all reductions.
+        let adaptive = tree.extra.get("isAdaptivePara").and_then(|v| v.as_bool()).unwrap_or(false);
+        let use_minimum = adaptive || (reduced_border && tree.is_merge_from)
+            || (!reduced_border && model_root);
+        // smallPillarWidth is the final diameter. wholeScale is already
+        // reflected in the archived reduction for these short links.
+        let radius = |width| {
+            if small { workshop.small_pillar_width_mm * 0.5 } else { width * reduction * scale * 0.5 }
+        };
+        let trunk_bottom = radius(workshop.trunk_bottom_width_mm);
+        let trunk_top = radius(workshop.trunk_top_width_mm);
+        let branch_top = radius(workshop.branch_top_width_mm);
+        let branch_bottom = radius(workshop.branch_bottom_width_mm);
+        let min_z = foundation_top(&config);
+        for edge in &tree.connects {
+            let (Some(a), Some(b)) = (nodes.get(&edge.parent), nodes.get(&edge.child)) else { continue };
+            let (start, end) = (point(a.point), point(b.point));
+            match (a.attribute, b.attribute) {
+                (5, 4) if tree.is_ground_tree && !tree.is_merge_from => {
+                    // 5 -> 4 traverses the entire raft. In a perforation,
+                    // the visible root wins over the negative hole winding.
+                    if let Some(top) = tree.connects.iter().find(|e| e.parent == edge.child)
+                        .and_then(|e| nodes.get(&e.child)).filter(|n| n.attribute == 3)
+                    {
+                        append_workshop_ground(&mut output, end, point(top.point),
+                                               trunk_bottom, trunk_top, workshop, sides);
+                    } else {
+                        append_workshop_foot(&mut output, end, trunk_bottom, workshop, sides);
+                    }
+                    columns.push(SupportColumn { center: end, bottom_z: min_z, top_z: end.z });
+                }
+                (5, 4) if !tree.is_ground_tree && !tree.is_merge_from => {
+                    let link = WorkshopBottomLink::new(
+                        workshop, start, end, trunk_bottom, scale * reduction, small, use_minimum,
+                    );
+                    link.append(&mut output, sides);
+                    if tree.connects.iter().any(|e| e.parent == edge.child && nodes.contains_key(&e.child)) {
+                        append_workshop_joint(&mut output, end, trunk_bottom);
+                    }
+                }
+                (4, 3) if tree.is_ground_tree && tree.connects.iter().any(|e|
+                    e.child == edge.parent && nodes.get(&e.parent).is_some_and(|n| n.attribute == 5)
+                ) => {} // already lofted together with the foot
+                (4, 3) if !tree.is_merge_from => {
+                    let start = if tree.is_ground_tree {
+                        Vec3 { z: start.z.max(0.0), ..start }
+                    } else { start };
+                    append_workshop_strut(&mut output, start, end, trunk_bottom, trunk_top, sides);
+                }
+                (5, 4) | (4, 3) => {}
+                (_, 0) => {
+                    let depth = tree.extra.get("upEmbedDistanceInPart")
+                        .and_then(|v| v.as_f64()).unwrap_or(config.penetration_mm).clamp(-1.0, 1.0);
+                    let up_link_scale = tree.extra.get("upLinkScale").and_then(|v| v.as_f64())
+                        .unwrap_or(1.0).clamp(0.05, 5.0);
+                    let tip_scale = scale * reduction * up_link_scale;
+                    let mut tip = WorkshopTip::new(workshop, branch_top, tip_scale, use_minimum, small);
+                    if reduced_border && !small {
+                        tip.embedded = if tree.is_merge_from {
+                            workshop.top_width_mm * tip_scale * 0.5
+                        } else {
+                            tip.surface * 0.3
+                        };
+                    }
+                    if tree.connects.iter().any(|e| e.child == edge.parent && nodes.contains_key(&e.parent)) {
+                        let radius = if a.attribute == 3 && !tree.is_merge_from {
+                            trunk_top.max(branch_top)
+                        } else {
+                            branch_top
+                        };
+                        append_workshop_joint(&mut output, start, radius);
+                    }
+                    tip.append(&mut output, start, end, depth, sides);
+                }
+                _ => {
+                    if a.attribute == 3 && !tree.is_merge_from
+                        && tree.connects.iter().any(|e| e.child == edge.parent && nodes.contains_key(&e.parent))
+                    {
+                        append_workshop_joint(&mut output, start, branch_bottom.max(trunk_top));
+                    }
+                    append_workshop_strut(&mut output, start, end, branch_bottom, branch_top, sides);
+                }
+            }
+        }
+    }
+    let radius = workshop.cross_width_mm * 0.5;
+    for (_, brace) in &group.cross_bar_map {
+        append_workshop_strut(&mut output, point(brace.start_point), point(brace.end_point), radius, radius, sides);
+    }
+    output.retain(|triangle| triangle_area(*triangle) > 1.0e-12);
+    let mut samples = Vec::new();
+    if workshop.base_plate_type == WorkshopBasePlateType::ProjectArea
+        && let Some(points) = group.project_points.as_array()
+    {
+        samples = points.iter().filter_map(|v| {
+            let p = point([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, 0.0]);
+            (p.x.is_finite() && p.y.is_finite()).then_some(Vec2 { x: p.x, y: p.y })
+        }).collect();
+    }
+    // A saved part can be tilted after generating the raft. Close all
+    // openings before applying that placement, including the inner walls.
+    let first_base = output.len();
+    let (holes, _) = finish_platform(
+        &mut output, model, &columns, &config, build_volume_mm, &samples,
+    )?;
+    for hole in holes { hole.append_walls(&mut output); }
+    let base_triangle_count = output.len() - first_base;
+    Ok(GeneratedSupports {
+        mesh: Mesh { triangles: output },
+        count: contacts.len(),
+        automatic_points: contacts,
+        base_triangle_count,
+        raft_holes: Vec::new(),
+        raft_plan: None,
+        warnings: Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -457,14 +640,74 @@ impl RaftHole {
     }
 }
 
+// TreeSupportLib 4.2.1 copies the sampling attribute into the tree before
+// filtering short supports. Keep it independent of priority and risk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContactKind {
+    Regular,
+    GroundOnly,
+    NarrowBorder, // lip too thin for the full border offset
+    Bridge,       // supplementary sample, only usable across a gap
+    LowestFace,   // supportTip.attr 2
+    LowestLine,   // supportTip.attr 3
+    LowestVertex, // supportTip.attr 5
+}
+
+impl ContactKind {
+    fn is_lowest(self) -> bool {
+        matches!(self, Self::LowestFace | Self::LowestLine | Self::LowestVertex)
+    }
+
+    // TreeSupportLib 4.2.1 worker 0x85240 retries attributes 2, 3 and 5.
+    // 0xb02d0, 0xb41c0 and 0xae070 use 0.1 mm instead of noSupportOffset
+    // on that pass. The profile and support-to-support clearances stay intact.
+    fn routing_clearances(self, configured: f64) -> impl Iterator<Item = f64> {
+        std::iter::once(configured).chain((self.is_lowest() && configured > 0.1).then_some(0.1))
+    }
+
+    // FUN_1800939f0, model-root path. The ordinary route has treeChildAttr 2.
+    // Measure between both actual attachment points after projecting the base.
+    fn filter_model_link(self, w: &WorkshopSupportConfig, base: Vec3, contact: Vec3) -> bool {
+        w.remove_short_supports
+            && !self.is_lowest()
+            && contact.z - base.z < w.short_support_length_mm
+            && distance(base, contact) < w.short_support_length_mm
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SupportAnchor {
     contact: Vec3,
     surface_normal: Vec3,
+    adjusted_shoulder: Option<Vec3>,
+    ground_tip_clear: bool,
     base_z: f64,
+    fixed_base_z: bool,
+    manual_root: Option<Vec3>,
+    manual_joint: Option<Vec3>,
     automatic: bool,
+    kind: ContactKind,
     mandatory: bool,
     risk: f64,
+}
+
+impl SupportAnchor {
+    fn shoulder(self, config: &SupportConfig) -> Vec3 {
+        self.adjusted_shoulder.unwrap_or_else(|| {
+            contact_shoulder(self.contact, self.surface_normal, config)
+        })
+    }
+}
+
+fn automatic_contact(anchor: &SupportAnchor) -> SupportPoint {
+    let Vec3 { x, y, z } = anchor.contact;
+    let normal = anchor.surface_normal;
+    SupportPoint {
+        contact_mm: [x, y, z],
+        base_z_mm: None,
+        surface_normal: Some([normal.x, normal.y, normal.z]),
+        profile: None,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -485,6 +728,7 @@ struct CandidateContact {
     point: SupportPoint,
     surface_normal: Vec3,
     automatic: bool,
+    kind: ContactKind,
     mandatory: bool,
     risk: f64,
 }
@@ -501,6 +745,7 @@ struct LayerRiskAnalysis {
 /// layer stream changes. Never shared between independently transformed models.
 #[derive(Default)]
 pub(super) struct SupportCache {
+    pub(super) cavity_start: Option<usize>,
     index: Option<std::sync::Arc<super::spatial::IndexData>>,
     analysis: Option<(serde_json::Value, LayerRiskAnalysis)>,
     samples: Option<(serde_json::Value, Vec<CandidateContact>)>,
@@ -512,6 +757,7 @@ pub(super) struct SupportCache {
 
 struct SupportCore {
     triangles: Vec<Triangle>,
+    automatic_points: Vec<SupportPoint>,
     columns: Vec<SupportColumn>,
     count: usize,
     mandatory_routed: usize,
@@ -530,11 +776,16 @@ fn config_fields(config: &SupportConfig, fields: &str) -> serde_json::Value {
 }
 
 impl SupportCache {
+    pub(super) fn for_geometry(cavity_start: Option<usize>) -> Self {
+        Self { cavity_start, ..Default::default() }
+    }
+
     pub fn bytes(&self) -> usize {
         self.index.as_ref().map_or(0, |index| index.bytes())
             + self.core.as_ref().map_or(0, |(_, c)| {
                 c.triangles.capacity() * size_of::<Triangle>()
                     + c.columns.capacity() * size_of::<SupportColumn>()
+                    + c.automatic_points.capacity() * size_of::<SupportPoint>()
             })
             + self.analysis.as_ref().map_or(0, |(_, a)| {
                 a.contacts.capacity() * size_of::<CandidateContact>()
@@ -559,7 +810,7 @@ impl SupportCache {
             .workshop
             .as_ref()
             .map(|w| [w.lowest_anchor_distance_mm, w.reinforce_radius_mm]);
-        let key = serde_json::json!([legacy, lowest]);
+        let key = serde_json::json!([legacy, lowest, config.automatic_points.is_none()]);
         self.analysis_hit = self.analysis.as_ref().is_some_and(|(old, _)| *old == key);
         if !self.analysis_hit {
             let analysis = layers
@@ -584,7 +835,20 @@ impl SupportCache {
                 config,
                 "density_per_cm2 minimum_support_spacing_mm maximum_support_spacing_mm overhang_angle_deg contact_offset_mm edge_reinforcement detect_thin_features tip_height_mm penetration_mm distribution distribution_seed adaptive_support_density minimum_feature_size_mm avoid_visible_surfaces minimum_wall_thickness_mm"
             ),
-            config.workshop.as_ref().map(|w| w.border_anchor_distance_mm),
+            config.workshop.as_ref().map(|w| (
+                w.border_anchor_distance_mm,
+                (
+                    uses_tree(config), config.detect_unsupported_bridges, w.only_ground_supports,
+                    w.self_support_offset_mm, w.top_tip_type, w.top_length_mm, w.bottom_length_mm,
+                    w.bottom_max_angle_to_vertical_deg, w.trunk_bottom_width_mm, w.min_spacing_from_model_mm,
+                ),
+                w.lowest_anchor_distance_mm,
+                w.reinforce_lowest_points,
+                w.min_support_line_length_mm,
+                w.anchor_distance_mm,
+                w.reinforce_lowest_lines,
+                w.reinforce_radius_mm,
+            )),
         ]);
         self.samples_hit = self.samples.as_ref().is_some_and(|(old, _)| *old == key);
         if !self.samples_hit {
@@ -863,6 +1127,92 @@ impl<'a> CollisionIndex<'a> {
         })
     }
 
+    fn tapered_shaft_clear(&self, start: Vec3, end: Vec3, radii: [f64; 2], flat: bool) -> bool {
+        let [lower, upper] = radii;
+        if lower == upper {
+            return if flat { self.flat_ended_shaft_clear(start, end, lower) }
+                   else { self.capsule_clear(start, end, lower) };
+        }
+        let axis = end - start;
+        let extent = dot(axis, axis);
+        let shaft = SupportSpan::tapered(start, end, lower, upper);
+        !self.tree.any_hit(start, end, lower.max(upper), |triangle| {
+            if flat {
+                let projection = triangle.0.map(|point| dot(point - start, axis));
+                if projection.iter().all(|&v| v < 0.0) || projection.iter().all(|&v| v > extent) {
+                    return false;
+                }
+            }
+            // Where the closest point lies inside the face, distance to
+            // the plane minus the radius is piecewise linear along the axis.
+            // Its minimum is at an end, a plane crossing or a triangle edge.
+            let [a, b, c] = triangle.0;
+            segment_intersects_triangle(start, end, triangle)
+                || point_triangle_distance_squared(start, triangle) < (lower - 1.0e-7).powi(2)
+                || point_triangle_distance_squared(end, triangle) < (upper - 1.0e-7).powi(2)
+                || [(a, b), (b, c), (c, a)].into_iter().any(|(a, b)|
+                    shaft.intersects(SupportSpan::new(a, b, 0.0), -1.0e-7))
+        })
+    }
+
+    fn flat_ended_shaft_clear(&self, start: Vec3, end: Vec3, radius: f64) -> bool {
+        let axis = end - start;
+        let extent = dot(axis, axis);
+        let radius_sq = (radius - 1.0e-7).max(0.0).powi(2);
+        !self.tree.any_hit(start, end, radius, |triangle| {
+            let projection = triangle.0.map(|point| dot(point - start, axis));
+            projection.iter().any(|&value| value >= 0.0)
+                && projection.iter().any(|&value| value <= extent)
+                && segment_triangle_distance_squared(start, end, triangle) < radius_sq
+        })
+    }
+
+    fn model_link_clear(
+        &self,
+        shoulder: Vec3,
+        contact: Vec3,
+        normal: Vec3,
+        [shaft_radius, contact_radius]: [f64; 2],
+    ) -> bool {
+        let facing = dot(shoulder - contact, normal);
+        if facing <= 1.0e-7 {
+            return false;
+        }
+        let axis = contact - shoulder;
+        let length = axis.length_squared().sqrt();
+        if length <= 1.0e-5 {
+            return false;
+        }
+        if self.contact_link_clear(shoulder, contact, normal, [shaft_radius, contact_radius]) {
+            return true;
+        }
+        let edge_tolerance = 1.0e-5 / length;
+        if self.tree.any_hit(shoulder, contact, 0.0, |triangle| {
+            triangle_intersection_fraction(shoulder, contact, triangle)
+                .is_some_and(|fraction| fraction < 1.0 - edge_tolerance)
+        }) {
+            return false;
+        }
+        // Test the finite link. A capsule's two rounded ends would protrude
+        // into the model on both sides of a shallow gap.
+        let sin_angle = (1.0 - (facing / length).powi(2)).max(0.0).sqrt();
+        let tan_angle = sin_angle * length / facing;
+        let contact_zone = contact_radius * tan_angle;
+        let step = ((length - contact_zone - 1.0e-5) / length).clamp(0.0, 1.0) * 0.25;
+        if step <= 0.0 {
+            return false;
+        }
+        (0..4).all(|part| {
+            let a = part as f64 * step;
+            let b = (part + 1) as f64 * step;
+            let radius = shaft_radius + (contact_radius - shaft_radius)
+                * if shaft_radius > contact_radius { a } else { b };
+            self.flat_ended_shaft_clear(
+                add_scaled(shoulder, axis, a), add_scaled(shoulder, axis, b), radius,
+            )
+        })
+    }
+
     // Check the collision envelope along the exposed link. At the contact,
     // the resin tip may touch neighbouring facets of the same edge or corner.
     // Even there its centreline must reach the intended face first.
@@ -885,22 +1235,21 @@ impl<'a> CollisionIndex<'a> {
             .clamp(0.0, 1.0);
         let axis = subtract(contact, shoulder);
         let parts = if shoulder_radius == contact_radius { 1 } else { 4 };
+        let spans: [_; 4] = std::array::from_fn(|part| {
+            let a = exposed * part as f64 / parts as f64;
+            let b = exposed * (part + 1) as f64 / parts as f64;
+            let radius = shoulder_radius
+                + (contact_radius - shoulder_radius)
+                    * if shoulder_radius > contact_radius { a } else { b };
+            (add_scaled(shoulder, axis, a), add_scaled(shoulder, axis, b), radius * radius)
+        });
         let endpoint_tolerance = 1.0e-5 / length;
         !self.tree.any_hit(shoulder, contact, radius, |triangle| {
             let early_hit = triangle_intersection_fraction(shoulder, contact, triangle)
                 .is_some_and(|fraction| fraction < 1.0 - endpoint_tolerance);
             early_hit
-                || (0..parts).any(|part| {
-                    let a = exposed * f64::from(part) / f64::from(parts);
-                    let b = exposed * f64::from(part + 1) / f64::from(parts);
-                    let radius = shoulder_radius
-                        + (contact_radius - shoulder_radius)
-                            * if shoulder_radius > contact_radius { a } else { b };
-                    segment_triangle_distance_squared(
-                        add_scaled(shoulder, axis, a),
-                        add_scaled(shoulder, axis, b),
-                        triangle,
-                    ) < radius * radius
+                || spans[..parts].iter().any(|&(a, b, radius_squared)| {
+                    segment_triangle_distance_squared(a, b, triangle) < radius_squared
                 })
         })
     }
@@ -916,6 +1265,7 @@ pub(crate) fn generate_supports(
     generate_supports_with_layers(model, config, build_volume_mm, layer_height_mm, None)
 }
 
+#[cfg(test)]
 pub(crate) fn generate_supports_with_layers(
     model: &Mesh,
     config: &SupportConfig,
@@ -942,11 +1292,13 @@ pub(super) fn generate_supports_cached(
     cache: &mut SupportCache,
 ) -> Result<GeneratedSupports> {
     super::live::check_cancelled()?;
-    if !config.enabled {
+    if !config.wants_supports() {
         return Ok(GeneratedSupports {
             mesh: Mesh { triangles: vec![] },
+            automatic_points: Vec::new(),
             base_triangle_count: 0,
             raft_holes: Vec::new(),
+            raft_plan: None,
             count: 0,
             warnings: vec![],
         });
@@ -955,14 +1307,88 @@ pub(super) fn generate_supports_cached(
     let config = &effective_config;
     let mut index = cache.index.take();
     let result = super::spatial::with_cached_index(model, &mut index, || {
-        generate_supports_cached_inner(
-            model,
-            config,
-            build_volume_mm,
-            layer_height_mm,
-            layers,
-            cache,
-        )
+        if config.manual_points.iter().all(|point| point.profile.is_none()) {
+            return generate_supports_cached_inner(
+                model, config, build_volume_mm, layer_height_mm, layers, cache, false,
+            );
+        }
+
+        // Contacts with the same profile can share branches, braces and a
+        // base. Different profiles route separately so a local parameter
+        // change cannot overwrite another contact's settings.
+        let profile_key = |config: &SupportConfig| {
+            let mut value = serde_json::to_value(config).expect("serializable support profile");
+            let fields = value.as_object_mut().unwrap();
+            for name in ["enabled", "auto_generate", "manual_points", "automatic_points"] {
+                fields.remove(name);
+            }
+            value
+        };
+        let mut inherited = config.clone();
+        inherited.manual_points.clear();
+        let inherited_key = profile_key(&inherited);
+        let mut groups: Vec<(serde_json::Value, SupportConfig)> = Vec::new();
+        for point in &config.manual_points {
+            super::live::check_cancelled()?;
+            let mut contact = point.clone();
+            let Some(profile) = contact.profile.take() else {
+                inherited.manual_points.push(contact);
+                continue;
+            };
+            let mut profile = profile.with_workshop_parameters();
+            profile.manual_points.clear();
+            profile.automatic_points = None;
+            let key = profile_key(&profile);
+            if key == inherited_key {
+                inherited.manual_points.push(contact);
+                continue;
+            }
+            if let Some((_, group)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+                group.manual_points.push(contact);
+            } else {
+                profile.enabled = true;
+                profile.auto_generate = false;
+                profile.manual_points.push(contact);
+                groups.push((key, profile));
+            }
+        }
+
+        let mut result = if inherited.wants_supports() {
+            generate_supports_cached_inner(
+                model, &inherited, build_volume_mm, layer_height_mm, layers, cache, false,
+            )?
+        } else {
+            GeneratedSupports {
+                mesh: Mesh { triangles: Vec::new() },
+                automatic_points: Vec::new(),
+                base_triangle_count: 0,
+                raft_holes: Vec::new(),
+                raft_plan: None,
+                count: 0,
+                warnings: Vec::new(),
+            }
+        };
+        for (_, group) in groups {
+            let mut generated = generate_supports_cached_inner(
+                model, &group, build_volume_mm, layer_height_mm, layers, cache, true,
+            )?;
+            // Separate manual profiles can own distinct bases.
+            result.raft_plan = None;
+            // Keep signed projection meshes at the end for section_part.
+            let split = result.mesh.triangles.len() - result.base_triangle_count;
+            let mut bases = result.mesh.triangles.split_off(split);
+            result.mesh.triangles.append(&mut generated.mesh.triangles);
+            result.mesh.triangles.append(&mut bases);
+            result.base_triangle_count += generated.base_triangle_count;
+            result.raft_holes.append(&mut generated.raft_holes);
+            result.count += generated.count;
+            for warning in generated.warnings {
+                if !result.warnings.contains(&warning) {
+                    result.warnings.push(warning);
+                }
+            }
+        }
+        Ok(result)
     });
     cache.index = index;
     result
@@ -975,6 +1401,7 @@ fn generate_supports_cached_inner(
     layer_height_mm: f64,
     layers: Option<&[LayerSlice]>,
     cache: &mut SupportCache,
+    manual_profile: bool,
 ) -> Result<GeneratedSupports> {
     super::live::check_cancelled()?;
     if !config.enabled {
@@ -983,7 +1410,9 @@ fn generate_supports_cached_inner(
                 triangles: Vec::new(),
             },
             base_triangle_count: 0,
+            automatic_points: Vec::new(),
             raft_holes: Vec::new(),
+            raft_plan: None,
             count: 0,
             warnings: Vec::new(),
         });
@@ -991,6 +1420,7 @@ fn generate_supports_cached_inner(
 
     let mut timings = super::timing::Timings::new("supports");
     let mut core_key = serde_json::to_value(config).expect("support config");
+    core_key["manual_profile"] = serde_json::Value::Bool(manual_profile);
     // Braces and raft shape do not affect routes/contact selection. Outset
     // DOES constrain root candidates, so it deliberately stays in this key.
     for field in [
@@ -1055,13 +1485,48 @@ fn generate_supports_cached_inner(
             // measured mesh normal below.
             surface_normal: downward_normal(),
             automatic: false,
+            kind: ContactKind::Regular,
             mandatory: true,
             risk: 1.0,
         })
         .collect::<Vec<_>>();
-    contacts.append(&mut analysis.contacts);
-    if config.auto_generate {
-        contacts.extend(cache.samples(model, config, analysis.load_factor)?);
+    if config.auto_generate && !manual_profile {
+        if let Some(points) = &config.automatic_points {
+            contacts.extend(points.iter().cloned().map(|point| CandidateContact {
+                surface_normal: point.surface_normal.map(|[x, y, z]| Vec3 { x, y, z })
+                    .unwrap_or_else(downward_normal),
+                point,
+                automatic: true,
+                kind: ContactKind::Regular,
+                mandatory: true,
+                risk: 1.0,
+            }));
+        } else {
+            let samples = cache.samples(model, config, analysis.load_factor)?;
+            if let Some(w) = &config.workshop {
+                sampling::align_island_minima(
+                    &mut analysis.contacts,
+                    &samples,
+                    w.lowest_point_search_horizontal_error_mm,
+                    layer_height_mm,
+                );
+            }
+            contacts.append(&mut analysis.contacts);
+            contacts.extend(samples);
+            // sptInsideHollowed controls generated cavity contacts. An
+            // exposed shelf on the exterior may still carry a lower link.
+            // Keep the entire mesh in the collision index for both cases.
+            if let Some(first) = cache.cavity_start
+                && config.workshop.as_ref().is_some_and(|w| !w.support_inside_hollowed)
+            {
+                let tree = super::spatial::TriangleIndex::new(model);
+                contacts.retain(|candidate| {
+                    let [x, y, z] = candidate.point.contact_mm;
+                    !candidate.automatic || tree.nearest_triangle(Vec3 { x, y, z }, f64::INFINITY)
+                        .1.is_none_or(|face| face < first)
+                });
+            }
+        }
     }
     let sampled_contact_count = contacts.len();
     timings.lap("sample contacts");
@@ -1069,6 +1534,7 @@ fn generate_supports_cached_inner(
         right
             .mandatory
             .cmp(&left.mandatory)
+            .then_with(|| (left.kind == ContactKind::Bridge).cmp(&(right.kind == ContactKind::Bridge)))
             .then_with(|| right.risk.total_cmp(&left.risk))
             .then_with(|| left.point.contact_mm[2].total_cmp(&right.point.contact_mm[2]))
             .then_with(|| left.point.contact_mm[0].total_cmp(&right.point.contact_mm[0]))
@@ -1077,24 +1543,29 @@ fn generate_supports_cached_inner(
     let support_clearance = (config.tip_diameter_mm * 0.5).max(config.collision_clearance_mm);
     let contact_spacing = effective_contact_spacing(config);
     let tree = uses_tree(config);
-    let minimum_xy_distance = if tree {
-        config
-            .minimum_support_spacing_mm
-            .max(config.tip_diameter_mm * 1.5)
+    let (minimum_distance, separation) = if let Some(workshop) = config.workshop.as_ref() {
+        // Contacts on different levels of a hollow part can share the same XY.
+        // Apply the 0x1325f0 inter-sample tolerance so a row of contacts
+        // projected onto a curved lip survives a small chord shortening.
+        ((sampling::PITCH_TOLERANCE * config.minimum_support_spacing_mm.min(workshop.anchor_distance_mm))
+             .max(config.tip_diameter_mm * 1.5), ContactSeparation::Spatial)
+    } else if tree {
+        (config.minimum_support_spacing_mm.max(config.tip_diameter_mm * 1.5),
+         ContactSeparation::Cylinder((config.tip_height_mm * 1.5).max(config.trunk_diameter_mm).max(1.0)))
     } else {
-        contact_spacing.max(config.base_diameter_mm + support_clearance)
+        (contact_spacing.max(config.base_diameter_mm + support_clearance), ContactSeparation::Planar)
     };
-    contacts = separate_contacts(
-        contacts,
-        minimum_xy_distance,
-        tree.then_some(
-            (config.tip_height_mm * 1.5)
-                .max(config.trunk_diameter_mm)
-                .max(1.0),
-        ),
-    );
-    let mandatory_contact_count =
-        contacts.iter().filter(|contact| contact.mandatory).count() + analysis.unresolved_islands;
+    // Keep alternative projections until we know which ones actually land.
+    // Enforce the preset spacing on completed bridges in append_branch_forest.
+    let bridges = contacts.split_off(contacts.partition_point(|c| c.kind != ContactKind::Bridge));
+    contacts = separate_contacts(contacts, minimum_distance, separation);
+    contacts.extend(separate_contacts(
+        bridges, sampling::PITCH_TOLERANCE * sampling::MERGE_RADIUS_MM, ContactSeparation::Spatial,
+    ));
+    let mandatory_contact_count = contacts.iter().filter(|contact| contact.mandatory).count()
+        + if config.auto_generate && !manual_profile && config.automatic_points.is_none() {
+            analysis.unresolved_islands
+        } else { 0 };
     let separated_contact_count = contacts.len();
 
     let needs_surface_query = (config.workshop.is_some() && !contacts.is_empty())
@@ -1128,7 +1599,11 @@ fn generate_supports_cached_inner(
         let surface_normal = if support.automatic {
             support.surface_normal
         } else {
-            surface_index
+            point.surface_normal.and_then(|[x, y, z]| {
+                let length = x.hypot(y).hypot(z);
+                (length.is_finite() && length > 1.0e-8)
+                    .then(|| Vec3 { x: x / length, y: y / length, z: z / length })
+            }).or_else(|| surface_index
                 .as_ref()
                 .and_then(|index| {
                     nearest_surface_normal(
@@ -1138,37 +1613,70 @@ fn generate_supports_cached_inner(
                             .max(config.collision_clearance_mm)
                             .max(0.05),
                     )
-                })
+                }))
                 .unwrap_or(support.surface_normal)
         };
         // A branch contact is routed against the spatial collision index later;
         // scanning every triangle here as well made dense meshes quadratic.
-        let shoulder = contact_shoulder(contact, surface_normal, config);
-        if let Some(workshop) = config.workshop.as_ref()
-            && support.automatic
-            && surface_index.as_ref().is_some_and(|index| {
-                let diameter = if workshop.top_ball_contact {
-                    workshop
-                        .top_ball_diameter_mm
-                        .max(workshop.top_contact_width_mm)
-                } else {
-                    workshop.top_contact_width_mm
-                };
-                !index.contact_link_clear(
-                    shoulder,
-                    contact,
-                    surface_normal,
-                    [workshop.branch_top_width_mm * 0.5, diameter * 0.5],
-                )
-            })
+        let nominal_shoulder = contact_shoulder(contact, surface_normal, config);
+        let mut shoulder = if support.kind == ContactKind::LowestLine
+            && config.workshop.as_ref().is_some_and(|w| w.top_tip_type == 1)
         {
+            add_scaled(contact, surface_normal, effective_tip_length(config))
+        } else {
+            nominal_shoulder
+        };
+        let mut adjusted_shoulder = (shoulder != nominal_shoulder).then_some(shoulder);
+        let mut ground_tip_clear = true;
+        // A short internal support has two finite links. Looking only below
+        // the nominal shoulder would miss the floor when that shoulder is
+        // already inside it. The model router checks both links below.
+        let model_base = if !support.automatic && tree && config.workshop.is_some() {
+            point.base_z_mm.or_else(|| {
+                let index = surface_index.as_ref()?;
+                workshop_model_root_surface(index, shoulder, minimum_z.max(platform_top), contact.z)
+                    .map(|(floor, _)| floor.z)
+            }).filter(|&z| z > platform_top + 1.0e-6)
+        } else {
+            None
+        };
+        if !support.automatic && model_base.is_none() && surface_index.as_ref().is_some_and(|index| {
+            // Allow a small error at the clicked endpoint, but never send the
+            // centre of the exposed tip through a different face on its way there.
+            let length = distance(shoulder, contact);
+            dot(subtract(shoulder, contact), surface_normal) <= 0.0 ||
+                index.tree.any_hit(shoulder, contact, 0.0, |triangle| {
+                    triangle_intersection_fraction(shoulder, contact, triangle)
+                        .is_some_and(|fraction| (1.0 - fraction) * length > 2.0e-4)
+                })
+        }) {
             continue;
         }
-        let obstructed = if support.automatic && tree {
-            None
+        if support.automatic && support.kind != ContactKind::Bridge
+            && let (Some(workshop), Some(index)) = (&config.workshop, &surface_index)
+            && (workshop.only_ground_supports || point.base_z_mm.is_none_or(|z| z <= platform_top))
+        {
+            if let Some(clear) =
+                workshop_clear_shoulder(index, contact, surface_normal, shoulder, config, workshop)
+            {
+                adjusted_shoulder = (clear != nominal_shoulder).then_some(clear);
+                shoulder = clear;
+            } else {
+                // A model-root support can shorten the standard tip to fit the gap.
+                if (workshop.only_ground_supports && support.kind != ContactKind::NarrowBorder)
+                    || support.kind == ContactKind::GroundOnly
+                {
+                    continue;
+                }
+                ground_tip_clear = false;
+            }
+        }
+        let obstructed = if tree && (support.automatic || config.workshop.is_some()) {
+            model_base
         } else {
             surface_index.as_ref().and_then(|index| {
-                highest_surface_below(&index.tree, minimum_z, contact.x, contact.y, contact.z)
+                let axis = if support.automatic { contact } else { shoulder };
+                highest_surface_below(&index.tree, minimum_z, axis.x, axis.y, axis.z.min(contact.z))
             })
         };
         let mut root = Vec3 {
@@ -1192,17 +1700,61 @@ fn generate_supports_cached_inner(
                 };
                 root = found;
             }
-            0.0
+            // A pinned automatic bridge retains its model landing when another
+            // contact is edited. Unpinned samples have no requested base.
+            point.base_z_mm.filter(|&z| {
+                tree && z > platform_top && config.workshop.as_ref().is_some_and(|w| !w.only_ground_supports)
+            }).unwrap_or(0.0)
         } else {
             point.base_z_mm.unwrap_or_else(|| obstructed.unwrap_or(0.0))
         };
-        let base_z = if base_z <= 1.0e-6 {
+        let mut base_z = if base_z <= 1.0e-6 {
             platform_top
         } else {
             base_z
         };
+        let mut manual_root = None;
+        let mut manual_joint = None;
+        if !support.automatic && model_base.is_none() && let Some(index) = surface_index.as_ref() {
+            let attached = base_z > platform_top + 1.0e-6;
+            let base_top = if attached {
+                base_z + config.workshop.as_ref().map_or(0.0, |w| w.bottom_length_mm)
+            } else {
+                base_z + config.base_height_mm
+            };
+            let radius = config.trunk_diameter_mm * 0.5 + config.collision_clearance_mm;
+            if shoulder.z <= base_z || !index.capsule_clear(
+                Vec3 { z: base_top.min(shoulder.z), ..shoulder }, shoulder, radius,
+            ) {
+                if point.base_z_mm.is_some_and(|z| z > platform_top + 1.0e-6) {
+                    continue;
+                }
+                if let Some(joint) = find_manual_shoulder_joint(
+                    index, shoulder, surface_normal, config, build_volume_mm, platform_top,
+                ) {
+                    manual_root = Some(Vec3 { z: platform_top, ..joint });
+                    manual_joint = Some(joint);
+                } else if let Some(detour) = find_inclined_pillar_root(
+                    index, contact, surface_normal, config, build_volume_mm, platform_top,
+                ) {
+                    manual_root = Some(detour);
+                } else {
+                    continue;
+                }
+                base_z = platform_top;
+            }
+        }
+        // Workshop applies filterShort only to model roots. For ground
+        // trees the original rejects a vertical drop below 0.05 mm.
+        let minimum_height = if config.workshop.is_none() {
+            config.min_height_mm
+        } else if base_z <= platform_top + 1.0e-6 {
+            0.05
+        } else {
+            0.0
+        };
         if base_z < -1.0e-6
-            || contact.z - base_z < config.min_height_mm
+            || contact.z - base_z < minimum_height
             || contact.z - base_z > config.max_height_mm
         {
             continue;
@@ -1210,40 +1762,69 @@ fn generate_supports_cached_inner(
         let base_z = base_z.max(0.0);
         if !tree {
             let scaled = support_config_for_risk(config, support.risk, analysis.load_factor);
-            if (root.x - contact.x).hypot(root.y - contact.y) > 1.0e-7 {
-                append_inclined_pillar(&mut triangles, root, contact, surface_normal, &scaled);
+            if let Some(root) = manual_root {
+                append_inclined_pillar(&mut triangles, root, contact, surface_normal, &scaled, manual_joint);
+            } else if support.automatic && (root.x - contact.x).hypot(root.y - contact.y) > 1.0e-7 {
+                append_inclined_pillar(&mut triangles, root, contact, surface_normal, &scaled, None);
             } else {
                 append_pillar_normal(&mut triangles, contact, surface_normal, base_z, &scaled);
             }
             if base_z <= platform_top + 1.0e-6 {
+                let bottom_z = base_z + config.base_height_mm;
                 reinforcement_columns.push(SupportColumn {
-                    center: Vec3 { z: 0.0, ..root },
-                    bottom_z: base_z + config.base_height_mm,
-                    top_z: shoulder.z.max(base_z + config.base_height_mm),
+                    center: Vec3 { z: 0.0, ..manual_root.unwrap_or(root) },
+                    bottom_z,
+                    top_z: manual_joint.map_or_else(|| if manual_root.is_some() {
+                        bottom_z
+                    } else { shoulder.z.max(bottom_z) }, |joint| joint.z),
                 });
             }
         }
         retained.push(SupportAnchor {
             contact,
             surface_normal,
+            adjusted_shoulder,
+            ground_tip_clear,
             base_z,
+            fixed_base_z: point.base_z_mm.is_some() && (!support.automatic || base_z > platform_top),
+            manual_root,
+            manual_joint,
             automatic: support.automatic,
+            kind: support.kind,
             mandatory: support.mandatory,
             risk: support.risk,
         });
     }
     timings.lap("filter contacts");
+    let mut automatic_points = Vec::new();
     let (count, mandatory_routed) = if tree {
-        append_branch_forest(
-            &mut triangles,
-            model,
-            &retained,
-            config,
-            build_volume_mm,
-            layer_height_mm,
-            &mut reinforcement_columns,
-        )
+        let mut routed = append_branch_forest(
+            &mut triangles, model, &retained, config, build_volume_mm, layer_height_mm,
+            &mut reinforcement_columns, &mut automatic_points,
+        );
+        // A shelf-to-lip route may block the only path to a first-layer
+        // island. Retry only when an optional bridge actually landed and a
+        // required contact failed. Keep the plan covering more islands.
+        if config.detect_unsupported_bridges && config.automatic_points.is_none()
+            && routed.1 < retained.iter().filter(|s| s.mandatory).count()
+            && automatic_points.iter().any(|point| point.base_z_mm.is_some())
+        {
+            super::live::check_cancelled()?;
+            let mut fallback = config.clone();
+            fallback.detect_unsupported_bridges = false;
+            let (mut mesh, mut columns, mut points) = (Vec::new(), Vec::new(), Vec::new());
+            let retry = append_branch_forest(
+                &mut mesh, model, &retained, &fallback, build_volume_mm, layer_height_mm,
+                &mut columns, &mut points,
+            );
+            if retry.1 > routed.1 {
+                (triangles, reinforcement_columns, automatic_points) = (mesh, columns, points);
+                routed = retry;
+            }
+        }
+        routed
     } else {
+        automatic_points.extend(retained.iter().filter(|anchor| anchor.automatic).map(automatic_contact));
         (
             retained.len(),
             retained.iter().filter(|s| s.mandatory).count(),
@@ -1259,6 +1840,7 @@ fn generate_supports_cached_inner(
     }
     let core = std::sync::Arc::new(SupportCore {
         triangles,
+        automatic_points,
         columns: reinforcement_columns,
         count,
         mandatory_routed,
@@ -1280,26 +1862,26 @@ fn finish_supports(
     let mut timings = super::timing::Timings::new("support finishing");
     let mut triangles = core.triangles.clone();
     let mut columns = core.columns.clone();
-    let mut raft_holes = Vec::new();
     let mut warnings = core.warnings.clone();
     let count = core.count;
     let mandatory_routed = core.mandatory_routed;
     let mandatory_contact_count = core.mandatory_contact_count;
     if count > 0 {
+        let mut braces = Vec::new();
+        let connected = if config.reinforcement_enabled {
+            append_reinforcements(&mut braces, model, &core.columns, config)
+        } else {
+            Vec::new()
+        };
         append_single_tree_reinforcements(
             &mut triangles,
             model,
             &mut columns,
+            &connected,
             config,
             build_volume_mm,
         );
-        if config.base_type == SupportBaseType::Raft && !columns.is_empty() {
-            raft_holes =
-                append_support_platform(&mut triangles, model, &columns, config, build_volume_mm)?;
-        }
-        if config.reinforcement_enabled {
-            append_reinforcements(&mut triangles, model, &core.columns, config);
-        }
+        triangles.extend(braces);
     }
     timings.lap("platform and reinforcement");
     if config.validate_support_printability {
@@ -1323,26 +1905,33 @@ fn finish_supports(
             ));
         }
     }
+    let first = triangles.len();
+    let (raft_holes, base_triangle_count) = finish_platform(
+        &mut triangles, model, &columns, config, build_volume_mm, &[],
+    )?;
+    let raft_plan = (first < triangles.len() && !columns.is_empty()
+        && config.workshop.as_ref().is_some_and(|w| matches!(w.base_plate_type,
+            WorkshopBasePlateType::Rectangle | WorkshopBasePlateType::ConvexHull)))
+        .then_some(RaftPlan { first, columns });
     Ok(GeneratedSupports {
         count,
         mesh: Mesh { triangles },
-        base_triangle_count: 0,
+        automatic_points: core.automatic_points.clone(),
+        base_triangle_count,
+        raft_plan,
         raft_holes,
         warnings,
     })
 }
 
-/// Photon Workshop stores tall isolated-trunk reinforcement as a synthetic
-/// ground tree with `isReinForceSingleTree=true`, a `connectTreeSet` target and
-/// no SupportTip of its own (verified in Final_Print/9.11.pwscene).  Recreate
-/// that observable topology: add one collision-free companion trunk near an
-/// isolated tall column and connect the pair before adding the general braces.
-/// Candidate direction/tie-breaking remains a native approximation because
-/// the DLL's complete ordering has not been recovered.
+/// Add a grounded reinforcement only when the isolated tree can be braced
+/// against it at distinct heights. Plan the connections before reserving
+/// space on the raft or emitting the extra trunk.
 fn append_single_tree_reinforcements(
     output: &mut Vec<Triangle>,
     model: &Mesh,
     columns: &mut Vec<SupportColumn>,
+    connected: &[u8],
     config: &SupportConfig,
     build_volume_mm: [f64; 3],
 ) {
@@ -1352,12 +1941,13 @@ fn append_single_tree_reinforcements(
     if !workshop.reinforce_single_support || workshop.reinforce_single_support_spacing_mm <= 0.0 {
         return;
     }
-    let originals = columns.clone();
+    let original_count = columns.len();
     let spacing = workshop.reinforce_single_support_spacing_mm;
     let spacing_squared = spacing * spacing;
     let root_radius = workshop.trunk_bottom_width_mm * 0.5;
     let top_radius = workshop.trunk_top_width_mm * 0.5;
-    let collision_radius = root_radius + workshop.min_spacing_from_model_mm;
+    let trunk_radius = root_radius.max(top_radius);
+    let collision_radius = trunk_radius + workshop.min_spacing_from_model_mm;
     let half_x = build_volume_mm[0] * 0.5;
     let half_y = build_volume_mm[1] * 0.5;
     let collision = CollisionIndex::new(model);
@@ -1383,16 +1973,18 @@ fn append_single_tree_reinforcements(
             -std::f64::consts::FRAC_1_SQRT_2,
         ),
     ];
-    for column in &originals {
+    let bottom = foundation_top(config);
+    let brace_radius = workshop.cross_width_mm * 0.5;
+    for index in 0..original_count {
+        let column = columns[index];
         let height = column.top_z - column.bottom_z;
-        if height + 1.0e-9 < workshop.reinforce_single_support_height_mm
-            || originals.iter().any(|other| {
-                (other.center.x - column.center.x).powi(2)
-                    + (other.center.y - column.center.y).powi(2)
-                    <= spacing_squared
-                    && (other.center.x - column.center.x).abs()
-                        + (other.center.y - column.center.y).abs()
-                        > 1.0e-7
+        if connected.get(index).is_some_and(|&degree| degree > 0)
+            || height + 1.0e-9 < workshop.reinforce_single_support_height_mm
+            || columns[..original_count].iter().enumerate().any(|(other_index, other)| {
+                other_index != index
+                    && (other.center.x - column.center.x).powi(2)
+                        + (other.center.y - column.center.y).powi(2)
+                        <= spacing_squared
             })
         {
             continue;
@@ -1403,71 +1995,82 @@ fn append_single_tree_reinforcements(
                 y: column.center.y + dy * spacing,
                 z: 0.0,
             };
-            if center.x - root_radius < -half_x
-                || center.x + root_radius > half_x
-                || center.y - root_radius < -half_y
-                || center.y + root_radius > half_y
+            if center.x - trunk_radius < -half_x
+                || center.x + trunk_radius > half_x
+                || center.y - trunk_radius < -half_y
+                || center.y + trunk_radius > half_y
                 || columns.iter().any(|existing| {
                     (existing.center.x - center.x).hypot(existing.center.y - center.y)
-                        < root_radius * 2.0
+                        < trunk_radius * 2.0
                 })
             {
                 continue;
             }
-            let bottom = foundation_top(config);
-            let top = column.top_z.min(build_volume_mm[2]);
-            let start = Vec3 {
-                z: bottom,
-                ..center
+            let mut companion = SupportColumn {
+                center,
+                bottom_z: bottom,
+                top_z: column.top_z.min(build_volume_mm[2]),
             };
-            let end = Vec3 { z: top, ..center };
-            if top <= bottom + 1.0e-6 || !collision.capsule_clear(start, end, collision_radius) {
-                continue;
-            }
-            let brace_radius = config.reinforcement_thickness_mm * std::f64::consts::FRAC_1_SQRT_2;
-            let rise = spacing * config.bracing_angle_deg.to_radians().tan();
-            let brace_top = top - brace_radius;
-            let brace_end = Vec3 {
-                z: brace_top,
-                ..center
-            };
-            let brace_start = Vec3 {
-                z: brace_top - rise,
-                ..column.center
-            };
-            if brace_start.z < column.bottom_z + brace_radius
-                || !collision.capsule_clear(brace_start, brace_end, brace_radius)
+            let mut braces = Vec::new();
+            let mut lowest = [f64::INFINITY; 2];
+            let mut highest = [f64::NEG_INFINITY; 2];
+            for_each_workshop_brace(&collision, [column, companion], config, |start, end| {
+                braces.push((start, end));
+                for (i, z) in [start.z, end.z].into_iter().enumerate() {
+                    lowest[i] = lowest[i].min(z);
+                    highest[i] = highest[i].max(z);
+                }
+            });
+            // A cluster of links only at the top still leaves a long, largely
+            // unbraced post. Give both trunks a lower and upper attachment.
+            if braces.len() < 2
+                || [column.bottom_z, bottom].into_iter().enumerate().any(|(i, base)| {
+                    let separation = highest[i] - lowest[i];
+                    separation < workshop.cross_width_mm || lowest[i] - base > separation
+                })
             {
                 continue;
             }
-            append_diagonal_partition(
-                output,
-                brace_start,
-                brace_end,
-                config.reinforcement_thickness_mm,
-            );
+            companion.top_z = highest[1] + brace_radius;
+            let foot_z = raft_foot_bottom(bottom, config);
+            let start = Vec3 { z: foot_z, ..center };
+            let end = Vec3 { z: companion.top_z, ..center };
+            if !collision.capsule_clear(start, end, collision_radius) {
+                continue;
+            }
+            let sides = section_sides(config);
             append_tiered_solid(
                 output,
                 center.x,
                 center.y,
-                &[(bottom, root_radius), (top, top_radius)],
-                config.radial_segments.max(6) as usize,
+                &[
+                    (foot_z, root_radius),
+                    (highest[1], top_radius),
+                    (companion.top_z, top_radius.min(brace_radius)),
+                ],
+                sides,
                 0.0,
             );
-            columns.push(SupportColumn {
-                center,
-                bottom_z: bottom,
-                top_z: top,
-            });
+            for (start, end) in braces {
+                append_workshop_strut(output, start, end, brace_radius, brace_radius, sides);
+            }
+            columns.push(companion);
             break;
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum ContactSeparation {
+    Planar,
+    Cylinder(f64),
+    Spatial,
+}
+
 fn separate_contacts(
     contacts: Vec<CandidateContact>,
     minimum_distance: f64,
-    vertical_separation: Option<f64>,
+    separation: ContactSeparation,
 ) -> Vec<CandidateContact> {
     let mut retained = Vec::<CandidateContact>::new();
     let mut cells = HashMap::<GridKey, Vec<usize>>::new();
@@ -1491,13 +2094,13 @@ fn separate_contacts(
                         if contact.mandatory && other.mandatory {
                             return false;
                         }
-                        let xy_collision = (x - other.point.contact_mm[0]).powi(2)
-                            + (y - other.point.contact_mm[1]).powi(2)
-                            < minimum_squared;
-                        let z_collision = vertical_separation.is_none_or(|minimum_z| {
-                            (z - other.point.contact_mm[2]).abs() < minimum_z
-                        });
-                        xy_collision && z_collision
+                        let [ox, oy, oz] = other.point.contact_mm;
+                        let xy = (x - ox).powi(2) + (y - oy).powi(2);
+                        match separation {
+                            ContactSeparation::Planar => xy < minimum_squared,
+                            ContactSeparation::Cylinder(height) => xy < minimum_squared && (z - oz).abs() < height,
+                            ContactSeparation::Spatial => xy + (z - oz).powi(2) < minimum_squared,
+                        }
                     })
             })
         });
@@ -1521,24 +2124,88 @@ struct TreeRoute {
 struct SupportSpan {
     start: Vec3,
     end: Vec3,
-    radius: f64,
+    radii: [f64; 2],
+    direct_on_raft: bool,
 }
 
 impl SupportSpan {
     const GAP_MM: f64 = 0.08;
 
     fn new(start: Vec3, end: Vec3, radius: f64) -> Self {
-        Self { start, end, radius }
+        Self::tapered(start, end, radius, radius)
+    }
+
+    fn tapered(start: Vec3, end: Vec3, lower: f64, upper: f64) -> Self {
+        Self {
+            start,
+            end,
+            radii: [lower, upper],
+            direct_on_raft: false,
+        }
+    }
+
+    fn on_common_raft(self, direct_on_raft: bool) -> Self {
+        Self {
+            direct_on_raft,
+            ..self
+        }
     }
 
     fn collides(self, other: Self) -> bool {
-        segment_segment_distance_squared(self.start, self.end, other.start, other.end)
-            < (self.radius + other.radius + Self::GAP_MM).powi(2)
+        if self.direct_on_raft && other.direct_on_raft {
+            return false;
+        }
+        self.intersects(other, Self::GAP_MM)
+    }
+
+    // Minimise |p + su + tv|² - (r + sa + tb)² over the unit square.
+    // Test the four edges and the interior stationary point. This handles
+    // nearly parallel shafts and the endpoint balls of angled connections.
+    fn intersects(self, other: Self, gap: f64) -> bool {
+        let [r0, r1] = self.radii;
+        let [q0, q1] = other.radii;
+        let distance =
+            segment_segment_distance_squared(self.start, self.end, other.start, other.end);
+        if distance >= (r0.max(r1) + q0.max(q1) + gap).powi(2) {
+            return false;
+        }
+        if distance < (r0.min(r1) + q0.min(q1) + gap).powi(2) {
+            return true;
+        }
+        let p = self.start - other.start;
+        let u = self.end - self.start;
+        let v = other.start - other.end;
+        let (r, a, b) = (r0 + q0 + gap, r1 - r0, q1 - q0);
+        let uu = dot(u, u) - a * a;
+        let vv = dot(v, v) - b * b;
+        let uv = dot(u, v) - a * b;
+        let pu = dot(p, u) - r * a;
+        let pv = dot(p, v) - r * b;
+        let at = |s: f64, t: f64| {
+            let d = add_scaled(add_scaled(p, u, s), v, t);
+            dot(d, d) < (r + s * a + t * b).powi(2)
+        };
+        for x in [0., 1.] {
+            if at(x, 0.)
+                || at(x, 1.)
+                || (uu > 0. && at((-(pu + x * uv) / uu).clamp(0., 1.), x))
+                || (vv > 0. && at(x, (-(pv + x * uv) / vv).clamp(0., 1.)))
+            {
+                return true;
+            }
+        }
+        let determinant = uu * vv - uv * uv;
+        if determinant <= 0.0 {
+            return false;
+        }
+        let s = (pv * uv - pu * vv) / determinant;
+        let t = (pu * uv - pv * uu) / determinant;
+        (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) && at(s, t)
     }
 
     fn cells(self, extra: f64) -> impl Iterator<Item = [i64; 3]> {
         const CELL_MM: f64 = 5.0;
-        let padding = self.radius + extra;
+        let padding = self.radii[0].max(self.radii[1]) + extra;
         let cell = |value: f64| (value / CELL_MM).floor() as i64;
         let left = self.start.min(self.end);
         let right = self.start.max(self.end);
@@ -1577,28 +2244,36 @@ fn trunk_spans(root: Vec3, top: Vec3, config: &SupportConfig) -> [SupportSpan; 2
         z: (root.z + config.base_height_mm).min(top.z),
         ..root
     };
+    let [bottom, upper] = trunk_radii(config);
     [
         SupportSpan::new(root, foot_top, config.base_diameter_mm * 0.5),
-        SupportSpan::new(foot_top, top, config.branch_max_trunk_diameter_mm * 0.5),
+        SupportSpan::tapered(foot_top, top, bottom, upper),
     ]
 }
 
-fn tip_span(shoulder: Vec3, anchor: SupportAnchor, config: &SupportConfig) -> SupportSpan {
-    let radius = config
+fn trunk_radii(config: &SupportConfig) -> [f64; 2] {
+    config
         .workshop
         .as_ref()
-        .map_or(config.tip_diameter_mm * 0.5, |w| {
-            let contact = if w.top_ball_contact {
-                w.top_contact_width_mm.max(w.top_ball_diameter_mm)
-            } else {
-                w.top_contact_width_mm
-            };
-            w.branch_top_width_mm.max(contact) * 0.5
-        });
-    SupportSpan::new(shoulder, anchor.contact, radius)
+        .map_or([config.branch_max_trunk_diameter_mm * 0.5; 2], |w| {
+            [w.trunk_bottom_width_mm * 0.5, w.trunk_top_width_mm * 0.5]
+        })
 }
 
-// The flare radius also bounds the rounded connector used by emit_tree_route.
+fn tip_span(shoulder: Vec3, anchor: SupportAnchor, config: &SupportConfig) -> SupportSpan {
+    if let Some(w) = &config.workshop {
+        let tip = WorkshopTip::new(w, w.branch_top_width_mm * 0.5, 1.0, false, false);
+        return SupportSpan::tapered(
+            shoulder,
+            anchor.contact,
+            tip.shoulder,
+            tip.surface.max(tip.ball),
+        );
+    }
+    SupportSpan::new(shoulder, anchor.contact, config.tip_diameter_mm * 0.5)
+}
+
+// Retain the routing allowance around junctions when evaluating collisions.
 fn branch_flare_radius(config: &SupportConfig) -> f64 {
     config.trunk_diameter_mm.max(config.branch_diameter_mm) * 0.55
 }
@@ -1608,14 +2283,10 @@ fn branch_flare_fraction(start: Vec3, end: Vec3, radius: f64) -> f64 {
 }
 
 fn arm_spans(path: &[Vec3], anchor: SupportAnchor, config: &SupportConfig) -> Vec<SupportSpan> {
-    let branch = config
-        .workshop
-        .as_ref()
-        .map_or(config.branch_diameter_mm, |w| {
-            w.branch_bottom_width_mm.max(w.branch_top_width_mm)
-        })
-        .min(config.trunk_diameter_mm)
-        * 0.5;
+    let branch = config.workshop.as_ref().map_or_else(
+        || config.branch_diameter_mm.min(config.trunk_diameter_mm),
+        |w| w.branch_bottom_width_mm.max(w.branch_top_width_mm),
+    ) * 0.5;
     let mut spans = Vec::with_capacity(path.len() + 1);
     if let [start, end, ..] = *path {
         let flare = branch_flare_radius(config);
@@ -1625,11 +2296,11 @@ fn arm_spans(path: &[Vec3], anchor: SupportAnchor, config: &SupportConfig) -> Ve
             branch_flare_fraction(start, end, flare),
         );
         spans.push(SupportSpan::new(start, flare_end, flare.max(branch)));
-        // The mesh tapers from the trunk radius to the arm shoulder after the flare.
+        // Carry the conservative trunk clearance through the first arm.
         spans.push(SupportSpan::new(
             flare_end,
             end,
-            config.trunk_diameter_mm * 0.5,
+            (config.trunk_diameter_mm * 0.5).max(branch),
         ));
         spans.extend(
             path[1..]
@@ -1675,78 +2346,49 @@ fn exposed_arm_spans(
     spans
 }
 
-/// Builds deterministic collision-aware trees. Contacts first try a root
-/// directly below their cluster, on the platform. Alternative roots stay in a
-/// small neighbourhood around that projected point. Every emitted segment is
-/// collision-tested later, so root discovery must not require an imaginary
-/// vertical column all the way through the model: that rule displaced roots to
-/// platform corners and produced long branches around the back of a part.
-fn append_branch_forest(
-    output: &mut Vec<Triangle>,
-    model: &Mesh,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreePass {
+    Manual,
+    Mandatory,
+    Remaining,
+}
+
+impl TreePass {
+    fn accepts_seed(self, anchor: &SupportAnchor) -> bool {
+        match self {
+            Self::Manual => !anchor.automatic,
+            Self::Mandatory => anchor.automatic && anchor.mandatory,
+            Self::Remaining => anchor.automatic,
+        }
+    }
+}
+
+/// Manual contacts can share a trunk too. Reserve their paths before
+/// the automatic pass so an added contact keeps its own profile and priority.
+#[allow(clippy::too_many_arguments)]
+fn merge_ground_trees(
+    pass: TreePass,
     supports: &[SupportAnchor],
     config: &SupportConfig,
     build_volume_mm: [f64; 3],
     layer_height_mm: f64,
-    reinforcement_columns: &mut Vec<SupportColumn>,
-) -> (usize, usize) {
-    let mut count = 0;
-    let mut mandatory_routed = 0;
-    let mut obstacles = SupportObstacles::default();
-    // Explicit/manual contacts retain their requested base semantics. They are
-    // not silently moved to a different point on the build plate.
-    for support in supports.iter().filter(|support| !support.automatic) {
-        mandatory_routed += usize::from(support.mandatory);
-        append_pillar_normal(
-            output,
-            support.contact,
-            support.surface_normal,
-            support.base_z,
-            config,
-        );
-        if config.workshop.is_some() {
-            let shoulder = contact_shoulder(support.contact, support.surface_normal, config);
-            for span in trunk_spans(
-                Vec3 {
-                    z: support.base_z,
-                    ..shoulder
-                },
-                shoulder,
-                config,
-            ) {
-                obstacles.insert(span);
-            }
-            obstacles.insert(tip_span(shoulder, *support, config));
-        }
-        if support.base_z <= foundation_top(config) + 1.0e-6 {
-            let shoulder = contact_shoulder(support.contact, support.surface_normal, config);
-            reinforcement_columns.push(SupportColumn {
-                center: Vec3 { z: 0.0, ..shoulder },
-                bottom_z: support.base_z + config.base_height_mm,
-                top_z: shoulder.z.max(support.base_z + config.base_height_mm),
-            });
-        }
-        count += 1;
-    }
-
-    let contact_spacing = effective_contact_spacing(config);
-    let mut timings = super::timing::Timings::new("trees");
-    let model_minimum_z = model.bounds().0.z;
-    let mut collision = CollisionIndex::new(model);
-    timings.lap("collision index");
-    let root_pool = build_tree_root_pool(&mut collision, model, config, build_volume_mm);
-    timings.lap("root pool");
-    if root_pool.is_empty() {
-        return (count, mandatory_routed);
-    }
-    let routing_clearance = (config.tip_diameter_mm * 0.5).max(config.collision_clearance_mm);
-    let routing_radius =
-        (config.branch_diameter_mm * 0.5).max(config.tip_diameter_mm * 0.5) + routing_clearance;
-    let routing_grid = RoutingGrid::new(model, build_volume_mm, routing_radius, contact_spacing);
-    timings.lap("routing grid");
-    let mut used_roots = Vec::<Vec3>::new();
-    let mut assigned = vec![false; supports.len()];
+    collision: &CollisionIndex<'_>,
+    used_roots: &mut Vec<Vec3>,
+    obstacles: &mut SupportObstacles,
+    assigned: &mut [bool],
+    mut emit: impl FnMut(TreeRoute),
+) {
     if let Some(workshop) = &config.workshop {
+        let can_merge = |s: &SupportAnchor| {
+            s.automatic == (pass != TreePass::Manual)
+                && s.kind != ContactKind::Bridge
+                && s.ground_tip_clear
+                && s.base_z <= foundation_top(config) + 1.0e-6
+                && s.manual_root.is_none()
+        };
+        if supports.iter().filter(|s| can_merge(s)).take(2).count() < 2 {
+            return;
+        }
         let rules = super::workshop::MergeRules {
             anchor_distance_mm: workshop.anchor_distance_mm as f32,
             minimum_branch_angle_deg: workshop.branch_min_angle_deg as f32,
@@ -1763,20 +2405,23 @@ fn append_branch_forest(
         };
         let shoulders = supports
             .iter()
-            .map(|s| contact_shoulder(s.contact, s.surface_normal, config))
+            .map(|s| s.shoulder(config))
             .collect::<Vec<_>>();
         let mut neighbors = HashMap::<[i64; 3], Vec<usize>>::new();
         for (i, support) in supports.iter().enumerate() {
-            if support.automatic {
+            if can_merge(support) {
                 neighbors.entry(cell(shoulders[i])).or_default().push(i);
             }
         }
         for radius in radii {
             for (seed, &origin) in shoulders.iter().enumerate() {
                 if super::live::is_cancelled() {
-                    return (count, mandatory_routed);
+                    return;
                 }
-                if assigned[seed] || !supports[seed].automatic {
+                if assigned[seed]
+                    || !can_merge(&supports[seed])
+                    || !pass.accepts_seed(&supports[seed])
+                {
                     continue;
                 }
                 let [x, y, z] = cell(origin);
@@ -1800,7 +2445,13 @@ fn append_branch_forest(
                         .total_cmp(&distance(shoulders[b], origin))
                         .then_with(|| a.cmp(&b))
                 });
-                group.truncate(rules.maximum_branches as usize + 1);
+                // 4.2.1 collects up to 16 candidate attachments before
+                // applying the branch limit to the winning junction.
+                group.truncate(if pass == TreePass::Manual {
+                    rules.maximum_branches as usize + 1
+                } else {
+                    16
+                });
                 if let Some(route) = workshop_local_merge(
                     &rules,
                     &group,
@@ -1808,30 +2459,185 @@ fn append_branch_forest(
                     supports,
                     config,
                     build_volume_mm,
-                    &collision,
-                    &used_roots,
-                    &obstacles,
+                    collision,
+                    used_roots,
+                    obstacles,
                     layer_height_mm,
                 ) {
+                    // The pivot can differ from the seed. A proposed branch
+                    // can also fail its collision test and leave only optional arms.
+                    if pass == TreePass::Mandatory
+                        && !route.contact_indices.iter().any(|&i| supports[i].mandatory)
+                    {
+                        continue;
+                    }
                     for &i in &route.contact_indices {
                         assigned[i] = true;
-                        mandatory_routed += usize::from(supports[i].mandatory);
                     }
-                    push_tree_route(
-                        output,
-                        &route,
-                        supports,
-                        config,
-                        reinforcement_columns,
-                        &collision,
-                    );
-                    register_workshop_route(&mut obstacles, &route, supports, config);
+                    register_workshop_route(obstacles, &route, supports, config);
                     used_roots.push(route.root);
-                    count += route.contact_indices.len();
+                    emit(route);
                 }
             }
         }
     }
+}
+
+/// Builds deterministic collision-aware trees. Contacts first try a root
+/// directly below their cluster, on the platform. Alternative roots stay in a
+/// small neighbourhood around that projected point. Every emitted segment is
+/// collision-tested later, so root discovery must not require an imaginary
+/// vertical column all the way through the model: that rule displaced roots to
+/// platform corners and produced long branches around the back of a part.
+fn append_branch_forest(
+    output: &mut Vec<Triangle>,
+    model: &Mesh,
+    supports: &[SupportAnchor],
+    config: &SupportConfig,
+    build_volume_mm: [f64; 3],
+    layer_height_mm: f64,
+    reinforcement_columns: &mut Vec<SupportColumn>,
+    automatic_points: &mut Vec<SupportPoint>,
+) -> (usize, usize) {
+    let mut count = 0;
+    let mut mandatory_routed = 0;
+    let mut obstacles = SupportObstacles::default();
+    let model_minimum_z = model.bounds().0.z;
+    let mut collision = CollisionIndex::new(model);
+    let mut used_roots = Vec::<Vec3>::new();
+    let mut assigned = vec![false; supports.len()];
+    merge_ground_trees(
+        TreePass::Manual,
+        supports,
+        config,
+        build_volume_mm,
+        layer_height_mm,
+        &collision,
+        &mut used_roots,
+        &mut obstacles,
+        &mut assigned,
+        |route| {
+            for &i in &route.contact_indices {
+                mandatory_routed += usize::from(supports[i].mandatory);
+            }
+            count += route.contact_indices.len();
+            push_tree_route(
+                output,
+                &route,
+                supports,
+                config,
+                reinforcement_columns,
+                &collision,
+            );
+        },
+    );
+    // Emit manual pillars first so automatic branches can route around them.
+    for (index, support) in supports.iter().enumerate() {
+        if support.automatic || assigned[index] {
+            continue;
+        }
+        if let Some(workshop) = &config.workshop
+            && support.base_z > foundation_top(config) + 1.0e-6
+        {
+            // Manual Support Editing can promote a generated bridge to
+            // an individual contact without changing its landing.
+            let restored = support.fixed_base_z && append_lip_model_root(
+                output, *support, config, &collision, model_minimum_z, &mut obstacles,
+            ).is_some();
+            if restored || append_workshop_model_root(
+                output,
+                *support,
+                config,
+                &collision,
+                model_minimum_z,
+                &mut obstacles,
+                workshop.min_spacing_from_model_mm,
+            ) {
+                count += 1;
+                mandatory_routed += usize::from(support.mandatory);
+            }
+            continue;
+        }
+        mandatory_routed += usize::from(support.mandatory);
+        if let Some(root) = support.manual_root {
+            append_inclined_pillar(
+                output,
+                root,
+                support.contact,
+                support.surface_normal,
+                config,
+                support.manual_joint,
+            );
+        } else {
+            append_pillar_normal(
+                output,
+                support.contact,
+                support.surface_normal,
+                support.base_z,
+                config,
+            );
+        }
+        let shoulder = contact_shoulder(support.contact, support.surface_normal, config);
+        let root = support.manual_root.unwrap_or(shoulder);
+        if config.workshop.is_some() {
+            for span in trunk_spans(
+                Vec3 {
+                    z: support.base_z,
+                    ..root
+                },
+                support.manual_joint.unwrap_or(shoulder),
+                config,
+            ) {
+                obstacles.insert(span);
+            }
+            if let Some(joint) = support.manual_joint {
+                obstacles.insert(SupportSpan::new(
+                    joint,
+                    shoulder,
+                    config.trunk_diameter_mm * 0.5,
+                ));
+            }
+            obstacles.insert(tip_span(shoulder, *support, config));
+        }
+        if support.base_z <= foundation_top(config) + 1.0e-6 {
+            let bottom_z = support.base_z + config.base_height_mm;
+            reinforcement_columns.push(SupportColumn {
+                center: Vec3 { z: 0.0, ..root },
+                bottom_z,
+                top_z: support.manual_joint.map_or_else(
+                    || {
+                        if support.manual_root.is_some() {
+                            bottom_z
+                        } else {
+                            shoulder.z.max(bottom_z)
+                        }
+                    },
+                    |joint| joint.z,
+                ),
+            });
+        }
+        count += 1;
+    }
+
+    let contact_spacing = effective_contact_spacing(config);
+    let mut timings = super::timing::Timings::new("trees");
+    timings.lap("collision index");
+    let legacy_routes = if config.workshop.is_none() {
+        let roots = build_tree_root_pool(&mut collision, model, config, build_volume_mm);
+        if roots.is_empty() {
+            return (count, mandatory_routed);
+        }
+        let clearance = (config.tip_diameter_mm * 0.5).max(config.collision_clearance_mm);
+        let radius =
+            (config.branch_diameter_mm * 0.5).max(config.tip_diameter_mm * 0.5) + clearance;
+        Some((
+            roots,
+            RoutingGrid::new(model, build_volume_mm, radius, contact_spacing),
+        ))
+    } else {
+        None
+    };
+    timings.lap("root search setup");
     // FUN_18007cec0 starts local merge discovery at 4*anchorDistance and
     // repeats at half radii.  `shpMergePosDropDis` is a vertical merge-drop
     // limit, not an XY grouping radius; the old reconstruction incorrectly
@@ -1841,99 +2647,366 @@ fn append_branch_forest(
         .min(contact_spacing * 4.0)
         .max(contact_spacing);
     let branch_radius_squared = branch_radius * branch_radius;
-    for seed in 0..supports.len() {
-        if super::live::is_cancelled() {
-            break;
+    let mut model_roots = 0;
+    // NCSlicer discovers islands separately. Reserve paths for their first
+    // printable layers before optional merges can obstruct a required tip.
+    // Neighbours may still share the same tree. Keep the legacy router single-pass.
+    let passes: &[TreePass] = if config.workshop.is_some()
+        && supports.iter().any(|s| TreePass::Mandatory.accepts_seed(s))
+    {
+        &[TreePass::Mandatory, TreePass::Remaining]
+    } else {
+        &[TreePass::Remaining]
+    };
+    let reduced = std::cell::LazyCell::new(|| reduced_border_config(config));
+    // A ground merge seeded by an island may also take optional arms.
+    // Reserve opposing lips before that merge, keeping manual paths first.
+    if config.workshop.as_ref().is_some_and(|w| !w.only_ground_supports) {
+        let spacing = config.minimum_support_spacing_mm.max(1.0e-6);
+        let mut placed = sampling::Neighbours::new(spacing);
+        for (i, &anchor) in supports.iter().enumerate() {
+            if super::live::is_cancelled() {
+                break;
+            }
+            if assigned[i] || !anchor.automatic
+                || (!config.detect_unsupported_bridges && !anchor.fixed_base_z)
+                || !(anchor.fixed_base_z || matches!(anchor.kind, ContactKind::NarrowBorder | ContactKind::Bridge))
+                || (!anchor.fixed_base_z && placed.contains_near(anchor.contact, spacing))
+            {
+                continue;
+            }
+            if let Some(z) = append_lip_model_root(
+                output, anchor, config, &collision, model_minimum_z, &mut obstacles,
+            ) {
+                count += 1;
+                mandatory_routed += usize::from(anchor.mandatory);
+                placed.insert(anchor.contact);
+                model_roots += 1;
+                assigned[i] = true;
+                let mut point = automatic_contact(&anchor);
+                point.base_z_mm = Some(z);
+                automatic_points.push(point);
+            }
         }
-        if assigned[seed] || !supports[seed].automatic {
-            continue;
-        }
-        let origin = supports[seed];
-        let mut candidates = if config.workshop.is_some() {
-            vec![(0.0, seed)]
-        } else {
-            supports
-                .iter()
-                .enumerate()
-                .filter(|(index, support)| {
-                    !assigned[*index]
-                        && support.automatic
-                        && (support.contact.z - origin.contact.z).abs()
-                            <= (contact_spacing * 2.0).max(config.tip_height_mm * 3.0)
-                        && (support.contact.x - origin.contact.x).powi(2)
-                            + (support.contact.y - origin.contact.y).powi(2)
-                            <= branch_radius_squared
-                })
-                .map(|(index, support)| {
-                    (
-                        (support.contact.x - origin.contact.x).powi(2)
-                            + (support.contact.y - origin.contact.y).powi(2),
-                        index,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        candidates.sort_by(|left, right| {
-            left.0
-                .total_cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-        });
-        let group = candidates
-            .into_iter()
-            .take(config.branch_max_children.max(1) as usize)
-            .map(|(_, index)| index)
-            .collect::<Vec<_>>();
-
-        if let Some(route) = find_tree_route(
-            &group,
+    }
+    for &pass in passes {
+        merge_ground_trees(
+            pass,
             supports,
             config,
-            &root_pool,
             build_volume_mm,
-            &used_roots,
-            config.workshop.as_ref().map(|_| &obstacles),
-            &mut collision,
-            &routing_grid,
             layer_height_mm,
-        ) {
-            for index in &route.contact_indices {
-                assigned[*index] = true;
-                mandatory_routed += usize::from(supports[*index].mandatory);
+            &collision,
+            &mut used_roots,
+            &mut obstacles,
+            &mut assigned,
+            |route| {
+                for &i in &route.contact_indices {
+                    mandatory_routed += usize::from(supports[i].mandatory);
+                    automatic_points.push(automatic_contact(&supports[i]));
+                }
+                count += route.contact_indices.len();
+                push_tree_route(
+                    output,
+                    &route,
+                    supports,
+                    config,
+                    reinforcement_columns,
+                    &collision,
+                );
+            },
+        );
+        let route_order = (0..supports.len())
+            .filter(|&i| supports[i].ground_tip_clear)
+            .chain((0..supports.len()).filter(|&i| !supports[i].ground_tip_clear));
+        for seed in route_order {
+            if super::live::is_cancelled() {
+                break;
             }
-            push_tree_route(
-                output,
-                &route,
-                supports,
-                config,
-                reinforcement_columns,
-                &collision,
-            );
-            if config.workshop.is_some() {
-                register_workshop_route(&mut obstacles, &route, supports, config);
+            if assigned[seed] || supports[seed].kind == ContactKind::Bridge || !pass.accepts_seed(&supports[seed]) {
+                continue;
             }
-            used_roots.push(route.root);
-            count += route.contact_indices.len();
-            continue;
+            let origin = supports[seed];
+            // A failed required route was still eligible to join another
+            // trunk in the second merge pass. Repeating its solo search
+            // cannot help because the obstacle set only grows.
+            if pass == TreePass::Remaining && config.workshop.is_some() && origin.mandatory {
+                continue;
+            }
+            let mut route_config = config;
+            let route = if let Some(workshop) = &config.workshop {
+                let mut route = None;
+                for clearance in origin.kind.routing_clearances(workshop.min_spacing_from_model_mm) {
+                    if origin.ground_tip_clear {
+                        route = find_workshop_ground_route(
+                            seed, origin, clearance, config, build_volume_mm, &collision, &obstacles,
+                            layer_height_mm,
+                        );
+                        if route.is_some() {
+                            break;
+                        }
+                    }
+                    if origin.automatic && origin.ground_tip_clear
+                        && append_short_ground(
+                            output, origin, config, build_volume_mm, &collision, &mut obstacles,
+                            reinforcement_columns, clearance,
+                        )
+                    {
+                        count += 1;
+                        mandatory_routed += usize::from(origin.mandatory);
+                        automatic_points.push(automatic_contact(&origin));
+                        assigned[seed] = true;
+                        break;
+                    }
+                    if origin.kind == ContactKind::NarrowBorder
+                        && let Some(scaled) = reduced.as_ref()
+                        && let Some(shoulder) = workshop_clear_shoulder(
+                            &collision, origin.contact, origin.surface_normal,
+                            contact_shoulder(origin.contact, origin.surface_normal, scaled),
+                            scaled, scaled.workshop.as_ref().unwrap(),
+                        )
+                    {
+                        let candidate = SupportAnchor { adjusted_shoulder: Some(shoulder), ..origin };
+                        route = find_workshop_ground_route(
+                            seed, candidate, clearance, scaled, build_volume_mm, &collision,
+                            &obstacles, layer_height_mm,
+                        );
+                        if route.is_some() {
+                            route_config = scaled;
+                            break;
+                        }
+                    }
+                    if !matches!(origin.kind, ContactKind::GroundOnly | ContactKind::NarrowBorder)
+                        && append_workshop_model_root(
+                            output, origin, config, &collision, model_minimum_z, &mut obstacles, clearance,
+                        )
+                    {
+                        count += 1;
+                        mandatory_routed += usize::from(origin.mandatory);
+                        automatic_points.push(automatic_contact(&origin));
+                        assigned[seed] = true;
+                        model_roots += 1;
+                        break;
+                    }
+                }
+                route
+            } else {
+                let (roots, grid) = legacy_routes.as_ref().unwrap();
+                let mut candidates = supports
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, support)| {
+                        !assigned[*index]
+                            && support.automatic
+                            && (support.contact.z - origin.contact.z).abs()
+                                <= (contact_spacing * 2.0).max(config.tip_height_mm * 3.0)
+                            && (support.contact.x - origin.contact.x).powi(2)
+                                + (support.contact.y - origin.contact.y).powi(2)
+                                <= branch_radius_squared
+                    })
+                    .map(|(index, support)| {
+                        (
+                            (support.contact.x - origin.contact.x).powi(2)
+                                + (support.contact.y - origin.contact.y).powi(2),
+                            index,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                candidates.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+                let group = candidates
+                    .into_iter()
+                    .take(config.branch_max_children.max(1) as usize)
+                    .map(|(_, index)| index)
+                    .collect::<Vec<_>>();
+                find_tree_route(
+                    &group, supports, config, roots, build_volume_mm, &used_roots,
+                    &mut collision, grid, layer_height_mm,
+                )
+            };
+            if let Some(route) = route {
+                for index in &route.contact_indices {
+                    assigned[*index] = true;
+                    mandatory_routed += usize::from(supports[*index].mandatory);
+                    automatic_points.push(automatic_contact(&supports[*index]));
+                }
+                push_tree_route(
+                    output,
+                    &route,
+                    supports,
+                    route_config,
+                    reinforcement_columns,
+                    &collision,
+                );
+                if config.workshop.is_some() {
+                    register_workshop_route(&mut obstacles, &route, supports, route_config);
+                }
+                used_roots.push(route.root);
+                count += route.contact_indices.len();
+            } else if config.workshop.is_none() {
+                assigned[seed] = true;
+            }
         }
-        if config.workshop.is_some()
-            && append_workshop_model_root(
-                output,
-                origin,
-                config,
-                &collision,
-                model_minimum_z,
-                &mut obstacles,
-            )
-        {
-            count += 1;
-            mandatory_routed += usize::from(origin.mandatory);
+    }
+    if std::env::var_os("ANYCUBIC_SUPPORT_DIAGNOSTICS").is_some() {
+        if model_roots > 0 {
+            eprintln!("Workshop supports on model: {model_roots}");
         }
-        // No legal angle-limited route exists for the seed. Do not generate a
-        // detached support or an unbounded tour around the model.
-        assigned[seed] = true;
+        for (i, anchor) in supports.iter().enumerate().filter(|(i, a)| !assigned[*i] && a.mandatory && a.automatic).take(4) {
+            eprintln!("Unrouted island {i} ({:?}, clear tip {}): {:?}", anchor.kind, anchor.ground_tip_clear, anchor.contact);
+        }
     }
     timings.lap("routes");
     (count, mandatory_routed)
+}
+
+// TreeSupportLib 4.2.1 FUN_1800500a0 and the type-2 path of FUN_180050d20.
+// The shortest link bounds the lower diameter. Apply the same ratio to
+// the upper diameter and both shoulders, preserving the configured taper.
+fn workshop_model_scale(
+    w: &WorkshopSupportConfig,
+    base: Vec3,
+    start: Vec3,
+    shoulder: Vec3,
+    contact: Vec3,
+    small: bool,
+) -> f64 {
+    if small {
+        return w.small_pillar_width_mm / w.trunk_bottom_width_mm;
+    }
+    let limiting_width = distance(base, start)
+        .min(distance(start, shoulder))
+        .min(distance(shoulder, contact))
+        .min(w.trunk_top_width_mm);
+    (limiting_width / w.trunk_bottom_width_mm).clamp(0.5, 1.0)
+}
+
+// An off-axis root is useful for a lip only if there really is a facing
+// surface across the opening. This inexpensive test also avoids scanning
+// hundreds of vertical rays along the outer silhouette of a solid part.
+fn faces_opposite_wall(
+    index: &super::spatial::TriangleIndex<'_>,
+    shoulder: Vec3,
+    normal: Vec3,
+    w: &WorkshopSupportConfig,
+) -> bool {
+    if normal.z >= -1.0e-6 {
+        return false;
+    }
+    let extent = w.bottom_length_mm.hypot(w.trunk_bottom_width_mm + w.min_spacing_from_model_mm);
+    let end = add_scaled(shoulder, normal, extent);
+    let limit = -w.bottom_max_angle_to_vertical_deg.to_radians().cos();
+    index.any_hit(shoulder, end, 0.0, |t| {
+        dot(triangle_normal(t), normal) <= limit
+            && triangle_intersection_fraction(shoulder, end, t).is_some()
+    })
+}
+
+// A point on a fillet can face the link and still have almost no material
+// behind it. Reject a premature exit along the insertion axis. In particular,
+// a lower cone must not stick through the far side of the rim.
+fn has_embedding_depth(
+    index: &super::spatial::TriangleIndex<'_>,
+    point: Vec3,
+    joint: Vec3,
+    depth: f64,
+) -> bool {
+    if depth <= 1.0e-5 {
+        return true;
+    }
+    let inward = normalize(point - joint);
+    let start = add_scaled(point, inward, 1.0e-5);
+    let end = add_scaled(point, inward, depth);
+    !index.any_hit(start, end, 0.0, |t| {
+        dot(triangle_normal(t), inward) > 1.0e-6
+            && triangle_intersection_fraction(start, end, t).is_some()
+    })
+}
+
+// TreeSupportLib 4.2.1, 0xb41c0 / 0xb520 / 0xb790. Project ten parallel
+// rays per ring and keep progressively higher candidate landings. A ray
+// through the centre of the shaft alone can miss the rim of a slot.
+fn append_lip_model_root(
+    output: &mut Vec<Triangle>,
+    anchor: SupportAnchor,
+    config: &SupportConfig,
+    collision: &CollisionIndex<'_>,
+    model_minimum_z: f64,
+    obstacles: &mut SupportObstacles,
+) -> Option<f64> {
+    let w = config.workshop.as_ref()?;
+    let shoulder = anchor.shoulder(config);
+    let contact = anchor.contact;
+    let clearance = w.min_spacing_from_model_mm;
+    let lowest = model_minimum_z.max(foundation_top(config));
+    let angle = w.bottom_max_angle_to_vertical_deg.to_radians();
+    let radius = (w.bottom_length_mm * angle.sin())
+        .min(w.trunk_bottom_width_mm.max(w.trunk_top_width_mm) + clearance)
+        .min(w.max_offset_from_contact_mm);
+    if w.only_ground_supports || radius <= 1.0e-6 || shoulder.z <= lowest + 0.1
+        || !faces_opposite_wall(&collision.tree, shoulder, anchor.surface_normal, w)
+        || !has_embedding_depth(
+            &collision.tree, contact, shoulder, config.penetration_mm.min(w.thin_wall_min_distance_mm),
+        )
+    {
+        return None;
+    }
+
+    static RAYS: std::sync::LazyLock<[(f64, f64); 10]> = std::sync::LazyLock::new(||
+        std::array::from_fn(|i| (36.0 * i as f64).to_radians().sin_cos()));
+    let min_dot = w.bottom_min_angle_to_surface_deg.to_radians().sin();
+    let facing = -angle.cos();
+    // Keep roots directly above a floor on the existing model router.
+    // This supplementary search covers an opening where the axis misses.
+    if workshop_model_root_surface(collision, shoulder, lowest, shoulder.z).is_some() {
+        return None;
+    }
+    let mut highest = lowest;
+    let mut landings = Vec::new();
+    let mut r = radius;
+    while r > 1.0e-6 {
+        if super::live::is_cancelled() {
+            return None;
+        }
+        let rise = r / angle.tan();
+        let full = (w.bottom_length_mm.powi(2) - r * r).max(0.0).sqrt();
+        for &(sin, cos) in RAYS.iter() {
+            let at = Vec3 { x: shoulder.x + cos * r, y: shoulder.y + sin * r, ..shoulder };
+            let Some((base, normal)) = workshop_model_root_surface(collision, at, highest, shoulder.z)
+            else { continue };
+            let available = shoulder.z - base.z;
+            // Keep the existing short-pillar router for close surfaces.
+            if rise + 0.1 >= available || dot(normal, anchor.surface_normal) > facing
+                || (!anchor.fixed_base_z && contact.z - base.z < w.max_small_pillar_height_mm)
+                || (anchor.fixed_base_z && (base.z - anchor.base_z).abs() > 1.0e-5)
+            {
+                continue;
+            }
+            for height in [full, rise] {
+                if height > available - 0.1 || height <= 1.0e-6 {
+                    continue;
+                }
+                let start = Vec3 { z: base.z + height, ..shoulder };
+                if dot(normal, normalize(start - base)) < min_dot - 1.0e-6
+                    || !has_embedding_depth(&collision.tree, base, start, w.bottom_distance_in_model_mm)
+                {
+                    continue;
+                }
+                highest = base.z;
+                landings.push((base, normal, start));
+                break;
+            }
+        }
+        r -= if r <= 0.4 { 0.02 } else { 0.2 };
+    }
+    for (base, surface_normal, start) in landings.into_iter().rev() {
+        let small = contact.z - base.z < w.max_small_pillar_height_mm;
+        let scale = workshop_model_scale(w, base, start, shoulder, contact, small);
+        let route = WorkshopModelRoute { base, start, shoulder, surface_normal, scale, small };
+        if route.append(output, anchor, config, collision, obstacles, clearance) {
+            return Some(base.z);
+        }
+    }
+    None
 }
 
 fn append_workshop_model_root(
@@ -1943,156 +3016,267 @@ fn append_workshop_model_root(
     collision: &CollisionIndex<'_>,
     model_minimum_z: f64,
     obstacles: &mut SupportObstacles,
+    clearance: f64,
 ) -> bool {
     let Some(w) = config.workshop.as_ref() else {
         return false;
     };
-    let shoulder = contact_shoulder(anchor.contact, anchor.surface_normal, config);
-    let lowest = model_minimum_z.max(foundation_top(config));
-    if shoulder.z <= lowest + 1.0e-5 {
+    if w.only_ground_supports {
         return false;
     }
-    let radius = w.trunk_bottom_width_mm * 0.5 + w.min_spacing_from_model_mm;
+    let contact = anchor.contact;
+    let preferred = anchor.shoulder(config);
+    let tip_axis = normalize(contact - preferred);
+    let lowest = model_minimum_z.max(foundation_top(config));
+    if contact.z <= lowest + 1.0e-5 || tip_axis.z <= 1.0e-6 {
+        return false;
+    }
+    let lowest_allowed_angle = w.bottom_min_angle_to_surface_deg.to_radians().sin();
+    let steepest_root = w.bottom_max_angle_to_vertical_deg.to_radians().cos();
     let offset = w.anchor_distance_mm.min(w.max_offset_from_contact_mm);
     for sample in 0..9 {
         let angle = std::f64::consts::TAU * (sample as f64 - 1.0) / 8.0;
-        let r = if sample == 0 { 0.0 } else { offset };
-        let x = shoulder.x + r * angle.cos();
-        let y = shoulder.y + r * angle.sin();
-        let limit = Vec3 {
-            x,
-            y,
-            z: shoulder.z,
+        let (sin, cos) = angle.sin_cos();
+        let delta = if sample == 0 { Vec3::default() } else { Vec3 {
+            x: offset * cos,
+            y: offset * sin,
+            z: 0.0,
+        } };
+        let projected = add_scaled(preferred, delta, 1.0);
+        let Some((mut base, mut surface_normal)) =
+            workshop_model_root_surface(collision, projected, lowest, contact.z)
+        else {
+            continue;
         };
-        let mut surface = None::<(Vec3, Vec3)>;
-        collision
-            .tree
-            .any_hit(Vec3 { x, y, z: lowest }, limit, 0.0, |triangle| {
-                let n = triangle_normal(triangle);
-                if n.z > 0.0
-                    && let Some(z) = vertical_intersection(triangle, x, y)
-                    && z >= lowest
-                    && z < shoulder.z
-                    && surface.is_none_or(|(previous, _)| z > previous.z)
+        let small = contact.z - base.z < w.max_small_pillar_height_mm;
+        let shoulder = if small {
+            // Workshop joins the two links halfway across the short gap.
+            // Reproject the bottom endpoint on the floor along the actual tip axis.
+            let projected = add_scaled(contact, delta, 1.0);
+            let root = add_scaled(projected, tip_axis, (base.z - contact.z) / tip_axis.z);
+            let Some((root, normal)) =
+                workshop_model_root_surface(collision, root, lowest, contact.z)
+            else {
+                continue;
+            };
+            base = root;
+            surface_normal = normal;
+            add_scaled(base, contact - base, 0.5)
+        } else {
+            preferred
+        };
+        if anchor.fixed_base_z && (base.z - anchor.base_z).abs() > 1.0e-5 {
+            continue;
+        }
+        let shaft_length = distance(base, shoulder);
+        if shoulder.z <= base.z || shaft_length <= 1.0e-5 {
+            continue;
+        }
+        let axis = normalize(shoulder - base);
+        if axis.z < steepest_root - 1.0e-8
+            || dot(surface_normal, axis) < lowest_allowed_angle - 1.0e-8
+        {
+            continue;
+        }
+        let start = if small {
+            add_scaled(shoulder, axis, WORKSHOP_SMALL_PILLAR_OVERLAP_MM)
+        } else if shaft_length + 1.0e-6 < w.bottom_length_mm + w.trunk_bottom_width_mm * 0.5 {
+            // Reserve half the available length for each link in a narrow gap.
+            add_scaled(base, axis, shaft_length * 0.5)
+        } else {
+            add_scaled(base, axis, w.bottom_length_mm)
+        };
+        let scale = workshop_model_scale(w, base, start, shoulder, contact, small);
+        let route = WorkshopModelRoute {
+            base,
+            start,
+            shoulder,
+            surface_normal,
+            scale,
+            small,
+        };
+        if route.append(output, anchor, config, collision, obstacles, clearance)
+            || (!small && scale > w.auto_reduction_scale
+                && WorkshopModelRoute {
+                    scale: w.auto_reduction_scale,
+                    ..route
+                }.append(output, anchor, config, collision, obstacles, clearance))
+        {
+            return true;
+        }
+    }
+
+    // Some floors are reachable only diagonally. Workshop keeps the shaft
+    // vertical and searches for the lower attachment around it at 36° steps.
+    let (radial, down) = w.bottom_max_angle_to_vertical_deg.to_radians().sin_cos();
+    let bottom_search = w.bottom_length_mm.min(w.max_offset_from_contact_mm / radial.max(1.0e-5));
+    if bottom_search <= 1.0e-5 || radial <= 1.0e-5 {
+        return false;
+    }
+    const DIRECTIONS: usize = 10;
+    static AZIMUTHS: std::sync::OnceLock<[(f64, f64); DIRECTIONS]> = std::sync::OnceLock::new();
+    let azimuths = AZIMUTHS.get_or_init(|| std::array::from_fn(|i| {
+        (std::f64::consts::TAU * i as f64 / DIRECTIONS as f64).sin_cos()
+    }));
+    for fraction in [1.0, 0.75, 0.5] {
+        let shoulder = add_scaled(contact, preferred - contact, fraction);
+        if shoulder.z < lowest {
+            continue;
+        }
+        let limit = (shoulder.z - lowest).min(w.bottom_length_mm);
+        let reaches = [0.5, 0.75, 1.0, 1.5, 2.0];
+        let drops = reaches.into_iter().filter(|&drop| drop < limit).chain([limit]);
+        for drop in drops {
+            let start = Vec3 { z: shoulder.z - drop, ..shoulder };
+            for &(sin, cos) in azimuths {
+                let ray = Vec3 { x: cos * radial, y: sin * radial, z: -down };
+                let end = add_scaled(start, ray, bottom_search);
+                let mut hit = None::<(f64, Triangle)>;
+                collision.tree.any_hit(start, end, 0.0, |triangle| {
+                    if let Some(distance) = triangle_intersection_fraction(start, end, triangle)
+                        && hit.is_none_or(|(previous, _)| distance < previous)
+                    {
+                        hit = Some((distance, triangle));
+                    }
+                    false
+                });
+                let Some((fraction, triangle)) = hit else {
+                    continue;
+                };
+                let surface_normal = triangle_normal(triangle);
+                let base = add_scaled(start, end - start, fraction);
+                if base.z < lowest - 1.0e-5
+                    || (anchor.fixed_base_z && (base.z - anchor.base_z).abs() > 1.0e-5)
+                    || -dot(surface_normal, ray) < lowest_allowed_angle - 1.0e-8
                 {
-                    surface = Some((Vec3 { x, y, z }, n));
+                    continue;
                 }
-                false
-            });
-        let Some((base, surface_normal)) = surface else {
-            continue;
-        };
-        let length = distance(base, shoulder);
-        let height = distance(base, anchor.contact);
-        let small = height <= w.max_small_pillar_height_mm;
-        if length <= 1.0e-5
-            || (!small && length <= w.bottom_length_mm)
-            || (w.remove_short_supports && height < w.short_support_length_mm)
-        {
-            continue;
+                // Archived isSmallPillar trees can contain all four node
+                // types 5,4,3,0. A short gap still needs a shaft when the
+                // bottom ray lands on an inclined face away from the axis.
+                let small = contact.z - base.z < w.max_small_pillar_height_mm;
+                let scale = workshop_model_scale(w, base, start, shoulder, contact, small);
+                let route = WorkshopModelRoute {
+                    base,
+                    start,
+                    shoulder,
+                    surface_normal,
+                    scale,
+                    small,
+                };
+                if route.append(output, anchor, config, collision, obstacles, clearance) {
+                    return true;
+                }
+            }
         }
-        let axis = normalize(subtract(shoulder, base));
-        if axis.z < w.bottom_max_angle_to_vertical_deg.to_radians().cos() - 1.0e-8
-            || dot(surface_normal, axis)
-                < w.bottom_min_angle_to_surface_deg.to_radians().sin() - 1.0e-8
-        {
-            continue;
-        }
-        let bottom_length = if small {
-            w.bottom_length_mm.min(length * 0.45)
-        } else {
-            w.bottom_length_mm
-        };
-        let start = add_scaled(base, axis, bottom_length);
-        let carrier_radius = if small {
-            w.small_pillar_width_mm * 0.5
-        } else {
-            radius - w.min_spacing_from_model_mm
-        };
-        let bottom_diameter = if w.bottom_ball_contact {
-            w.bottom_ball_diameter_mm.max(w.bottom_contact_width_mm)
-        } else {
-            w.bottom_contact_width_mm
-        };
-        if !collision.contact_link_clear(
-            start, base, surface_normal, [bottom_diameter * 0.5; 2],
-        )
-            || !collision.capsule_clear(
-                start,
-                shoulder,
-                carrier_radius + w.min_spacing_from_model_mm,
-            )
-        {
-            continue;
-        }
-        let sides = section_sides(config);
-        let embedded = add_scaled(base, axis, -w.bottom_distance_in_model_mm);
-        let spans = [
-            SupportSpan::new(embedded, start, bottom_diameter * 0.5),
-            SupportSpan::new(start, shoulder, carrier_radius),
-            tip_span(shoulder, anchor, config),
-        ];
-        if !spans.iter().all(|&span| obstacles.clear(span)) {
-            continue;
-        }
-        let bottom_tip = if w.bottom_ball_contact {
-            let ball = w.bottom_ball_diameter_mm * 0.5;
-            let center = add_scaled(embedded, axis, ball);
-            append_sphere(output, center, ball, sides.max(12));
-            center
-        } else {
-            embedded
-        };
-        append_workshop_strut(
-            output,
-            bottom_tip,
-            start,
-            w.bottom_top_width_mm * 0.5,
-            w.bottom_contact_width_mm * 0.5,
-            sides,
-        );
-        append_workshop_strut(
-            output,
-            start,
-            shoulder,
-            carrier_radius,
-            if small {
-                carrier_radius
-            } else {
-                w.trunk_top_width_mm * 0.5
-            },
-            sides,
-        );
-        append_workshop_top_joint(
-            output,
-            shoulder,
-            start,
-            anchor.contact,
-            if small {
-                carrier_radius
-            } else {
-                w.branch_top_width_mm * 0.5
-            },
-            config,
-        );
-        append_workshop_contact_tip(
-            output,
-            shoulder,
-            anchor,
-            if small {
-                carrier_radius
-            } else {
-                w.branch_top_width_mm * 0.5
-            },
-            config,
-            collision,
-        );
-        for span in spans {
-            obstacles.insert(span);
-        }
-        return true;
     }
     false
+}
+
+#[derive(Clone, Copy)]
+struct WorkshopModelRoute {
+    base: Vec3,
+    start: Vec3,
+    shoulder: Vec3,
+    surface_normal: Vec3,
+    scale: f64,
+    small: bool,
+}
+
+impl WorkshopModelRoute {
+    fn append(
+        self,
+        output: &mut Vec<Triangle>,
+        anchor: SupportAnchor,
+        config: &SupportConfig,
+        collision: &CollisionIndex<'_>,
+        obstacles: &mut SupportObstacles,
+        clearance: f64,
+    ) -> bool {
+        let w = config.workshop.as_ref().unwrap();
+        let Self {
+            base,
+            start,
+            shoulder,
+            surface_normal,
+            scale,
+            small,
+        } = self;
+        let contact = anchor.contact;
+        if anchor.kind.filter_model_link(w, base, contact) {
+            return false;
+        }
+        let radius = |width| (if small { w.small_pillar_width_mm } else { width * scale }) * 0.5;
+        let carrier_radius = radius(w.trunk_bottom_width_mm);
+        let shoulder_radius = radius(w.trunk_top_width_mm);
+        let tip = WorkshopTip::new(w, radius(w.branch_top_width_mm), scale, true, small);
+        let link = WorkshopBottomLink::new(w, base, start, carrier_radius, scale, small, true);
+        let near_radius = link.surface_radius.max(link.ball_radius);
+        let has_shaft = start.z < shoulder.z - 1.0e-6;
+        if (has_shaft && !collision.tapered_shaft_clear(
+            start, shoulder, [carrier_radius, shoulder_radius].map(|r| r + clearance), true,
+        ))
+            || !collision.model_link_clear(start, base, surface_normal, [carrier_radius, near_radius])
+            || !collision.model_link_clear(
+                shoulder, contact, anchor.surface_normal, [tip.shoulder, tip.surface.max(tip.ball)],
+            )
+        {
+            return false;
+        }
+        let spans = [
+            SupportSpan::new(link.embedded, base, near_radius.max(link.tip_radius)),
+            SupportSpan::tapered(base, start, near_radius, carrier_radius),
+            SupportSpan::tapered(shoulder, contact, tip.shoulder, tip.surface.max(tip.ball)),
+        ];
+        let checked_spans = spans.into_iter()
+            .chain(has_shaft.then(|| SupportSpan::tapered(start, shoulder, carrier_radius, shoulder_radius)));
+        if !checked_spans.clone().all(|span| obstacles.clear(span)) {
+            return false;
+        }
+        let sides = section_sides(config);
+        link.append(output, sides);
+        if has_shaft {
+            append_workshop_strut(output, start, shoulder, carrier_radius, shoulder_radius, sides);
+        }
+        // A short pillar's two links overlap by 0.01 mm, so the vertical
+        // shaft disappears. The two spherical nodes remain in the saved tree.
+        if start != shoulder {
+            append_workshop_joint(output, start, carrier_radius);
+        }
+        append_workshop_joint(output, shoulder, shoulder_radius.max(tip.shoulder));
+        if small && anchor.automatic {
+            tip.append(output, shoulder, contact, w.small_pillar_width_mm * 0.5, sides);
+        } else {
+            append_workshop_contact_tip(output, shoulder, anchor, tip, config, collision);
+        }
+        for span in checked_spans {
+            obstacles.insert(span);
+        }
+        true
+    }
+}
+
+fn workshop_model_root_surface(
+    collision: &CollisionIndex<'_>,
+    point: Vec3,
+    lowest: f64,
+    ceiling: f64,
+) -> Option<(Vec3, Vec3)> {
+    let top = ceiling - 1.0e-5;
+    let mut surface = None::<(Vec3, Vec3)>;
+    collision.tree.any_hit(Vec3 { z: lowest, ..point }, Vec3 { z: top, ..point }, 0.0, |triangle| {
+        let normal = triangle_normal(triangle);
+        if normal.z > 0.0
+            && let Some(z) = vertical_intersection(triangle, point.x, point.y)
+            && z >= lowest
+            && z <= top
+            && surface.is_none_or(|(previous, _)| z > previous.z)
+        {
+            surface = Some((Vec3 { z, ..point }, normal));
+        }
+        false
+    });
+    surface
 }
 
 fn push_tree_route(
@@ -2124,14 +3308,31 @@ fn register_workshop_route(
         z: tree_trunk_dimensions(route, config).0,
         ..route.root
     };
+    let join = shared_raft(config)
+        && route
+            .contact_indices
+            .iter()
+            .all(|&index| supports[index].automatic);
     for span in trunk_spans(route.root, top, config) {
-        obstacles.insert(span);
+        obstacles.insert(span.on_common_raft(join));
     }
     for (path, &index) in route.paths.iter().zip(&route.contact_indices) {
         for span in arm_spans(path, supports[index], config) {
-            obstacles.insert(span);
+            obstacles.insert(span.on_common_raft(join && path.len() == 1));
         }
     }
+}
+
+// The archived graphs contain overlapping straight ground shafts even
+// for contacts on different faces. On a continuous plate these form one
+// positive solid. Keep collision checks for separate feet, inclined arms,
+// manual pillars and model-to-model links.
+fn shared_raft(config: &SupportConfig) -> bool {
+    config.base_type == SupportBaseType::Raft
+        && config
+            .workshop
+            .as_ref()
+            .is_some_and(|w| !w.platform_connection_enabled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2147,12 +3348,19 @@ fn workshop_local_merge(
     obstacles: &SupportObstacles,
     layer_height_mm: f64,
 ) -> Option<TreeRoute> {
-    let coordinates = |p: Vec3| [p.x as f32, p.y as f32, p.z as f32];
-    let points = group
-        .iter()
-        .map(|&i| coordinates(shoulders[i]))
-        .collect::<Vec<_>>();
-    let pivot = group[super::workshop::merge_pivot(&points)?];
+    if supports[group[0]].automatic {
+        let points = group.iter().map(|&i| {
+            let p = shoulders[i];
+            [p.x as f32, p.y as f32, p.z as f32]
+        }).collect::<Vec<_>>();
+        let pivot = group[super::workshop::merge_pivot(&points)?];
+        return workshop_shared_junction(
+            rules, pivot, group, shoulders, supports, config, build, collision, obstacles,
+            layer_height_mm,
+        );
+    }
+    // A manual branch attaches to an existing shoulder (node 3).
+    let pivot = group[0];
     let upper = shoulders[pivot];
     let root = Vec3 {
         z: foundation_top(config),
@@ -2164,15 +3372,13 @@ fn workshop_local_merge(
     };
     let foot = config.base_diameter_mm * 0.5;
     let clearance = config.collision_clearance_mm;
-    let carrier = config.branch_max_trunk_diameter_mm * 0.5 + clearance;
+    let carrier = trunk_radii(config).map(|r| r + clearance);
     if upper.z <= lower.z + config.trunk_diameter_mm
         || root.x.abs() + foot > build[0] * 0.5
         || root.y.abs() + foot > build[1] * 0.5
-        || used_roots
-            .iter()
-            .any(|other| distance(root, *other) < foot * 2.0)
+        || used_roots.iter().any(|other| distance(root, *other) < foot * 2.0)
         || !collision.capsule_clear(root, lower, foot + clearance)
-        || !collision.capsule_clear(lower, upper, carrier)
+        || !collision.tapered_shaft_clear(lower, upper, carrier, false)
         || !trunk_spans(root, upper, config)
             .into_iter()
             .all(|part| obstacles.clear(part))
@@ -2190,19 +3396,14 @@ fn workshop_local_merge(
         + clearance;
     for &i in group.iter().filter(|&&i| i != pivot) {
         let child = shoulders[i];
-        let Some([_, _, joint_z]) =
-            rules.attachment(coordinates(upper), floor as f32, coordinates(child))
-        else {
-            continue;
-        };
         let horizontal = (child.x - root.x).hypot(child.y - root.y);
         let geometric_z =
             child.z - horizontal * f64::from(rules.minimum_branch_angle_deg).to_radians().tan();
-        let joint_z = f64::from(joint_z).min(geometric_z).min(child.z - 1.0e-5);
-        let joint = Vec3 {
-            z: avoid_layer_section_plane_down(joint_z, floor, layer_height_mm),
-            ..root
-        };
+        // Keep the manual trunk at its original height.
+        if geometric_z < upper.z || child.z <= upper.z {
+            continue;
+        }
+        let joint = upper;
         if joint.z < floor
             || child.z - joint.z > f64::from(rules.merge_position_drop_mm)
             || distance(joint, child) > config.maximum_branch_length_mm
@@ -2239,6 +3440,355 @@ fn workshop_local_merge(
     })
 }
 
+// TreeSupportLib 4.2.1, 0x94120 / worker 0x93b10. Sort the possible
+// attachment heights high to low. Each height defines ONE junction for
+// all the reachable arms, including the previous top of the carrier.
+// mergePosDropDis limits the search down the carrier, not each arm.
+#[allow(clippy::too_many_arguments)]
+fn workshop_shared_junction(
+    rules: &super::workshop::MergeRules,
+    pivot: usize,
+    group: &[usize],
+    shoulders: &[Vec3],
+    supports: &[SupportAnchor],
+    config: &SupportConfig,
+    build: [f64; 3],
+    collision: &CollisionIndex<'_>,
+    obstacles: &SupportObstacles,
+    layer_height_mm: f64,
+) -> Option<TreeRoute> {
+    let w = config.workshop.as_ref()?;
+    let upper = shoulders[pivot];
+    let root = Vec3 { z: foundation_top(config), ..upper };
+    let base = Vec3 { z: root.z + config.base_height_mm, ..root };
+    let floor = base.z + config.trunk_diameter_mm;
+    let foot = config.base_diameter_mm * 0.5;
+    let clearance = config.collision_clearance_mm;
+    let shared = shared_raft(config);
+    let limit = rules.maximum_branches as usize;
+    if limit < 2 || upper.z <= floor || upper.z > build[2]
+        || root.x.abs() + foot > build[0] * 0.5 || root.y.abs() + foot > build[1] * 0.5
+        || !collision.capsule_clear(root, base, foot + clearance)
+    {
+        return None;
+    }
+    let coords = |p: Vec3| [p.x as f32, p.y as f32, p.z as f32];
+    let slope = f64::from(rules.minimum_branch_angle_deg).to_radians().tan();
+    let mut candidates = vec![(upper.z, pivot)];
+    for &i in group {
+        if i == pivot { continue; }
+        let child = shoulders[i];
+        if let Some([_, _, z]) = rules.attachment(coords(upper), floor as f32, coords(child)) {
+            let horizontal = (child.x - upper.x).hypot(child.y - upper.y);
+            let z = f64::from(z).min(child.z - horizontal * slope).min(upper.z);
+            if z >= floor && upper.z - z <= f64::from(rules.merge_position_drop_mm) {
+                candidates.push((z, i));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut best = None;
+    let mut most = 1;
+    let radii = trunk_radii(config).map(|r| r + clearance);
+    let arm_radius = w.branch_bottom_width_mm * 0.5;
+    for (n, &(z, _)) in candidates.iter().enumerate().skip(1) {
+        if n + 1 <= most || candidates.get(n + 1).is_some_and(|next| next.0 == z) {
+            continue;
+        }
+        let joint = if z == upper.z { upper } else {
+            Vec3 { z: avoid_layer_section_plane_down(z, floor, layer_height_mm), ..root }
+        };
+        if !trunk_spans(root, joint, config)
+            .into_iter().all(|s| obstacles.clear(s.on_common_raft(shared)))
+            || !collision.tapered_shaft_clear(base, joint, radii, false)
+        {
+            continue;
+        }
+        let mut paths = Vec::new();
+        let mut contact_indices = Vec::new();
+        for &(_, i) in &candidates[..=n] {
+            let child = shoulders[i];
+            let path = if child == joint {
+                vec![joint]
+            } else {
+                if child.z <= joint.z || child.z > build[2]
+                    || distance(joint, child) > config.maximum_branch_length_mm
+                    || child.x.abs() + arm_radius > build[0] * 0.5
+                    || child.y.abs() + arm_radius > build[1] * 0.5
+                    || !collision.capsule_clear(joint, child, arm_radius)
+                {
+                    if i == pivot { break; }
+                    continue;
+                }
+                vec![joint, child]
+            };
+            // Siblings intentionally fuse. Test against the model and
+            // previously emitted trees, never against the shared bundle.
+            if !arm_spans(&path, supports[i], config).into_iter()
+                .all(|s| obstacles.clear(s.on_common_raft(shared && path.len() == 1)))
+            {
+                if i == pivot { break; }
+                continue;
+            }
+            paths.push(path);
+            contact_indices.push(i);
+            if paths.len() == limit { break; }
+        }
+        if paths.len() > most {
+            most = paths.len();
+            best = Some(TreeRoute { root, load: most as f64, paths, contact_indices });
+            if most == limit { break; }
+        }
+    }
+    best
+}
+
+// 0xb2180, reduced border (treeChildAttr 3). The contact, link and both
+// ends of the trunk shrink together. Keep the platform and clearances.
+fn reduced_border_config(config: &SupportConfig) -> Option<SupportConfig> {
+    let mut w = config.workshop.clone()?;
+    let scale = w.auto_reduction_scale;
+    if !(0.0 < scale && scale < 1.0) {
+        return None;
+    }
+    w.top_length_mm *= scale;
+    w.trunk_bottom_width_mm *= scale;
+    w.trunk_top_width_mm *= scale;
+    w.branch_bottom_width_mm *= scale;
+    w.branch_top_width_mm *= scale;
+    w.top_contact_width_mm *= scale;
+    w.top_ball_diameter_mm *= scale;
+    w.top_width_mm = w.top_contact_width_mm * 0.3;
+    let mut reduced = config.clone();
+    reduced.workshop = Some(w);
+    Some(reduced.with_workshop_parameters())
+}
+
+// A full shoulder must clear the raft/foot by the trunk radius.
+// Below this threshold 0xb41c0 can still fit a shorter vertical tree.
+fn ground_shoulder_floor(config: &SupportConfig, w: &WorkshopSupportConfig) -> f64 {
+    (foundation_top(config) + config.base_height_mm).max(w.platform_connection_height_mm)
+        + w.trunk_bottom_width_mm * 0.5
+}
+
+// 4.2.1, 0xb41c0 and 0xb6760. A low ground tree has three equal
+// vertical intervals. Keep the taper when its section has to shrink.
+#[allow(clippy::too_many_arguments)]
+fn append_short_ground(
+    output: &mut Vec<Triangle>,
+    anchor: SupportAnchor,
+    config: &SupportConfig,
+    build: [f64; 3],
+    collision: &CollisionIndex<'_>,
+    obstacles: &mut SupportObstacles,
+    columns: &mut Vec<SupportColumn>,
+    clearance: f64,
+) -> bool {
+    let w = config.workshop.as_ref().unwrap();
+    let p = anchor.contact;
+    if p.z > w.platform_connection_height_mm + w.top_length_mm + w.trunk_bottom_width_mm * 0.5
+        || w.platform_connection_enabled || p.z > build[2]
+    {
+        return false;
+    }
+    let third = p.z / 3.0;
+    let start = Vec3 { z: third, ..p };
+    let shoulder = Vec3 { z: 2.0 * third, ..p };
+    if start.z < foundation_top(config) {
+        return false;
+    }
+    let scale = (third.min(w.trunk_top_width_mm) / w.trunk_bottom_width_mm).clamp(0.5, 1.0);
+    let [bottom, top] = trunk_radii(config).map(|r| r * scale);
+    let root = Vec3 { z: 0.0, ..p };
+    let tip = WorkshopTip::new(w, w.branch_top_width_mm * 0.5 * scale, scale, false, false);
+    let radius = tip.surface.max(tip.ball);
+    let shared = shared_raft(config);
+    let spans = [
+        SupportSpan::new(root, start, bottom),
+        SupportSpan::tapered(start, shoulder, bottom, top),
+        SupportSpan::tapered(shoulder, p, tip.shoulder, radius),
+    ].map(|s| s.on_common_raft(shared));
+    if p.x.abs() + bottom > build[0] * 0.5 || p.y.abs() + bottom > build[1] * 0.5
+        || !spans.iter().all(|&s| obstacles.clear(s))
+        || !collision.capsule_clear(root, start, bottom + clearance)
+        || !collision.tapered_shaft_clear(start, shoulder, [bottom + clearance, top + clearance], false)
+        || !collision.model_link_clear(shoulder, p, anchor.surface_normal, [tip.shoulder, radius])
+    {
+        return false;
+    }
+    append_workshop_ground(output, start, shoulder, bottom, top, w, section_sides(config));
+    append_workshop_joint(output, shoulder, top.max(tip.shoulder));
+    append_workshop_contact_tip(output, shoulder, anchor, tip, config, collision);
+    columns.push(SupportColumn { center: root, bottom_z: start.z, top_z: shoulder.z });
+    for span in spans {
+        obstacles.insert(span);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_workshop_ground_route(
+    index: usize,
+    anchor: SupportAnchor,
+    clearance: f64,
+    config: &SupportConfig,
+    build: [f64; 3],
+    collision: &CollisionIndex<'_>,
+    obstacles: &SupportObstacles,
+    layer_height_mm: f64,
+) -> Option<TreeRoute> {
+    let try_from = |candidate| ground_route_from_shoulder(
+        index, candidate, clearance, config, build, collision, obstacles, layer_height_mm,
+    );
+    let initial = try_from(anchor);
+    let w = config.workshop.as_ref()?;
+    if initial.is_some() || !anchor.automatic || w.top_tip_type == 0
+        || !(anchor.mandatory || matches!(anchor.kind, ContactKind::GroundOnly | ContactKind::NarrowBorder))
+    {
+        return initial;
+    }
+    // A clear upper link alone does not guarantee that its arm can leave
+    // a slot. Try other directions before discarding the contact.
+    let p = anchor.contact;
+    let nominal = contact_shoulder(p, anchor.surface_normal, config);
+    let floor = ground_shoulder_floor(config, w);
+    let radii = [w.branch_top_width_mm * 0.5,
+        w.top_contact_width_mm.max(if w.top_ball_contact { w.top_ball_diameter_mm } else { 0.0 }) * 0.5];
+    for mut ring in workshop_shoulder_rings(p, nominal) {
+        ring.sort_by(|a, b| a.z.total_cmp(&b.z));
+        if super::live::is_cancelled() {
+            break;
+        }
+        for point in ring {
+            if point.z <= floor || point.z >= p.z || point == anchor.shoulder(config)
+                || (point.x - p.x).hypot(point.y - p.y) > w.max_offset_from_contact_mm
+                || !collision.contact_link_clear(point, p, anchor.surface_normal, radii)
+            {
+                continue;
+            }
+            if let Some(route) = try_from(SupportAnchor { adjusted_shoulder: Some(point), ..anchor }) {
+                return Some(route);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ground_route_from_shoulder(
+    index: usize,
+    anchor: SupportAnchor,
+    clearance: f64,
+    config: &SupportConfig,
+    build: [f64; 3],
+    collision: &CollisionIndex<'_>,
+    obstacles: &SupportObstacles,
+    layer_height_mm: f64,
+) -> Option<TreeRoute> {
+    let workshop = config.workshop.as_ref()?;
+    let shoulder = anchor.shoulder(config);
+    let tip = tip_span(shoulder, anchor, config);
+    let direct = shared_raft(config);
+    if shoulder.z > build[2] || !obstacles.clear(tip.on_common_raft(direct)) {
+        return None;
+    }
+    let foundation = foundation_top(config);
+    let foot_radius = config.base_diameter_mm * 0.5;
+    let trunk = trunk_radii(config).map(|r| r + clearance);
+    let arm_radius = workshop.branch_bottom_width_mm * 0.5;
+    let base_height = foundation + config.base_height_mm;
+    let floor = ground_shoulder_floor(config, workshop);
+    let (rise, run) = workshop.branch_min_angle_deg.to_radians().sin_cos();
+    // Workshop walks one-millimetre link lengths in ten directions. At 45°
+    // each step changes the horizontal radius and the height by sqrt(0.5).
+    static DIRECTIONS: std::sync::OnceLock<[(f64, f64); 10]> = std::sync::OnceLock::new();
+    let directions = DIRECTIONS
+        .get_or_init(|| std::array::from_fn(|i| (36.0 * i as f64).to_radians().sin_cos()));
+    let maximum_steps = if run > 1.0e-8 && rise > 1.0e-8 {
+        ((shoulder.z - floor) / rise).min(workshop.max_offset_from_contact_mm / run) as usize
+    } else {
+        0
+    };
+    // Longer arms on the same ray contain each shorter segment. Once
+    // blocked, skip the rest of the ray. A layer-plane adjustment changes
+    // the ray, so test that endpoint independently.
+    let mut blocked = [false; 10];
+    for step in 0..=maximum_steps {
+        if super::live::is_cancelled() {
+            return None;
+        }
+        let radius = step as f64 * run;
+        let joint_z = if step == 0 {
+            shoulder.z
+        } else {
+            avoid_layer_section_plane_down(shoulder.z - step as f64 * rise, floor, layer_height_mm)
+        };
+        if joint_z <= floor {
+            break;
+        }
+        if step == 1 && ((direct && !obstacles.clear(tip))
+            || !collision.capsule_clear(shoulder, shoulder, arm_radius + clearance))
+        {
+            break;
+        }
+        let straight = joint_z == shoulder.z - step as f64 * rise;
+        let count = if step == 0 { 1 } else { directions.len() };
+        for (i, &(sin, cos)) in directions[..count].iter().enumerate() {
+            if straight && blocked[i] {
+                continue;
+            }
+            let root = Vec3 {
+                x: shoulder.x + radius * cos,
+                y: shoulder.y + radius * sin,
+                z: foundation,
+            };
+            let joint = Vec3 { z: joint_z, ..root };
+            if (root.x - anchor.contact.x).hypot(root.y - anchor.contact.y)
+                > workshop.max_offset_from_contact_mm
+            {
+                continue;
+            }
+            if step > 0 && (!obstacles.clear(SupportSpan::new(joint, shoulder, arm_radius))
+                || !collision.capsule_clear(joint, shoulder, arm_radius + clearance))
+            {
+                blocked[i] |= straight;
+                continue;
+            }
+            let base_top = Vec3 {
+                z: base_height,
+                ..root
+            };
+            if root.x.abs() + foot_radius > build[0] * 0.5
+                || root.y.abs() + foot_radius > build[1] * 0.5
+                || !trunk_spans(root, joint, config)
+                    .into_iter()
+                    .all(|span| obstacles.clear(span.on_common_raft(direct)))
+                || !collision.capsule_clear(root, base_top, foot_radius + clearance)
+                || !collision.tapered_shaft_clear(
+                    base_top,
+                    joint,
+                    trunk,
+                    anchor.kind == ContactKind::LowestLine,
+                )
+            {
+                continue;
+            }
+            let path = if step == 0 {
+                vec![shoulder]
+            } else {
+                vec![joint, shoulder]
+            };
+            return Some(TreeRoute {
+                root,
+                paths: vec![path],
+                contact_indices: vec![index],
+                load: anchor.risk.max(1.0),
+            });
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_tree_route(
     group: &[usize],
@@ -2247,7 +3797,6 @@ fn find_tree_route(
     root_pool: &[Vec3],
     build_volume_mm: [f64; 3],
     used_roots: &[Vec3],
-    obstacles: Option<&SupportObstacles>,
     collision: &mut CollisionIndex<'_>,
     routing_grid: &RoutingGrid,
     layer_height_mm: f64,
@@ -2268,16 +3817,7 @@ fn find_tree_route(
     };
     let shoulders = group
         .iter()
-        .map(|index| {
-            (
-                *index,
-                contact_shoulder(
-                    supports[*index].contact,
-                    supports[*index].surface_normal,
-                    config,
-                ),
-            )
-        })
+        .map(|&index| (index, supports[index].shoulder(config)))
         .collect::<Vec<_>>();
     let trunk_floor = foundation_top(config) + config.base_height_mm + config.trunk_diameter_mm;
     if shoulders
@@ -2289,28 +3829,14 @@ fn find_tree_route(
 
     let clearance = (config.tip_diameter_mm * 0.5).max(config.collision_clearance_mm);
     let base_radius = config.base_diameter_mm * 0.5;
-    // Workshop's noSupportOffset specifies clearance from the model.
-    let root_spacing = config.base_diameter_mm
-        + if config.workshop.is_some() { 0.0 } else { clearance };
+    let root_spacing = config.base_diameter_mm + clearance;
     let seed_contact = supports[*group.first()?].contact;
     let seed_root = Vec3 {
         x: seed_contact.x,
         y: seed_contact.y,
         z: foundation_top(config),
     };
-    let mut roots = Vec::with_capacity(root_pool.len() + 3);
-    if config.workshop.is_some()
-        && let [(_, shoulder)] = shoulders.as_slice()
-    {
-        // In archived Workshop trees with a direct vertical trunk, its XY
-        // aligns with the shoulder of the perpendicular tip. Using only the
-        // contact's XY forces an angled arm to fit in the small gap under a
-        // low island, even when a straight trunk fits there.
-        roots.push(Vec3 {
-            z: seed_root.z,
-            ..*shoulder
-        });
-    }
+    let mut roots = Vec::with_capacity(root_pool.len() + 2);
     roots.push(seed_root);
     roots.push(center);
     roots.extend_from_slice(root_pool);
@@ -2326,12 +3852,7 @@ fn find_tree_route(
         (left.x - right.x).abs() < 1.0e-6 && (left.y - right.y).abs() < 1.0e-6
     });
     let trunk_collision_radius = config.branch_max_trunk_diameter_mm * 0.5 + clearance;
-    let mut branch_radius = (config.branch_diameter_mm * 0.5).max(config.tip_diameter_mm * 0.5);
-    if let Some(w) = config.workshop.as_ref() {
-        branch_radius = branch_radius
-            .max(w.branch_bottom_width_mm * 0.5)
-            .max(branch_flare_radius(config));
-    }
+    let branch_radius = (config.branch_diameter_mm * 0.5).max(config.tip_diameter_mm * 0.5);
     let branch_collision_radius = branch_radius + clearance;
     // A tree belongs to the contact group above it. Searching the complete
     // platform can find a collision-free root on the opposite side of a model,
@@ -2388,16 +3909,6 @@ fn find_tree_route(
                 // a narrow direct corridor and a strict detour allowance.
                 root_index < 4,
                 layer_height_mm,
-                |path| {
-                    obstacles.is_none_or(|obstacles| {
-                        trunk_spans(root, path[0], config)
-                            .into_iter()
-                            .all(|span| obstacles.clear(span))
-                            && arm_spans(path, supports[*contact_index], config)
-                                .into_iter()
-                                .all(|span| obstacles.clear(span))
-                    })
-                },
             );
             if let Some(path) = path {
                 paths.push(path);
@@ -2595,7 +4106,6 @@ fn find_branch_path(
     routing_grid: &RoutingGrid,
     allow_planar_search: bool,
     layer_height_mm: f64,
-    allowed: impl Fn(&[Vec3]) -> bool,
 ) -> Option<Vec<Vec3>> {
     let available = shoulder.z - trunk_floor;
     if available <= 1.0e-4 {
@@ -2668,8 +4178,7 @@ fn find_branch_path(
             collision,
             routing_grid,
             config.branch_angle_deg,
-        ) && allowed(&path)
-        {
+        ) {
             return Some(path);
         }
     }
@@ -2708,7 +4217,6 @@ fn find_branch_path(
                         routing_grid,
                         config.branch_angle_deg,
                     )
-                    && allowed(&path)
                 {
                     return Some(path);
                 }
@@ -2950,6 +4458,9 @@ fn build_tree_root_pool(
 }
 
 fn section_sides(config: &SupportConfig) -> usize {
+    if let Some(w) = &config.workshop {
+        return w.polygon_edge_number.clamp(3, 128) as usize;
+    }
     if config.shape == SupportShape::Square {
         4
     } else {
@@ -2965,47 +4476,37 @@ fn downward_normal() -> Vec3 {
     }
 }
 
-/// Unit direction from the support shoulder into the model. Automatic
-/// contacts originate on downward-facing triangles, so this is the inverse of
-/// the outward surface normal. Degenerate/manual normals retain the historical
-/// vertical direction.
+/// Unit direction from the support shoulder into the model. Keep the
+/// outward side fixed even when a manually selected face points upward.
 fn contact_axis(surface_normal: Vec3, config: &SupportConfig) -> Vec3 {
+    let normal = normalize(surface_normal);
+    let vertical_sign = if normal.z > 0.0 { -1.0 } else { 1.0 };
     if config
         .workshop
         .as_ref()
         .is_some_and(|workshop| workshop.top_tip_type == 0)
+        && normal.z.abs() > 1.0e-6
     {
         return Vec3 {
             x: 0.0,
             y: 0.0,
-            z: 1.0,
+            z: vertical_sign,
         };
     }
-    let normal = normalize(surface_normal);
-    // A printable support approaches the contact from below. Orient the
-    // normal to have a positive Z component while preserving perpendicularity.
-    let axis = if normal.z <= 0.0 {
-        Vec3 {
-            x: -normal.x,
-            y: -normal.y,
-            z: -normal.z,
-        }
-    } else {
-        normal
-    };
+    let axis = Vec3 { x: -normal.x, y: -normal.y, z: -normal.z };
     if config.workshop.is_some() {
         // FUN_18010ea80 clamps the approach to 75° from the vertical.
         let (horizontal, vertical) = 75.0_f64.to_radians().sin_cos();
         let projection = axis.x.hypot(axis.y);
-        if axis.z < vertical && projection > 1.0e-6 {
+        if axis.z.abs() < vertical && projection > 1.0e-6 {
             return Vec3 {
                 x: axis.x / projection * horizontal,
                 y: axis.y / projection * horizontal,
-                z: vertical,
+                z: vertical_sign * vertical,
             };
         }
     }
-    if axis.z <= 1.0e-6 {
+    if axis.length_squared() <= 1.0e-12 {
         Vec3 {
             x: 0.0,
             y: 0.0,
@@ -3026,6 +4527,46 @@ fn contact_shoulder(contact: Vec3, surface_normal: Vec3, config: &SupportConfig)
     }
 }
 
+fn workshop_clear_shoulder(
+    index: &CollisionIndex<'_>,
+    contact: Vec3,
+    normal: Vec3,
+    shoulder: Vec3,
+    config: &SupportConfig,
+    workshop: &WorkshopSupportConfig,
+) -> Option<Vec3> {
+    let mut contact_width = workshop.top_contact_width_mm;
+    if workshop.top_ball_contact {
+        contact_width = contact_width.max(workshop.top_ball_diameter_mm);
+    }
+    let radii = [workshop.branch_top_width_mm * 0.5, contact_width * 0.5];
+    let clear = |point| index.contact_link_clear(point, contact, normal, radii);
+    if clear(shoulder) {
+        return Some(shoulder);
+    }
+    if workshop.top_tip_type == 0 {
+        return None;
+    }
+
+    workshop_shoulder_rings(contact, shoulder)
+        .flatten()
+        .find(|&p| p.z > ground_shoulder_floor(config, workshop)
+            && p.z < contact.z && clear(p))
+}
+
+// 0xb790 rotates a circle in the XY plane into the tangent plane of the
+// link. The possible contact positions stay fixed while its shoulder moves.
+fn workshop_shoulder_rings(contact: Vec3, shoulder: Vec3) -> impl Iterator<Item = [Vec3; 12]> {
+    let (x, y) = shoulder_search_axes(normalize(contact - shoulder));
+    static OFFSETS: std::sync::LazyLock<[f64; 7]> = std::sync::LazyLock::new(||
+        std::array::from_fn(|i| (10.0 * (i + 1) as f64).to_radians().tan()));
+    static AZIMUTHS: std::sync::LazyLock<[(f64, f64); 12]> = std::sync::LazyLock::new(||
+        std::array::from_fn(|i| (30.0 * i as f64).to_radians().sin_cos()));
+    OFFSETS.iter().map(move |&offset| {
+        AZIMUTHS.map(|(sin, cos)| add_scaled(add_scaled(shoulder, x, offset * cos), y, offset * sin))
+    })
+}
+
 fn append_contact_tip(
     output: &mut Vec<Triangle>,
     shoulder: Vec3,
@@ -3034,6 +4575,11 @@ fn append_contact_tip(
     radii: [f64; 2],
     config: &SupportConfig,
 ) {
+    if let Some(workshop) = &config.workshop {
+        WorkshopTip::new(workshop, workshop.branch_top_width_mm * 0.5, 1.0, false, false)
+            .append(output, shoulder, contact, config.penetration_mm, section_sides(config));
+        return;
+    }
     let sides = section_sides(config);
     let axis = contact_axis(surface_normal, config);
     let end = Vec3 {
@@ -3042,23 +4588,15 @@ fn append_contact_tip(
         z: contact.z + axis.z * config.penetration_mm,
     };
     let [radius, tip_radius] = radii;
-    let strut = if config.workshop.is_some() {
-        append_workshop_strut
-    } else {
-        append_strut
-    };
     if config.tip_shape == SupportTipShape::Sphere {
-        let ball_radius = config
-            .workshop
-            .as_ref()
-            .map_or(tip_radius, |workshop| workshop.top_ball_diameter_mm * 0.5);
+        let ball_radius = tip_radius;
         // The cap's highest point, not its centre, obeys contact_depth.
         let center = Vec3 {
             x: end.x - axis.x * ball_radius,
             y: end.y - axis.y * ball_radius,
             z: end.z - axis.z * ball_radius,
         };
-        strut(
+        append_strut(
             output,
             shoulder,
             center,
@@ -3073,8 +4611,98 @@ fn append_contact_tip(
             config.radial_segments.max(12) as usize,
         );
     } else {
-        strut(output, shoulder, end, radius, tip_radius, sides);
+        append_strut(output, shoulder, end, radius, tip_radius, sides);
     }
+}
+
+// FUN_18004d5a0 emits the 5 -> 4 segment separately from the tapered
+// 4 -> 3 trunk. The two share a ring unless a flared platform was requested.
+fn append_workshop_foot(
+    output: &mut Vec<Triangle>,
+    top: Vec3,
+    radius: f64,
+    w: &WorkshopSupportConfig,
+    sides: usize,
+) {
+    if top.z <= 1.0e-6 {
+        return;
+    }
+    let [bottom, upper] = if w.platform_connection_enabled {
+        w.platform_radii()
+    } else {
+        [radius; 2]
+    };
+    append_tiered_solid(
+        output,
+        top.x,
+        top.y,
+        &[(0.0, bottom), (top.z, upper)],
+        sides,
+        workshop_ring_phase(sides),
+    );
+}
+
+// Loft the ground link and trunk as one solid. Separate closed frusta
+// leave coincident caps at the raft surface, including on inclined trunks.
+fn append_workshop_ground(
+    output: &mut Vec<Triangle>,
+    start: Vec3,
+    top: Vec3,
+    lower: f64,
+    upper: f64,
+    w: &WorkshopSupportConfig,
+    sides: usize,
+) {
+    let tiers = workshop_ground_tiers(start.z.max(0.0), top.z, lower, upper, w);
+    if tiers.len() < 2 {
+        return;
+    }
+    let mut rings = Vec::with_capacity(tiers.len());
+    for &(z, radius) in &tiers[..tiers.len() - 1] {
+        rings.push(
+            (0..sides)
+                .map(|i| {
+                    let (sin, cos) = (i as f64 * std::f64::consts::TAU / sides as f64 + workshop_ring_phase(sides)).sin_cos();
+                    Vec3 {
+                        x: start.x + radius * cos,
+                        y: start.y + radius * sin,
+                        z,
+                    }
+                })
+                .collect(),
+        );
+    }
+    let (u, v) = workshop_section_axes(normalize(top - start));
+    rings.push(
+        (0..sides)
+            .map(|i| {
+                let (sin, cos) = (i as f64 * std::f64::consts::TAU / sides as f64 + workshop_ring_phase(sides)).sin_cos();
+                add_scaled(add_scaled(top, u, upper * cos), v, upper * sin)
+            })
+            .collect(),
+    );
+    loft_rings(output, &rings, Vec3 { z: 0.0, ..start }, top, sides);
+}
+
+fn workshop_ground_tiers(
+    start: f64,
+    end: f64,
+    lower: f64,
+    upper: f64,
+    w: &WorkshopSupportConfig,
+) -> Vec<(f64, f64)> {
+    let mut tiers = Vec::with_capacity(4);
+    if start > 0.0 {
+        if w.platform_connection_enabled {
+            let [bottom, top] = w.platform_radii();
+            tiers.extend([(0.0, bottom), (start, top)]);
+        } else {
+            tiers.push((0.0, lower));
+        }
+    }
+    tiers.extend([(start, lower), (end, upper)]);
+    tiers.dedup();
+    tiers
 }
 
 fn emit_tree_route(
@@ -3098,24 +4726,8 @@ fn emit_tree_route(
         || (trunk_radius * (1.0 + taper)).min(base_radius),
         |workshop| workshop.trunk_bottom_width_mm * 0.5,
     );
-    let tiers = if config
-        .workshop
-        .as_ref()
-        .is_some_and(|workshop| workshop.platform_connection_enabled)
-    {
-        let workshop = config.workshop.as_ref().unwrap();
-        let slope_height = (base_radius - lower_radius)
-            * workshop.platform_connection_slope_deg.to_radians().tan();
-        let shoulder_z = (base_top - slope_height).max(route.root.z);
-        vec![
-            (route.root.z, base_radius),
-            (shoulder_z, base_radius),
-            (base_top, lower_radius),
-            (transition_top, lower_radius),
-            (trunk_top, trunk_radius),
-        ]
-    } else if config.workshop.is_some() {
-        vec![(route.root.z, lower_radius), (trunk_top, trunk_radius)]
+    let tiers = if let Some(workshop) = &config.workshop {
+        workshop_ground_tiers(base_top, trunk_top, lower_radius, trunk_radius, workshop)
     } else {
         vec![
             (route.root.z, lower_radius),
@@ -3131,23 +4743,57 @@ fn emit_tree_route(
         route.root.y,
         &tiers,
         section_sides(config),
-        if config.shape == SupportShape::Square {
+        if config.workshop.is_some() {
+            workshop_ring_phase(section_sides(config))
+        } else if config.shape == SupportShape::Square {
             std::f64::consts::FRAC_PI_4
         } else {
             0.0
         },
     );
 
+    if let Some(workshop) = &config.workshop {
+        let sides = section_sides(config);
+        let branch_start = workshop.branch_bottom_width_mm * 0.5;
+        let branch_end = workshop.branch_top_width_mm * 0.5;
+        let tip = WorkshopTip::new(workshop, branch_end, 1.0, false, false);
+        let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let mut edges = HashSet::new();
+        let mut joints = HashSet::new();
+        // The primary arm owns the top of the trunk. A merged arm starts
+        // inside its carrier, so only its subsequent joints need spheres.
+        for (path, &index) in route.paths.iter().zip(&route.contact_indices) {
+            let anchor = supports[index];
+            let Some((&join, arm)) = path.split_first() else {
+                continue;
+            };
+            if join.z == trunk_top && joints.insert(key(join)) {
+                let outgoing = if arm.is_empty() { branch_end } else { branch_start };
+                append_workshop_joint(output, join, trunk_radius.max(outgoing));
+            }
+            for pair in path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if edges.insert((key(a), key(b))) {
+                    append_workshop_strut(output, a, b, branch_start, branch_end, sides);
+                }
+            }
+            for (i, &node) in arm.iter().enumerate() {
+                if joints.insert(key(node)) {
+                    let radius = if i + 1 == arm.len() { branch_end } else { branch_start };
+                    append_workshop_joint(output, node, radius);
+                }
+            }
+            let shoulder = *path.last().expect("routed shoulder");
+            append_workshop_contact_tip(output, shoulder, anchor, tip, config, collision);
+        }
+        return;
+    }
+
     let branch_radius = config.branch_diameter_mm * 0.5;
-    let shoulder_radius = config.workshop.as_ref().map_or_else(
-        || {
-            (config.tip_diameter_mm * 0.5
-                + config.tip_height_mm * config.tip_angle_deg.to_radians().tan())
-            .min(branch_radius)
-            .max(config.tip_diameter_mm * 0.5)
-        },
-        |workshop| workshop.branch_top_width_mm * 0.5,
-    );
+    let shoulder_radius = (config.tip_diameter_mm * 0.5
+        + config.tip_height_mm * config.tip_angle_deg.to_radians().tan())
+        .min(branch_radius)
+        .max(config.tip_diameter_mm * 0.5);
     let key = |p: Vec3| {
         [
             (p.x * 10000.0).round() as i64,
@@ -3173,18 +4819,9 @@ fn emit_tree_route(
         } else {
             1.0
         };
-        let lower_radius = config.workshop.as_ref().map_or(branch_radius, |workshop| {
-            workshop.branch_bottom_width_mm * 0.5
-        });
-        let upper_radius = config
-            .workshop
-            .as_ref()
-            .map_or(branch_radius, |workshop| workshop.branch_top_width_mm * 0.5);
+        let radius = (branch_radius * load_scale).min(trunk_radius);
         let (lower, upper) = if a.z <= b.z { (*a, *b) } else { (*b, *a) };
-        for (point, radius) in [
-            (lower, (lower_radius * load_scale).min(trunk_radius)),
-            (upper, (upper_radius * load_scale).min(trunk_radius)),
-        ] {
+        for point in [lower, upper] {
             nodes
                 .entry(key(point))
                 .and_modify(|node| node.1 = node.1.max(radius))
@@ -3197,64 +4834,24 @@ fn emit_tree_route(
                 .entry(key(*first))
                 .and_modify(|n| n.1 = n.1.max(trunk_radius));
         }
-        if config.workshop.is_none()
-            && let Some(last) = path.last()
-        {
+        if let Some(last) = path.last() {
             nodes
                 .entry(key(*last))
                 .and_modify(|n| n.1 = shoulder_radius);
         }
     }
-    // A cylinder cap at the branch centreline can show beyond the faceted
-    // trunk. Use a continuous rounded flare rooted at the actual attachment
-    // coordinate, with a rounded node covering the transition into the trunk.
-    let mut flared_nodes = BTreeMap::new();
     for (a, b, _) in edges.values() {
         let ra = nodes[&key(*a)].1;
         let rb = nodes[&key(*b)].1;
-        let on_trunk = (a.x - route.root.x).hypot(a.y - route.root.y) < 1.0e-6;
-        let leaves_trunk = (b.x - a.x).hypot(b.y - a.y) > 1.0e-6;
-        if config.workshop.is_some() && on_trunk && leaves_trunk {
-            let flare = branch_flare_radius(config).max(ra);
-            let reach = branch_flare_fraction(*a, *b, flare);
-            let profile = [
-                // Bury the cap inside the faceted joint even between its vertices.
-                (0.0, (flare * 0.93).max(ra)),
-                (reach * 0.25, ra + (flare - ra) * 0.84),
-                (reach * 0.5, ra + (flare - ra) * 0.50),
-                (reach * 0.75, ra + (flare - ra) * 0.16),
-                (reach, ra),
-                (1.0, rb),
-            ];
-            append_strut_profile(output, *a, *b, &profile, section_sides(config), true);
-            flared_nodes.insert(key(*a), flare);
-        } else if config.workshop.is_some() {
-            append_workshop_strut(output, *a, *b, ra, rb, section_sides(config));
-        } else {
-            append_strut(output, *a, *b, ra, rb, section_sides(config));
-        }
+        append_strut(output, *a, *b, ra, rb, section_sides(config));
     }
     for (path, index) in route.paths.iter().zip(&route.contact_indices) {
         let shoulder = *path.last().expect("routed shoulder");
         let anchor = supports[*index];
-        if config.workshop.is_some() {
-            nodes.remove(&key(shoulder));
-            let previous = path.iter().rev().nth(1).copied().unwrap_or(route.root);
-            append_workshop_top_joint(
-                output,
-                shoulder,
-                previous,
-                anchor.contact,
-                shoulder_radius,
-                config,
-            );
-        }
-        append_workshop_contact_tip(
-            output, shoulder, anchor, shoulder_radius, config, collision,
-        );
+        append_contact_tip(output, shoulder, anchor.contact, anchor.surface_normal,
+            [shoulder_radius, config.tip_diameter_mm * 0.5], config);
     }
-    for (point_key, (p, r)) in nodes {
-        let r = flared_nodes.get(&point_key).copied().unwrap_or(r);
+    for (p, r) in nodes.into_values() {
         if config.shape == SupportShape::Square {
             append_box_solid(
                 output,
@@ -3275,77 +4872,81 @@ fn emit_tree_route(
     }
 }
 
-/// TreeSupportLib::FUN_18004bdb0 closes a spherical belt around a bend.
-fn append_workshop_top_joint(
-    output: &mut Vec<Triangle>,
-    shoulder: Vec3,
-    previous: Vec3,
-    contact: Vec3,
-    radius: f64,
-    config: &SupportConfig,
-) {
-    if config.workshop.is_none() || radius <= 1.0e-5 {
+// The Workshop print mesh differs from the angle-limited preview belt in
+// TreeSupportLib. Windows PWSZ has a complete sphere around the joint,
+// with meridians every 30° and parallels every 15° in the tree frame.
+fn append_workshop_joint(output: &mut Vec<Triangle>, center: Vec3, radius: f64) {
+    if center.z >= radius {
+        append_workshop_sphere(output, center, radius);
+    }
+}
+
+fn append_workshop_sphere(output: &mut Vec<Triangle>, center: Vec3, radius: f64) {
+    if radius <= 1.0e-5 {
         return;
     }
-    let incoming = normalize(subtract(shoulder, previous));
-    let tip_incoming = normalize(subtract(shoulder, contact));
-    if dot(incoming, incoming) < 0.5 || dot(tip_incoming, tip_incoming) < 0.5 {
-        return;
-    }
-    let bend = std::f64::consts::PI - dot(incoming, tip_incoming).clamp(-1.0, 1.0).acos();
-    let half_bend = bend * 0.5;
-    const LATITUDE_STEP: f64 = 0.09817477315664291;
-    const AZIMUTH_STEP: f64 = 0.20268340408802032;
-    const SECTORS: usize = 31;
-    let first = (((std::f64::consts::FRAC_PI_2 - half_bend) / LATITUDE_STEP).floor() as usize)
-        .min(15);
-    let normal = normalize(cross(incoming, tip_incoming));
-    let direction = if bend < 4.0_f64.to_radians() || dot(normal, normal) < 0.5 {
-        incoming
-    } else {
-        let tangent = cross(tip_incoming, normal);
-        normalize(cross(add_scaled(tangent, tip_incoming, half_bend.atan()), normal))
-    };
-    let (x, y) = workshop_section_axes(direction);
-    let ring = |index: usize| {
-        let latitude = index as f64 * LATITUDE_STEP;
-        let center = add_scaled(shoulder, direction, radius * latitude.cos());
-        let radial = radius * latitude.sin();
-        let vertices: [Vec3; SECTORS] = std::array::from_fn(|i| {
-            let azimuth = i as f64 * AZIMUTH_STEP;
-            add_scaled(
-                add_scaled(center, x, radial * azimuth.cos()),
-                y,
-                radial * azimuth.sin(),
-            )
-        });
-        (center, vertices)
-    };
-    let last = 32 - first;
-    let (top, mut upper) = ring(first);
-    let (bottom, _) = ring(last);
-    let start = output.len();
-    for latitude in first + 1..=last {
-        let (_, lower) = ring(latitude);
-        for i in 0..SECTORS {
-            let j = (i + 1) % SECTORS;
-            output.push(Triangle([upper[i], lower[i], lower[j]]));
-            output.push(Triangle([upper[i], lower[j], upper[j]]));
-            if first > 0 && latitude == first + 1 {
-                output.push(Triangle([top, upper[i], upper[j]]));
-            }
-            if first > 0 && latitude == last {
-                output.push(Triangle([bottom, lower[j], lower[i]]));
-            }
+    static UNIT: std::sync::LazyLock<Vec<Triangle>> = std::sync::LazyLock::new(|| {
+        let mut mesh = Vec::new();
+        append_sphere_sections(&mut mesh, Vec3::default(), 1.0, 12, 12);
+        mesh
+    });
+    output.extend(UNIT.iter().map(|t| Triangle(t.0.map(|v| add_scaled(center, v, radius)))));
+}
+
+#[derive(Clone, Copy)]
+struct WorkshopTip {
+    shoulder: f64,
+    surface: f64,
+    embedded: f64,
+    ball: f64,
+}
+
+impl WorkshopTip {
+    fn new(w: &WorkshopSupportConfig, shoulder: f64, scale: f64, model_root: bool, small: bool) -> Self {
+        let surface = if small {
+            shoulder
+        } else if model_root {
+            (w.top_contact_width_mm * scale).max(w.min_contact_width_mm) * 0.5
+        } else {
+            w.top_contact_width_mm * scale * 0.5
+        };
+        let embedded = if small {
+            surface * 0.5
+        } else if model_root {
+            surface * 0.3
+        } else {
+            w.top_width_mm * scale * 0.5
+        };
+        Self {
+            shoulder, surface, embedded,
+            ball: if w.top_ball_contact {
+                let requested = surface * (w.top_ball_diameter_mm / w.top_contact_width_mm);
+                if small {
+                    shoulder
+                } else if model_root {
+                    requested.min(w.trunk_bottom_width_mm * scale * 0.5)
+                } else {
+                    requested
+                }
+            } else {
+                0.0
+            },
         }
-        upper = lower;
     }
-    if output[start..]
-        .iter()
-        .flat_map(|triangle| triangle.0)
-        .any(|point| point.z < 0.0)
-    {
-        output.truncate(start);
+
+    fn append(self, output: &mut Vec<Triangle>, shoulder: Vec3, contact: Vec3, depth: f64, sides: usize) {
+        let axis = normalize(contact - shoulder);
+        let end = add_scaled(contact, axis, depth);
+        if self.ball > 0.0 {
+            let center = add_scaled(end, axis, -self.ball);
+            append_workshop_sphere(output, center, self.ball);
+        }
+        if depth > 1.0e-9 {
+            append_workshop_strut(output, shoulder, contact, self.shoulder, self.surface, sides);
+            append_workshop_strut(output, contact, end, self.surface, self.embedded, sides);
+        } else {
+            append_workshop_strut(output, shoulder, end, self.shoulder, self.surface, sides);
+        }
     }
 }
 
@@ -3353,13 +4954,11 @@ fn append_workshop_contact_tip(
     output: &mut Vec<Triangle>,
     shoulder: Vec3,
     anchor: SupportAnchor,
-    radius: f64,
+    tip: WorkshopTip,
     config: &SupportConfig,
     collision: &CollisionIndex<'_>,
 ) {
-    let tip_radius = config.workshop.as_ref().map_or(config.tip_diameter_mm, |w| {
-        w.top_contact_width_mm
-    }) * 0.5;
+    let mut penetration = config.penetration_mm;
     if let Some(w) = config.workshop.as_ref()
         && anchor.automatic
         && config.penetration_mm > 0.0
@@ -3368,7 +4967,7 @@ fn append_workshop_contact_tip(
         // Probe the first opposite-facing wall along the actual insertion axis.
         // Allow less embedding when the shell is thinner than the requested
         // depth after applying the thin-wall scale.
-        let axis = contact_axis(anchor.surface_normal, config);
+        let axis = normalize(anchor.contact - shoulder);
         let epsilon = 1.0e-5;
         let reach = (config.penetration_mm / w.thin_wall_distance_scale)
             .max(w.thin_wall_min_distance_mm)
@@ -3386,34 +4985,12 @@ fn append_workshop_contact_tip(
                 false
             });
         }
-        let depth = (thickness * w.thin_wall_distance_scale)
+        penetration = (thickness * w.thin_wall_distance_scale)
             .max(w.thin_wall_min_distance_mm)
             .min(thickness * 0.95)
             .min(config.penetration_mm);
-        if depth < config.penetration_mm - 1.0e-7 {
-            let mut adapted = config.clone();
-            adapted.penetration_mm = depth;
-            // Saved Workshop trees track upEmbedDistanceInPart and upLinkScale
-            // independently. Shortening insertion cannot shrink the whole link.
-            append_contact_tip(
-                output,
-                shoulder,
-                anchor.contact,
-                anchor.surface_normal,
-                [radius, tip_radius],
-                &adapted,
-            );
-            return;
-        }
     }
-    append_contact_tip(
-        output,
-        shoulder,
-        anchor.contact,
-        anchor.surface_normal,
-        [radius, tip_radius],
-        config,
-    );
+    tip.append(output, shoulder, anchor.contact, penetration, section_sides(config));
 }
 
 fn tree_trunk_dimensions(route: &TreeRoute, config: &SupportConfig) -> (f64, f64) {
@@ -3535,7 +5112,7 @@ fn analyze_layers(
             .iter()
             .map(|contour| PolygonQuery::new(contour))
             .collect::<Vec<_>>();
-        if config.auto_island_detection {
+        if config.auto_island_detection && config.automatic_points.is_none() {
             let hole_queries = std::cell::OnceCell::new();
             for (contour, query) in outer.iter().zip(&queries) {
                 let area = signed_polygon_area(contour).abs();
@@ -3607,9 +5184,12 @@ fn analyze_layers(
                     point: SupportPoint {
                         contact_mm: [contact_point.x, contact_point.y, contact_z],
                         base_z_mm: None,
+                        surface_normal: None,
+                        profile: None,
                     },
                     surface_normal,
                     automatic: true,
+                    kind: ContactKind::LowestFace,
                     mandatory: true,
                     risk: if area < config.island_size_threshold_mm2 {
                         0.7
@@ -3652,9 +5232,12 @@ fn analyze_layers(
                                 point: SupportPoint {
                                     contact_mm: [point.x, point.y, z],
                                     base_z_mm: None,
+                                    surface_normal: None,
+                                    profile: None,
                                 },
                                 surface_normal: normal,
                                 automatic: true,
+                                kind: ContactKind::Regular,
                                 mandatory: false,
                                 risk: 1.0,
                             });
@@ -3703,6 +5286,7 @@ fn analyze_layers(
             }
         }
         if config.detect_unsupported_bridges
+            && config.automatic_points.is_none()
             && previous_area > 0.0
             && delta_area > config.maximum_layer_area_mm2 * 0.08
         {
@@ -3731,9 +5315,12 @@ fn analyze_layers(
                         point: SupportPoint {
                             contact_mm: [centroid.x, centroid.y, contact_z],
                             base_z_mm: None,
+                            surface_normal: None,
+                            profile: None,
                         },
                         surface_normal,
                         automatic: true,
+                        kind: ContactKind::Regular,
                         mandatory: false,
                         risk: (delta_area / config.maximum_layer_area_mm2.max(1.0)).sqrt(),
                     });
@@ -3768,6 +5355,7 @@ fn analyze_layers(
     }
     if let Some((area, centroid, z)) = maximum_load_centroid
         && load_factor >= 0.75
+        && config.automatic_points.is_none()
     {
         let contact = surface_near_layer(
             &index,
@@ -3785,9 +5373,12 @@ fn analyze_layers(
                 point: SupportPoint {
                     contact_mm: [centroid.x, centroid.y, contact_z],
                     base_z_mm: None,
+                    surface_normal: None,
+                    profile: None,
                 },
                 surface_normal,
                 automatic: true,
+                kind: ContactKind::Regular,
                 mandatory: false,
                 risk: (area / config.maximum_layer_area_mm2.max(1.0)).sqrt(),
             });
@@ -3831,7 +5422,6 @@ fn polygon_centroid(points: &[Vec2]) -> Option<Vec2> {
     })
 }
 
-#[cfg(test)]
 fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
     if polygon.len() < 3 {
         return false;
@@ -3962,6 +5552,7 @@ fn surface_near_layer(
 /// Distance to the boundary of the eligible downward surface, never to STL
 /// tessellation seams. Adjacent eligible faces cancel their shared edges.
 struct ContactBoundary {
+    threshold: f64,
     segments: Vec<BoundarySegment>,
     cells: HashMap<GridKey, Vec<usize>>,
     cell_size: f64,
@@ -3998,6 +5589,7 @@ impl ContactBoundary {
             }
         }
         let mut result = Self {
+            threshold,
             segments: Vec::new(),
             cells: HashMap::new(),
             cell_size,
@@ -4064,10 +5656,60 @@ impl ContactBoundary {
         false
     }
 
+    // NCSlicer bridge detection. A narrow edge adjoining a critical region
+    // can be just outside the angle threshold, especially on a fillet. Bound
+    // the extra tilt by one expansion offset over the two link lengths.
+    // These samples are separated independently and never seed a ground tree.
+    fn bridge_samples(
+        &self,
+        model: &Mesh,
+        index: &super::spatial::TriangleIndex<'_>,
+        config: &SupportConfig,
+        w: &WorkshopSupportConfig,
+    ) -> Vec<CandidateContact> {
+        if !uses_tree(config) || !config.detect_unsupported_bridges || w.only_ground_supports
+            || self.segments.is_empty() || w.self_support_offset_mm <= 0.0
+            || config.overhang_angle_deg >= 75.0 || w.bottom_max_angle_to_vertical_deg <= 0.0
+        {
+            return Vec::new();
+        }
+        let extra = w.self_support_offset_mm.atan2(w.top_length_mm + w.bottom_length_mm);
+        let angle = (config.overhang_angle_deg + extra.to_degrees()).min(75.0);
+        let outer = Self::new(model, -angle.to_radians().cos(), self.cell_size);
+        // Retry the original border between anchors as well. A small shift
+        // of a sampled point along a fillet can expose a different lower rim.
+        let mut candidates = self.sample(index, config, sampling::MERGE_RADIUS_MM);
+        candidates.extend(outer.sample(index, config, sampling::MERGE_RADIUS_MM)
+            .into_iter().filter(|c| c.surface_normal.z >= self.threshold));
+        candidates.retain_mut(|candidate| {
+            let normal = candidate.surface_normal;
+            if candidate.kind != ContactKind::NarrowBorder {
+                return false;
+            }
+            let [x, y, z] = candidate.point.contact_mm;
+            let p = Vec3 { x, y, z };
+            let reach = (w.self_support_offset_mm + config.contact_offset_mm) / -normal.z;
+            if !self.within(p, reach)
+                || !faces_opposite_wall(index, contact_shoulder(p, normal, config), normal, w)
+            {
+                return false;
+            }
+            candidate.kind = ContactKind::Bridge;
+            candidate.risk = 0.0;
+            true
+        });
+        candidates
+    }
+
     // Traverse welded perimeters in mesh winding order, then use 3D edge
     // lengths so a sloped narrow overhang can receive contacts between XY
     // grid columns. Project each inset back onto the local downward surface.
-    fn sample(&self, model: &Mesh, config: &SupportConfig, pitch: f64) -> Vec<CandidateContact> {
+    fn sample(
+        &self,
+        index: &super::spatial::TriangleIndex<'_>,
+        config: &SupportConfig,
+        pitch: f64,
+    ) -> Vec<CandidateContact> {
         let mut successors = HashMap::<_, Vec<usize>>::new();
         let mut ends = std::collections::HashSet::new();
         for (i, edge) in self.segments.iter().enumerate() {
@@ -4078,53 +5720,84 @@ impl ContactBoundary {
             .filter(|&i| !ends.contains(&boundary_vertex_key(self.segments[i].start)));
         let mut visited = vec![false; self.segments.len()];
         let mut contacts = Vec::new();
-        let index = super::spatial::TriangleIndex::new(model);
-        let threshold = -config.overhang_angle_deg.to_radians().cos();
+        let threshold = self.threshold;
+        // 0x13b3f0 shrinks the projected outline and constructs successive
+        // 0.2 mm contours for strips lost in that operation. 0x12b160 insets
+        // the chosen contour by a further 0.01 mm before tracing upward.
         let inset = config.contact_offset_mm;
+        let rings = ((inset / 0.2).ceil() as usize).min(41);
+        let offsets = std::iter::once(inset)
+            .chain((0..rings).rev().map(|i| i as f64 * 0.2))
+            .map(|r| r + 0.01)
+            .collect::<Vec<_>>();
         for first in first_edges.chain(0..self.segments.len()) {
             if first % 4096 == 0 && super::live::is_cancelled() {
                 return Vec::new();
             }
             let mut current = Some(first);
-            let mut position = pitch * 0.5;
+            // The narrow part may be shorter than a border interval. Test
+            // intermediate surface samples, keeping the regular interval on
+            // areas that accept the full inset.
+            let step = config.workshop.as_ref().map_or(pitch, |w| sampling::sample_pitch(w).min(pitch));
+            let mut next = pitch * 0.5;
+            let mut position = next;
             while let Some(i) = current.filter(|&i| !visited[i]) {
                 let edge = &self.segments[i];
                 visited[i] = true;
                 let delta = subtract(edge.end, edge.start);
                 let length = distance(edge.start, edge.end);
-                let inward = normalize(cross(edge.normal, delta));
+                // Downward faces wind clockwise in XY. Project the inset
+                // onto the plane before querying the actual local surface.
+                let mut inward = normalize(Vec3 { x: delta.y, y: -delta.x, z: 0.0 });
+                inward.z = -dot(edge.normal, inward) / edge.normal.z;
                 while position < length {
-                    let point = add_scaled(add_scaled(edge.start, delta, position / length), inward, inset);
-                    let search = (inset * 0.5).max(0.05);
-                    let low = Vec3 { z: point.z - search, ..point };
-                    let high = Vec3 { z: point.z + search, ..point };
-                    let mut nearest = None;
-                    index.any_hit(low, high, 0.0, |triangle| {
-                        let normal = triangle_normal(triangle);
-                        if normal.z < threshold
-                            && dot(normal, edge.normal) > 0.5
-                            && let Some(z) = vertical_intersection(triangle, point.x, point.y)
-                            && (z - point.z).abs() <= search
-                            && nearest.is_none_or(|(best, _): (f64, Vec3)| (z - point.z).abs() < (best - point.z).abs())
-                        {
-                            nearest = Some((z, normal));
-                        }
-                        false
+                    let border_point = add_scaled(edge.start, delta, position / length);
+                    let mut ring_points = offsets.iter().filter_map(|&offset| {
+                        let point = add_scaled(border_point, inward, offset);
+                        let search = (offset * 0.5).max(0.05);
+                        let low = Vec3 { z: point.z - search, ..point };
+                        let high = Vec3 { z: point.z + search, ..point };
+                        let mut nearest = None;
+                        index.any_hit(low, high, 0.0, |triangle| {
+                            let normal = triangle_normal(triangle);
+                            if normal.z < threshold
+                                && dot(normal, edge.normal) > 0.5
+                                && let Some(z) = vertical_intersection(triangle, point.x, point.y)
+                                && (z - point.z).abs() <= search
+                                && nearest.is_none_or(|(best, _): (f64, Vec3)| (z - point.z).abs() < (best - point.z).abs())
+                            {
+                                nearest = Some((z, normal));
+                            }
+                            false
+                        });
+                        let (z, normal) = nearest?;
+                        let point = Vec3 { z, ..point };
+                        (z > effective_tip_length(config)
+                            && !self.within(point, (offset - 1.0e-5).max(0.0)))
+                        .then_some((point, normal, offset == offsets[0]))
                     });
-                    if let Some((z, normal)) = nearest
-                        && z > effective_tip_length(config)
-                        && !self.within(Vec3 { z, ..point }, (inset - 1.0e-5).max(0.0))
+                    if let Some((point, normal, full_inset)) = ring_points.next()
+                        && (!full_inset || position == next)
                     {
                         contacts.push(CandidateContact {
-                            point: SupportPoint { contact_mm: [point.x, point.y, z], base_z_mm: None },
+                            point: SupportPoint { contact_mm: [point.x, point.y, point.z], base_z_mm: None, surface_normal: None, profile: None },
                             surface_normal: normal,
                             automatic: true,
+                            // Narrow strips need a separate search for a facing shelf.
+                            kind: if full_inset { ContactKind::Regular } else { ContactKind::NarrowBorder },
                             mandatory: false,
                             risk: overhang_severity(normal.z, threshold),
                         });
                     }
-                    position += pitch;
+                    if position == next {
+                        next += pitch;
+                    }
+                    position += step;
+                    if position >= next - 1.0e-8 {
+                        position = next;
+                    }
                 }
+                next -= length;
                 position -= length;
                 current = successors.get(&boundary_vertex_key(edge.end))
                     .and_then(|edges| edges.iter().copied().find(|&next| !visited[next]));
@@ -4132,6 +5805,205 @@ impl ContactBoundary {
         }
         contacts
     }
+}
+
+// TreeSupportLib 4.2.1, 0x107a80. Test the two oriented half-edges
+// against the downward direction and its projection normal to the edge.
+// A third vertex can be below the high endpoint of a sloping ridge.
+fn workshop_lower_ridge(axis: Vec3, left: Vec3, right: Vec3) -> bool {
+    let down = downward_normal();
+    let projected = normalize(cross(cross(axis, down), axis));
+    let side = |n, vertical| dot(cross(n, vertical), axis);
+    let limit = 10.0_f64.to_radians().cos();
+    side(left, down) > 0.0001 && side(right, down) < -0.0001
+        && side(left, projected) > 0.0001 && side(right, projected) < -0.0001
+        && dot(cross(left, right), axis) >= 0.0
+        && (172.0_f64.to_radians().cos()..=limit).contains(&dot(left, right))
+        && [left, right].into_iter().all(|n| {
+            dot(n, projected).abs() <= limit && dot(n, down) <= 3.0_f64.to_radians().cos()
+        })
+}
+
+fn workshop_lowest_edges(
+    model: &Mesh,
+    config: &SupportConfig,
+    workshop: &WorkshopSupportConfig,
+    lowest_vertices: &[CandidateContact],
+) -> Vec<CandidateContact> {
+    struct Edge {
+        start: Vec3,
+        end: Vec3,
+        face: usize,
+        opposite_face: Option<usize>,
+        face_count: usize,
+    }
+
+    let max_slope = 10.0_f64.to_radians().sin();
+    let pitch = workshop.lowest_anchor_distance_mm;
+    let minimum_length = workshop.min_support_line_length_mm.max(pitch);
+    let minimum_spacing = pitch.min(workshop.anchor_distance_mm);
+    let mut surface = None;
+    let mut edges = HashMap::<_, Edge>::new();
+    for (face, &triangle) in model.triangles.iter().enumerate() {
+        if face % 4096 == 0 && super::live::is_cancelled() {
+            return Vec::new();
+        }
+        let [a, b, c] = triangle.0;
+        for (start, end) in [(a, b), (b, c), (c, a)] {
+            let length = distance(start, end);
+            if length <= minimum_length
+                || (start.z - end.z).abs() > length * max_slope
+                || start.z.max(end.z) <= effective_tip_length(config)
+            {
+                continue;
+            }
+            let a = boundary_vertex_key(start);
+            let b = boundary_vertex_key(end);
+            let key = [a.min(b), a.max(b)];
+            edges.entry(key).and_modify(|edge| {
+                edge.face_count += 1;
+                if boundary_vertex_key(edge.end) == a {
+                    edge.opposite_face = Some(face);
+                }
+            }).or_insert(Edge {
+                start, end, face, opposite_face: None, face_count: 1,
+            });
+        }
+    }
+
+    let mut edges = edges.into_iter().filter(|(_, edge)| {
+        edge.face_count == 2 && edge.opposite_face.is_some()
+    }).collect::<Vec<_>>();
+    edges.sort_by_key(|(key, edge)| (edge.face, *key));
+    let mut contacts = Vec::new();
+    let minima = lowest_vertices.iter().map(|contact| {
+        let [x, y, z] = contact.point.contact_mm;
+        boundary_vertex_key(Vec3 { x, y, z })
+    }).collect::<HashSet<_>>();
+    for (_, edge) in edges {
+        let opposite = edge.opposite_face.unwrap();
+        let first = model.triangles[edge.face];
+        let second = model.triangles[opposite];
+        if triangle_area(first) < 0.01 || triangle_area(second) < 0.01 {
+            continue;
+        }
+        let first_normal = triangle_normal(first);
+        let opposite_normal = triangle_normal(second);
+        let vector = edge.end - edge.start;
+        if !workshop_lower_ridge(normalize(vector), first_normal, opposite_normal) {
+            continue;
+        }
+        let normal = add_scaled(first_normal, opposite_normal - first_normal, 0.5);
+        let length = distance(edge.start, edge.end);
+        let span = length - pitch;
+        // The lowest-line pass trims half a pitch from each end, subdivides
+        // the remainder at approximately 0.3 pitches, and skips neighbours.
+        let divisions = (span / (pitch * 0.3) + 1.0e-8).floor() as usize + 1;
+        let step = span / divisions as f64;
+        let stride = (minimum_spacing / step).ceil() as usize;
+        let line_start = contacts.len();
+        // 0x111660 includes both ends of the trimmed segment. At a local
+        // minimum the vertex pass has already occupied the first sample.
+        let level = (edge.end.z - edge.start.z).abs() <= 0.00005;
+        let occupied = |p| level || minima.contains(&boundary_vertex_key(p));
+        let begin = usize::from(occupied(edge.start));
+        let end = divisions + usize::from(!occupied(edge.end));
+        for i in (begin..end).step_by(stride.max(1)) {
+            let p = add_scaled(edge.start, vector, (pitch * 0.5 + step * i as f64) / length);
+            if p.z <= effective_tip_length(config) {
+                continue;
+            }
+            contacts.push(CandidateContact {
+                point: SupportPoint {
+                    contact_mm: [p.x, p.y, p.z],
+                    base_z_mm: None,
+                    surface_normal: None,
+                    profile: None,
+                },
+                surface_normal: normal,
+                automatic: true,
+                kind: ContactKind::LowestLine,
+                mandatory: false,
+                risk: 2.1,
+            });
+        }
+        if workshop.reinforce_lowest_lines && workshop.reinforce_radius_mm > 0.0 {
+            let surface = surface.get_or_insert_with(|| super::spatial::TriangleIndex::new(model));
+            let reinforcement = sampling::reinforce_line(
+                surface, edge.start, edge.end, workshop, effective_tip_length(config),
+                &contacts[line_start..],
+            );
+            contacts.extend(reinforcement);
+        }
+    }
+    contacts
+}
+
+fn workshop_lowest_vertices(
+    model: &Mesh,
+    workshop: &WorkshopSupportConfig,
+) -> Vec<CandidateContact> {
+    struct Vertex {
+        point: Vec3,
+        normal: Vec3,
+        has_lower_neighbour: bool,
+        has_higher_neighbour: bool,
+    }
+
+    const Z_TOLERANCE_MM: f64 = 0.00005;
+    let mut vertices = HashMap::new();
+    for (index, triangle) in model.triangles.iter().enumerate() {
+        if index % 4096 == 0 && super::live::is_cancelled() {
+            return Vec::new();
+        }
+        let normal = triangle_normal(*triangle);
+        for i in 0..3 {
+            let point = triangle.0[i];
+            let a = triangle.0[(i + 1) % 3].z;
+            let b = triangle.0[(i + 2) % 3].z;
+            let vertex = vertices.entry(boundary_vertex_key(point)).or_insert(Vertex {
+                point,
+                normal: Vec3::default(),
+                has_lower_neighbour: false,
+                has_higher_neighbour: false,
+            });
+            vertex.has_lower_neighbour |= a.min(b) < point.z - Z_TOLERANCE_MM;
+            vertex.has_higher_neighbour |= a.max(b) > point.z + Z_TOLERANCE_MM;
+            // attr 5 uses the unit sum of incident unit face normals. Taking
+            // only the steepest face biases the tip on a rounded rim.
+            vertex.normal = add_scaled(vertex.normal, normal, 1.0);
+        }
+    }
+
+    // Workshop first visits lowest vertices of the welded mesh. Consolidate
+    // the local minima at the preset's separate lowest-anchor spacing.
+    let mut contacts: Vec<_> = vertices.into_values()
+        .filter(|v| !v.has_lower_neighbour && v.has_higher_neighbour)
+        .map(|mut v| {
+            v.normal = normalize(v.normal);
+            v
+        })
+        .filter(|v| v.normal.z < -75.0_f64.to_radians().cos())
+        .map(|v| CandidateContact {
+            point: SupportPoint {
+                contact_mm: [v.point.x, v.point.y, v.point.z],
+                base_z_mm: None,
+                surface_normal: None,
+                profile: None,
+            },
+            surface_normal: v.normal,
+            automatic: true,
+            kind: ContactKind::LowestVertex,
+            mandatory: false,
+            risk: 2.0,
+        })
+        .collect();
+    contacts.sort_by(|a, b| {
+        let [ax, ay, az] = a.point.contact_mm;
+        let [bx, by, bz] = b.point.contact_mm;
+        az.total_cmp(&bz).then(ax.total_cmp(&bx)).then(ay.total_cmp(&by))
+    });
+    separate_contacts(contacts, workshop.lowest_anchor_distance_mm.max(0.1), ContactSeparation::Spatial)
 }
 
 fn sample_fraction(x: i64, y: i64, seed: u32, channel: u64) -> f64 {
@@ -4144,6 +6016,26 @@ fn sample_fraction(x: i64, y: i64, seed: u32, channel: u64) -> f64 {
     ((value ^ (value >> 31)) >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+fn contact_risk(
+    point: Vec3,
+    normal: Vec3,
+    wall_index: Option<&super::spatial::TriangleIndex<'_>>,
+    minimum_wall_thickness: f64,
+    severity: f64,
+    global_load_factor: f64,
+) -> f64 {
+    let fragile = wall_index.is_some_and(|index| {
+        let start = add_scaled(point, normal, -1.0e-4);
+        let end = add_scaled(point, normal, -minimum_wall_thickness);
+        index.any_hit(start, end, 0.0, |triangle| segment_intersects_triangle(start, end, triangle))
+    });
+    if fragile {
+        -0.5
+    } else {
+        (severity + global_load_factor * 0.25).clamp(0.0, 2.0)
+    }
+}
+
 fn auto_contacts(
     model: &Mesh,
     config: &SupportConfig,
@@ -4154,12 +6046,73 @@ fn auto_contacts(
     }
     let threshold = -config.overhang_angle_deg.to_radians().cos();
     let pitch = effective_contact_spacing(config);
-    let origin = model.bounds().0;
     let boundary = (config.workshop.is_some() || config.contact_offset_mm > 0.0 || config.edge_reinforcement)
         .then(|| ContactBoundary::new(model, threshold, pitch.max(config.contact_offset_mm)));
     let wall_index = config
         .detect_thin_features
         .then(|| super::spatial::TriangleIndex::new(model));
+    let area = if let (Some(boundary), Some(workshop)) = (&boundary, &config.workshop) {
+        sampling::area_contacts(model, config, boundary, workshop)
+            .into_iter()
+            .map(|(point, normal)| {
+                let risk = contact_risk(
+                    point, normal, wall_index.as_ref(), config.minimum_wall_thickness_mm,
+                    overhang_severity(normal.z, threshold), global_load_factor,
+                );
+                (point, normal, risk)
+            })
+            .collect()
+    } else {
+        grid_contacts(model, config, global_load_factor, boundary.as_ref(), wall_index.as_ref())
+    };
+    let mut contacts = area
+        .into_iter()
+        .map(|(p, surface_normal, risk)| CandidateContact {
+            point: SupportPoint {
+                contact_mm: [p.x, p.y, p.z],
+                base_z_mm: None,
+                surface_normal: None,
+                profile: None,
+            },
+            surface_normal,
+            automatic: true,
+            kind: ContactKind::Regular,
+            mandatory: false,
+            risk,
+        })
+        .collect::<Vec<_>>();
+    if let (Some(boundary), Some(workshop)) = (&boundary, &config.workshop) {
+        let index = super::spatial::TriangleIndex::new(model);
+        contacts.extend(boundary.sample(&index, config, workshop.border_anchor_distance_mm.max(0.1)));
+        contacts.extend(boundary.bridge_samples(model, &index, config, workshop));
+        let vertices = if workshop.reinforce_lowest_points {
+            workshop_lowest_vertices(model, workshop)
+        } else {
+            Vec::new()
+        };
+        contacts.extend(workshop_lowest_edges(model, config, workshop, &vertices));
+        contacts.extend(vertices);
+    }
+    contacts.sort_by(|a, b| {
+        (a.point.contact_mm[2] * 1e6)
+            .round()
+            .total_cmp(&(b.point.contact_mm[2] * 1e6).round())
+            .then_with(|| a.point.contact_mm[0].total_cmp(&b.point.contact_mm[0]))
+            .then_with(|| a.point.contact_mm[1].total_cmp(&b.point.contact_mm[1]))
+    });
+    contacts
+}
+
+fn grid_contacts(
+    model: &Mesh,
+    config: &SupportConfig,
+    global_load_factor: f64,
+    boundary: Option<&ContactBoundary>,
+    wall_index: Option<&super::spatial::TriangleIndex<'_>>,
+) -> Vec<(Vec3, Vec3, f64)> {
+    let threshold = -config.overhang_angle_deg.to_radians().cos();
+    let pitch = effective_contact_spacing(config);
+    let origin = model.bounds().0;
     let mut grid = HashMap::<ContactGridKey, (Vec3, Vec3, f64)>::new();
     let z_step = config.tip_height_mm.max(0.5);
     for (triangle_index, triangle) in model.triangles.iter().enumerate() {
@@ -4216,13 +6169,11 @@ fn auto_contacts(
                 }
                 // Edge reinforcement changes preference inside the legal
                 // region; it must never switch the configured inset off.
-                if boundary
-                    .as_ref()
-                    .is_some_and(|b| b.within(p, config.contact_offset_mm))
+                if boundary.is_some_and(|b| b.within(p, config.contact_offset_mm))
                 {
                     continue;
                 }
-                let near_edge = boundary.as_ref().is_some_and(|b| {
+                let near_edge = boundary.is_some_and(|b| {
                     b.within(p, config.contact_offset_mm + config.minimum_feature_size_mm)
                 });
                 let mut probability = if config.adaptive_support_density {
@@ -4243,57 +6194,19 @@ fn auto_contacts(
                 if config.avoid_visible_surfaces {
                     probability *= 0.75 + 0.25 * severity;
                 }
-                if sample_fraction(ix, iy, config.distribution_seed, 2) >= probability {
+                if sample_fraction(ix, iy, config.distribution_seed, 2) >= probability
+                {
                     continue;
                 }
-                let fragile = wall_index.as_ref().is_some_and(|index| {
-                    let start = Vec3 {
-                        x: x - normal.x * 1e-4,
-                        y: y - normal.y * 1e-4,
-                        z: z - normal.z * 1e-4,
-                    };
-                    let end = Vec3 {
-                        x: x - normal.x * config.minimum_wall_thickness_mm,
-                        y: y - normal.y * config.minimum_wall_thickness_mm,
-                        z: z - normal.z * config.minimum_wall_thickness_mm,
-                    };
-                    index.any_hit(start, end, 0.0, |other| {
-                        segment_intersects_triangle(start, end, other)
-                    })
-                });
-                let risk = if fragile {
-                    -0.5
-                } else {
-                    (severity + global_load_factor * 0.25).clamp(0.0, 2.0)
-                };
+                let risk = contact_risk(
+                    p, normal, wall_index, config.minimum_wall_thickness_mm,
+                    severity, global_load_factor,
+                );
                 grid.insert(key, (p, normal, risk));
             }
         }
     }
-    let mut contacts = grid
-        .into_values()
-        .map(|(p, surface_normal, risk)| CandidateContact {
-            point: SupportPoint {
-                contact_mm: [p.x, p.y, p.z],
-                base_z_mm: None,
-            },
-            surface_normal,
-            automatic: true,
-            mandatory: false,
-            risk,
-        })
-        .collect::<Vec<_>>();
-    if let (Some(boundary), Some(workshop)) = (&boundary, &config.workshop) {
-        contacts.extend(boundary.sample(model, config, workshop.border_anchor_distance_mm.max(0.1)));
-    }
-    contacts.sort_by(|a, b| {
-        (a.point.contact_mm[2] * 1e6)
-            .round()
-            .total_cmp(&(b.point.contact_mm[2] * 1e6).round())
-            .then_with(|| a.point.contact_mm[0].total_cmp(&b.point.contact_mm[0]))
-            .then_with(|| a.point.contact_mm[1].total_cmp(&b.point.contact_mm[1]))
-    });
-    contacts
+    grid.into_values().collect()
 }
 
 fn overhang_severity(normal_z: f64, threshold_normal_z: f64) -> f64 {
@@ -4305,6 +6218,74 @@ fn effective_contact_spacing(config: &SupportConfig) -> f64 {
         config.minimum_support_spacing_mm,
         config.maximum_support_spacing_mm,
     )
+}
+
+// A linked copy can move the outer bevel off the plate even when every
+// trunk still fits. Keep the root positions to rebuild just the raft and
+// perforations in the copy's coordinates using the normal outline rules.
+#[derive(Debug, Clone)]
+pub(super) struct RaftPlan {
+    first: usize,
+    columns: Vec<SupportColumn>,
+}
+
+impl RaftPlan {
+    pub(super) fn bytes(&self) -> usize {
+        self.columns.capacity() * size_of::<SupportColumn>()
+    }
+
+    pub(super) fn transform(&mut self, place: impl Fn(f64, f64) -> [f64; 2]) {
+        for column in &mut self.columns {
+            let p = &mut column.center;
+            [p.x, p.y] = place(p.x, p.y);
+        }
+    }
+
+    pub(super) fn outside(&self, triangles: &[Triangle], build: [f64; 3]) -> bool {
+        triangles[self.first..].iter().flat_map(|t| t.0)
+            .any(|p| p.x.abs() > build[0] * 0.5 || p.y.abs() > build[1] * 0.5)
+    }
+
+    pub(super) fn rebuild(
+        &self, triangles: &mut Vec<Triangle>, config: &super::SlicerConfig,
+    ) -> Result<Vec<RaftHole>> {
+        triangles.truncate(self.first);
+        let roots: Vec<_> = self.columns.iter()
+            .map(|column| Vec2 { x: column.center.x, y: column.center.y }).collect();
+        let workshop = config.supports.workshop.as_ref().expect("Workshop raft profile");
+        append_root_raft(triangles, &roots, &self.columns, &config.supports,
+            workshop, config.machine.build_volume_mm)
+    }
+}
+
+impl GeneratedSupports {
+    pub(super) fn fit_raft(&mut self, config: &super::SlicerConfig) -> Result<()> {
+        if let Some(plan) = &self.raft_plan
+            && plan.outside(&self.mesh.triangles, config.machine.build_volume_mm)
+        {
+            self.raft_holes = plan.rebuild(&mut self.mesh.triangles, config)?;
+        }
+        Ok(())
+    }
+}
+
+fn finish_platform(
+    output: &mut Vec<Triangle>, model: &Mesh, columns: &[SupportColumn], config: &SupportConfig,
+    build: [f64; 3], samples: &[Vec2],
+) -> Result<(Vec<RaftHole>, usize)> {
+    if config.base_type != SupportBaseType::Raft || columns.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if config.workshop.as_ref().is_some_and(|w| w.base_plate_type == WorkshopBasePlateType::ProjectArea) {
+        // Winding carries the projected openings as well as the perforations.
+        // Keep this mesh separate from the positive-only tree primitives.
+        let first = output.len();
+        let holes = projection::append(output, model, columns, config, build, samples)?;
+        for hole in holes { hole.append_walls(output); }
+        return Ok((Vec::new(), output.len() - first));
+    }
+    let holes = append_support_platform(output, model, columns, config, build)?;
+    Ok((holes, 0))
 }
 
 fn append_support_platform(
@@ -4319,6 +6300,9 @@ fn append_support_platform(
             "support platform thickness {:.3} mm exceeds the {:.3} mm build height",
             config.platform_thickness_mm, build_volume_mm[2]
         )));
+    }
+    if config.workshop.as_ref().is_some_and(|w| w.base_plate_type == WorkshopBasePlateType::ProjectArea) {
+        return projection::append(output, model, columns, config, build_volume_mm, &[]);
     }
     // FUN_180039d60 receives the ground-root vector separately from the
     // projected model. The Rectangle / Convex Hull / Minimum Area paths
@@ -4354,33 +6338,18 @@ fn append_support_platform(
             "support platform has no usable area inside the build plate".into(),
         ));
     }
-    if config
-        .workshop
-        .as_ref()
-        .is_some_and(|workshop| workshop.base_plate_type == WorkshopBasePlateType::Rectangle)
+    if let Some(workshop) = &config.workshop
+        && (workshop.base_plate_type == WorkshopBasePlateType::Rectangle
+            || (workshop.base_plate_type == WorkshopBasePlateType::ConvexHull
+                && config.raft_shape == super::SupportRaftShape::ConvexHull))
     {
-        let rect = |bevel: f64| {
-            let left = (min_x - bevel).max(-half_x);
-            let right = (max_x + bevel).min(half_x);
-            let bottom = (min_y - bevel).max(-half_y);
-            let top = (max_y + bevel).min(half_y);
-            vec![
-                Vec2 { x: left, y: bottom },
-                Vec2 {
-                    x: right,
-                    y: bottom,
-                },
-                Vec2 { x: right, y: top },
-                Vec2 { x: left, y: top },
-            ]
+        let roots: Vec<_> = if columns.is_empty() {
+            model.triangles.iter().flat_map(|t| t.0)
+                .map(|p| Vec2 { x: p.x, y: p.y }).collect()
+        } else {
+            columns.iter().map(|c| Vec2 { x: c.center.x, y: c.center.y }).collect()
         };
-        return append_workshop_raft(
-            output,
-            rect(0.0),
-            rect(config.raft_edge_bevel_mm),
-            columns,
-            config,
-        );
+        return append_root_raft(output, &roots, columns, config, workshop, build_volume_mm);
     }
     if config
         .workshop
@@ -4591,6 +6560,72 @@ fn append_support_platform(
     Ok(Vec::new())
 }
 
+pub(super) fn workshop_raft_bevel(height: f64, angle_deg: f64) -> f64 {
+    let run = height / angle_deg.to_radians().tan();
+    if angle_deg > 0.0 && run >= 0.1 { run } else { 0.0 }
+}
+
+// A square join inserts a short edge tangent to the offset circle at
+// each convex corner. Photon Workshop uses the hull of root centres.
+fn workshop_square_offset(hull: &[Vec2], offset: f64, build: [f64; 3]) -> Vec<Vec2> {
+    let normal = |a: Vec2, b: Vec2| {
+        let [dx, dy] = [b.x - a.x, b.y - a.y];
+        let length = dx.hypot(dy);
+        Vec2 { x: dy / length, y: -dx / length }
+    };
+    (0..hull.len()).flat_map(|i| {
+        let corner = hull[i];
+        let p = normal(hull[(i + hull.len() - 1) % hull.len()], corner);
+        let n = normal(corner, hull[(i + 1) % hull.len()]);
+        let turn = (p.x * n.y - p.y * n.x).atan2(p.x * n.x + p.y * n.y);
+        let d = (turn * 0.25).tan();
+        [(p.x - p.y * d, p.y + p.x * d), (n.x + n.y * d, n.y - n.x * d)].map(|(x, y)| Vec2 {
+            x: (corner.x + x * offset).clamp(-build[0] * 0.5, build[0] * 0.5),
+            y: (corner.y + y * offset).clamp(-build[1] * 0.5, build[1] * 0.5),
+        })
+    }).collect()
+}
+
+fn workshop_raft_rectangle(roots: &[Vec2]) -> [Vec2; 4] {
+    let (xmin, ymin, xmax, ymax) = roots.iter().fold(
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        |(xmin, ymin, xmax, ymax), p| {
+            (xmin.min(p.x), ymin.min(p.y), xmax.max(p.x), ymax.max(p.y))
+        },
+    );
+    let [left, right, front, back] = [xmin - 0.1, xmax + 0.1, ymin - 0.1, ymax + 0.1];
+    [(left, front), (right, front), (right, back), (left, back)]
+        .map(|(x, y)| Vec2 { x, y })
+}
+
+fn append_root_raft(
+    output: &mut Vec<Triangle>,
+    roots: &[Vec2],
+    columns: &[SupportColumn],
+    config: &SupportConfig,
+    workshop: &WorkshopSupportConfig,
+    build_volume_mm: [f64; 3],
+) -> Result<Vec<RaftHole>> {
+    let hull = convex_hull(roots);
+    let lower_offset = workshop.base_plate_offset_mm + 0.1;
+    let slope = workshop.base_plate_slope_deg;
+    // FUN_180036bb0 / FUN_180039ed0 offset the upper ring only
+    // when the slot projects at least 0.1 mm onto the XY plane.
+    let bevel = workshop_raft_bevel(workshop.base_plate_height_mm, slope);
+    let upper_offset = lower_offset + bevel;
+    let outline = |offset| {
+        if workshop.base_plate_type == WorkshopBasePlateType::ConvexHull && hull.len() >= 3 {
+            workshop_square_offset(&hull, offset, build_volume_mm)
+        } else {
+            let rectangle = workshop_raft_rectangle(roots);
+            workshop_square_offset(&rectangle, offset, build_volume_mm)
+        }
+    };
+    append_workshop_raft(
+        output, outline(upper_offset), outline(lower_offset), columns, config,
+    )
+}
+
 fn append_workshop_raft(
     output: &mut Vec<Triangle>,
     top: Vec<Vec2>,
@@ -4599,7 +6634,16 @@ fn append_workshop_raft(
     config: &SupportConfig,
 ) -> Result<Vec<RaftHole>> {
     let height = config.platform_thickness_mm;
-    let holes = workshop_perforations(&top, columns, config)?;
+    let hole_outline = if signed_polygon_area(&top) <= signed_polygon_area(&bottom) {
+        &top
+    } else {
+        &bottom
+    };
+    // A square join may collapse to one point at a nearly straight
+    // corner or on the plate limit. A zero-length edge has no inward
+    // normal and must not reject every hole in the plate. Rebuild the
+    // half-planes from the distinct vertices in counter-clockwise order.
+    let holes = workshop_perforations(&convex_hull(hole_outline), columns, config)?;
     append_raft_walls(output, &bottom, &top, height);
     append_raft_cap(output, &top, &holes, height, false)?;
     append_raft_cap(output, &bottom, &holes, 0.0, true)?;
@@ -4614,7 +6658,12 @@ fn append_raft_walls(output: &mut Vec<Triangle>, bottom: &[Vec2], top: &[Vec2], 
         let b = vertex(bottom[next], 0.0);
         let c = vertex(top[next], height);
         let d = vertex(top[i], height);
-        output.extend([Triangle([a, b, c]), Triangle([a, c, d])]);
+        if a != b {
+            output.push(Triangle([a, b, c]));
+        }
+        if c != d {
+            output.push(Triangle([a, c, d]));
+        }
     }
 }
 
@@ -4628,8 +6677,15 @@ fn append_raft_cap(
     z: f64,
     flip: bool,
 ) -> Result<()> {
+    append_raft_caps(output, std::slice::from_ref(&outer), holes, z, flip)
+}
+
+fn append_raft_caps(
+    output: &mut Vec<Triangle>, outlines: &[impl AsRef<[Vec2]>],
+    holes: &[RaftHole], z: f64, flip: bool,
+) -> Result<()> {
     let mut edges = Vec::new();
-    for contour in std::iter::once(outer).chain(holes.iter().map(|hole| hole.contour.as_slice())) {
+    for contour in outlines.iter().map(AsRef::as_ref).chain(holes.iter().map(|hole| hole.contour.as_slice())) {
         for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
             if a.y != b.y {
                 edges.push(if a.y < b.y { (a, b) } else { (b, a) });
@@ -4698,6 +6754,26 @@ fn workshop_perforations(
     columns: &[SupportColumn],
     config: &SupportConfig,
 ) -> Result<Vec<RaftHole>> {
+    // Test signed distances against each inward offset once per grid
+    // point. The bound scales with edge length, including very short joins.
+    let planes: Vec<_> = hull.iter().zip(hull.iter().cycle().skip(1))
+        .filter_map(|(a, b)| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = dx.hypot(dy);
+            (length > 1.0e-9).then_some((*a, dx, dy, length))
+        })
+        .collect();
+    perforation_grid(hull, columns, config, |p, clearance| {
+        planes.iter().all(|&(a, dx, dy, len)| {
+            dx * (p.y - a.y) - dy * (p.x - a.x) >= len * clearance
+        })
+    })
+}
+
+fn perforation_grid(
+    hull: &[Vec2], columns: &[SupportColumn], config: &SupportConfig,
+    inside: impl Fn(Vec2, f64) -> bool,
+) -> Result<Vec<RaftHole>> {
     let mut holes = Vec::new();
     let Some(workshop) = config.workshop.as_ref() else {
         return Ok(holes);
@@ -4706,111 +6782,81 @@ fn workshop_perforations(
         return Ok(holes);
     }
     let radius = workshop.base_hole_radius_mm;
-    let interval = workshop.base_hole_interval_mm.max(0.0);
-    let edge_clearance = radius + interval * 0.5;
+    let interval = workshop.base_hole_interval_mm;
     let sides = workshop.base_hole_edge_number;
+    let honeycomb = workshop.honeycomb_perforation && sides == 6;
     let sin_60 = 3.0_f64.sqrt() * 0.5;
-    let apothem = radius * sin_60;
-    let (pitch_x, offsets) = if workshop.honeycomb_perforation && sides == 6 {
-        // Face the flat sides toward the six neighbouring centres. The rows
-        // are staggered, and each pair of facing sides leaves the same web.
-        // Keep the contours distinct through PWSZ float quantization even
-        // when the configured interval is zero.
-        (
-            2.0 * apothem + interval.max(0.001),
-            [
-                (0.0, radius),
-                (apothem, radius * 0.5),
-                (apothem, -radius * 0.5),
-                (0.0, -radius),
-                (-apothem, -radius * 0.5),
-                (-apothem, radius * 0.5),
-            ]
-            .to_vec(),
-        )
+    let pitch = if honeycomb {
+        let x = 2.0 * radius * sin_60 + interval.max(0.001);
+        [x, x * sin_60]
     } else {
-        (
-            radius * 2.0 + interval,
-            (0..sides)
-                .map(|i| {
-                    let angle = -std::f64::consts::TAU * f64::from(i) / f64::from(sides);
-                    let (sin, cos) = angle.sin_cos();
-                    (radius * cos, radius * sin)
-                })
-                .collect(),
-        )
+        [2.0 * radius + interval; 2]
     };
-    let pitch_y = pitch_x * sin_60;
-    if pitch_x <= 1.0e-6 || pitch_y <= 1.0e-6 {
+    if pitch.iter().any(|&value| value <= 1.0e-6) {
         return Ok(holes);
     }
-    let minimum = Vec2 {
-        x: hull
-            .iter()
-            .map(|point| point.x)
-            .fold(f64::INFINITY, f64::min),
-        y: hull
-            .iter()
-            .map(|point| point.y)
-            .fold(f64::INFINITY, f64::min),
+    let offsets: Vec<_> = (0..sides)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(sides);
+            let (sin, cos) = angle.sin_cos();
+            (radius * sin, radius * cos)
+        })
+        .collect();
+    let (minimum, maximum) = hull.iter().fold(
+        ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+        |(lo, hi), p| ([lo[0].min(p.x), lo[1].min(p.y)], [hi[0].max(p.x), hi[1].max(p.y)]),
+    );
+    let edge_clearance = if honeycomb { radius + interval * 0.5 } else { radius + 0.5 };
+    // Standard Workshop perforations start from the padded AABB and
+    // use square rows. The centre must clear the boundary and actual roots.
+    let inset = if honeycomb { edge_clearance } else { -0.1 };
+    let foot_clearance = if honeycomb {
+        config.base_diameter_mm * 0.5 + radius + interval
+    } else {
+        radius
     };
-    let maximum = Vec2 {
-        x: hull
-            .iter()
-            .map(|point| point.x)
-            .fold(f64::NEG_INFINITY, f64::max),
-        y: hull
-            .iter()
-            .map(|point| point.y)
-            .fold(f64::NEG_INFINITY, f64::max),
+    let cell = |x: f64, y: f64| {
+        GridKey((x / foot_clearance).floor() as i64, (y / foot_clearance).floor() as i64)
     };
-    let foot_clearance = config.base_diameter_mm * 0.5 + radius + interval;
+    let mut feet = HashMap::<GridKey, Vec<Vec3>>::new();
+    for column in columns {
+        let p = column.center;
+        feet.entry(cell(p.x, p.y)).or_default().push(p);
+    }
     let mut row = 0usize;
-    let mut y = minimum.y + edge_clearance;
-    while y <= maximum.y - edge_clearance + 1.0e-9 {
+    let mut y = minimum[1] + inset;
+    while y <= maximum[1] - inset + 1.0e-9 {
         super::live::check_cancelled()?;
-        let mut x = minimum.x + edge_clearance + if row % 2 == 0 { 0.0 } else { pitch_x * 0.5 };
-        while x <= maximum.x - edge_clearance + 1.0e-9 {
-            let point = Vec2 { x, y };
-            if point_inside_convex_with_clearance(point, hull, edge_clearance)
-                && columns.iter().all(|column| {
-                    (column.center.x - x).hypot(column.center.y - y) >= foot_clearance
-                })
-            {
-                if holes.len() >= 12_000 {
-                    return Err(Error::InvalidModel(
-                        "support raft would exceed 12000 holes; increase hole radius or interval"
-                            .into(),
-                    ));
+        let mut x = minimum[0] + inset;
+        if honeycomb && row % 2 != 0 {
+            x += pitch[0] * 0.5;
+        }
+        while x <= maximum[0] - inset + 1.0e-9 {
+            if inside(Vec2 { x, y }, edge_clearance) {
+                let GridKey(i, j) = cell(x, y);
+                let covered = (-1..=1).any(|dx| (-1..=1).any(|dy| {
+                    feet.get(&GridKey(i + dx, j + dy)).is_some_and(|bucket| {
+                        bucket.iter().any(|p| (p.x - x).powi(2) + (p.y - y).powi(2) <= foot_clearance.powi(2))
+                    })
+                }));
+                if !covered {
+                    if holes.len() >= 12_000 {
+                        return Err(Error::InvalidModel(
+                            "support raft would exceed 12000 holes; increase hole radius or interval".into(),
+                        ));
+                    }
+                    holes.push(RaftHole {
+                        height: config.platform_thickness_mm,
+                        contour: offsets.iter().map(|&(dx, dy)| Vec2 { x: x + dx, y: y + dy }).collect(),
+                    });
                 }
-                holes.push(RaftHole {
-                    height: config.platform_thickness_mm,
-                    contour: offsets
-                        .iter()
-                        .map(|&(dx, dy)| Vec2 {
-                            x: x + dx,
-                            y: y + dy,
-                        })
-                        .collect(),
-                });
             }
-            x += pitch_x;
+            x += pitch[0];
         }
         row += 1;
-        y += pitch_y;
+        y += pitch[1];
     }
     Ok(holes)
-}
-
-fn point_inside_convex_with_clearance(point: Vec2, hull: &[Vec2], clearance: f64) -> bool {
-    hull.iter().enumerate().all(|(index, first)| {
-        let second = hull[(index + 1) % hull.len()];
-        let dx = second.x - first.x;
-        let dy = second.y - first.y;
-        let cross = dx * (point.y - first.y) - dy * (point.x - first.x);
-        let distance = cross / dx.hypot(dy).max(1.0e-9);
-        distance >= clearance
-    })
 }
 
 fn convex_hull(points: &[Vec2]) -> Vec<Vec2> {
@@ -5010,14 +7056,55 @@ fn append_box_solid(output: &mut Vec<Triangle>, minimum: Vec3, maximum: Vec3) {
     ]);
 }
 
+fn for_each_workshop_brace(
+    collision: &CollisionIndex<'_>,
+    [left, right]: [SupportColumn; 2],
+    config: &SupportConfig,
+    mut emit: impl FnMut(Vec3, Vec3),
+) -> bool {
+    let workshop = config.workshop.as_ref().expect("Workshop bracing profile");
+    let span = (right.center.x - left.center.x).hypot(right.center.y - left.center.y);
+    if span <= 1.0e-9 {
+        return false;
+    }
+    let radius = workshop.cross_width_mm * 0.5;
+    let rise = span * workshop.cross_angle_deg.to_radians().tan();
+    let top = left.top_z.min(right.top_z) - radius;
+    let bottom = left.bottom_z.max(right.bottom_z) + radius;
+    let mut low = (foundation_top(config) + workshop.cross_start_height_mm).max(bottom);
+    // Each Workshop cell has two crossing members. The space after a
+    // cell is measured from its upper endpoint, independently of the angle.
+    let advance = (rise + workshop.cross_interval_mm)
+        .max(workshop.cross_width_mm)
+        .max(0.05);
+    let mut emitted = false;
+    while low + rise <= top {
+        let high = low + rise;
+        for (start_z, end_z) in [(low, high), (high, low)] {
+            let start = Vec3 { z: start_z, ..left.center };
+            let end = Vec3 { z: end_z, ..right.center };
+            if collision.capsule_clear(start, end, radius) {
+                emit(start, end);
+                emitted = true;
+            }
+            // At 0 degrees the two members coincide.
+            if rise < 1.0e-7 {
+                break;
+            }
+        }
+        low += advance;
+    }
+    emitted
+}
+
 fn append_reinforcements(
     output: &mut Vec<Triangle>,
     model: &Mesh,
     columns: &[SupportColumn],
     config: &SupportConfig,
-) {
+) -> Vec<u8> {
     if columns.len() < 2 {
-        return;
+        return Vec::new();
     }
     let cell_size = config.reinforcement_max_span_mm;
     let maximum_span_squared = config.reinforcement_max_span_mm.powi(2);
@@ -5071,62 +7158,30 @@ fn append_reinforcements(
     let mut degree = vec![0_u8; columns.len()];
     let collision = CollisionIndex::new(model);
     let brace_thickness = config.reinforcement_thickness_mm;
-    let brace_collision_radius = if config.workshop.is_some() {
-        brace_thickness * 0.5
-    } else {
-        brace_thickness * std::f64::consts::FRAC_1_SQRT_2
-    };
+    let brace_collision_radius = brace_thickness * std::f64::consts::FRAC_1_SQRT_2;
     for (_, first, second, bottom, top) in candidates {
         // A sparse degree-two graph stabilizes rows of pillars without
         // generating a dense cage which is difficult to remove after print.
         if degree[first] >= 2 || degree[second] >= 2 {
             continue;
         }
-        let span_height = top - bottom;
-        let horizontal_span = (columns[first].center.x - columns[second].center.x)
-            .hypot(columns[first].center.y - columns[second].center.y);
         if let Some(workshop) = &config.workshop {
-            // In Final_Print/13.11.pwscene every cell starts with two crossed
-            // members. Its next lower endpoint follows the previous upper
-            // endpoint plus crsInterval, independent of the angle.
-            let rise = horizontal_span * workshop.cross_angle_deg.to_radians().tan();
-            let mut low = (foundation_top(config) + workshop.cross_start_height_mm)
-                .max(bottom + brace_collision_radius);
-            let advance = (rise + workshop.cross_interval_mm)
-                .max(brace_thickness)
-                .max(0.05);
-            let mut emitted = false;
-            while low + rise <= top - brace_collision_radius {
-                let high = low + rise;
-                for (start_z, end_z) in [(low, high), (high, low)] {
-                    let start = Vec3 {
-                        z: start_z,
-                        ..columns[first].center
-                    };
-                    let end = Vec3 {
-                        z: end_z,
-                        ..columns[second].center
-                    };
-                    if collision.capsule_clear(start, end, brace_collision_radius) {
-                        append_workshop_strut(
-                            output, start, end, brace_collision_radius,
-                            brace_collision_radius, section_sides(config),
-                        );
-                        emitted = true;
-                    }
-                    // At 0 degrees the two members coincide.
-                    if rise < 1.0e-7 {
-                        break;
-                    }
-                }
-                low += advance;
-            }
-            if emitted {
+            let radius = workshop.cross_width_mm * 0.5;
+            let sides = section_sides(config);
+            if for_each_workshop_brace(
+                &collision,
+                [columns[first], columns[second]],
+                config,
+                |start, end| append_workshop_strut(output, start, end, radius, radius, sides),
+            ) {
                 degree[first] += 1;
                 degree[second] += 1;
             }
             continue;
         }
+        let span_height = top - bottom;
+        let horizontal_span = (columns[first].center.x - columns[second].center.x)
+            .hypot(columns[first].center.y - columns[second].center.y);
         let preferred_cell_height =
             if config.reinforcement_pattern == ReinforcementPattern::Horizontal {
                 config.reinforcement_interval_mm
@@ -5213,6 +7268,7 @@ fn append_reinforcements(
             degree[second] += 1;
         }
     }
+    degree
 }
 
 /// Appends a closed rectangular beam whose top and bottom are parallel to the
@@ -5341,6 +7397,14 @@ fn nearest_surface_normal(
     contact: Vec3,
     tolerance: f64,
 ) -> Option<Vec3> {
+    nearest_surface(index, contact, tolerance).map(|(_, normal)| normal)
+}
+
+fn nearest_surface(
+    index: &super::spatial::TriangleIndex<'_>,
+    contact: Vec3,
+    tolerance: f64,
+) -> Option<(f64, Vec3)> {
     let mut nearest = None::<(f64, Vec3)>;
     index.any_hit(contact, contact, tolerance, |triangle| {
         let distance = point_triangle_distance_squared(contact, triangle);
@@ -5349,7 +7413,25 @@ fn nearest_surface_normal(
         }
         false
     });
-    nearest.map(|(_, normal)| normal)
+    nearest
+}
+
+pub(super) fn recover_legacy_manual_lift(mesh: &Mesh, points: &mut [SupportPoint], lift: f64) -> usize {
+    let index = super::spatial::TriangleIndex::new(mesh);
+    let mut fixed = 0;
+    for point in points.iter_mut().filter(|point| point.surface_normal.is_none()) {
+        let [x, y, z] = point.contact_mm;
+        let old = nearest_surface(&index, Vec3 { x, y, z }, 0.05);
+        let corrected = nearest_surface(&index, Vec3 { x, y, z: z - lift }, 0.05);
+        if corrected.is_some_and(|(distance, _)| old.is_none_or(|old| distance + 1.0e-8 < old.0)) {
+            point.contact_mm[2] -= lift;
+            if let Some(base) = point.base_z_mm.as_mut() && *base > lift {
+                *base -= lift;
+            }
+            fixed += 1;
+        }
+    }
+    fixed
 }
 
 fn highest_surface_below(
@@ -5378,7 +7460,7 @@ fn highest_surface_below(
     highest
 }
 
-fn vertical_intersection(triangle: Triangle, x: f64, y: f64) -> Option<f64> {
+pub(super) fn vertical_intersection(triangle: Triangle, x: f64, y: f64) -> Option<f64> {
     let [a, b, c] = triangle.0;
     let denominator = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
     if denominator.abs() < 1.0e-12 {
@@ -5392,6 +7474,54 @@ fn vertical_intersection(triangle: Triangle, x: f64, y: f64) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn find_manual_shoulder_joint(
+    collision: &CollisionIndex<'_>,
+    shoulder: Vec3,
+    normal: Vec3,
+    config: &SupportConfig,
+    build_volume_mm: [f64; 3],
+    base_z: f64,
+) -> Option<Vec3> {
+    // Take a short branch away from the surface before dropping a vertical
+    // trunk. A sloped trunk ending at the original shoulder can still hit
+    // the part immediately below it.
+    let base_top = base_z + config.base_height_mm;
+    let angle = config.workshop.as_ref().map_or(45.0, |workshop| workshop.branch_min_angle_deg);
+    let slope = angle.clamp(15.0, 75.0).to_radians().tan();
+    let reach = ((shoulder.z - base_top - 0.25) / slope)
+        .min(config.maximum_unsupported_length_mm);
+    if reach <= 0.0 {
+        return None;
+    }
+    let radius = config.trunk_diameter_mm * 0.5 + config.collision_clearance_mm;
+    let base_radius = config.base_diameter_mm * 0.5;
+    let heading = normal.y.atan2(normal.x);
+    let step = (radius * 0.5).max(0.25).max(reach / 32.0);
+    let rings = (reach / step).ceil() as usize;
+    for ring in 1..=rings {
+        let offset = (ring as f64 * step).min(reach);
+        for sector in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8] {
+            let angle = heading + f64::from(sector) * std::f64::consts::TAU / 16.0;
+            let joint = Vec3 {
+                x: shoulder.x + offset * angle.cos(),
+                y: shoulder.y + offset * angle.sin(),
+                z: shoulder.z - offset * slope,
+            };
+            if joint.x.abs() + base_radius > build_volume_mm[0] * 0.5 ||
+                joint.y.abs() + base_radius > build_volume_mm[1] * 0.5
+            {
+                continue;
+            }
+            if collision.capsule_clear(shoulder, joint, radius) &&
+                collision.capsule_clear(joint, Vec3 { z: base_top, ..joint }, radius)
+            {
+                return Some(joint);
+            }
+        }
+    }
+    None
 }
 
 fn find_inclined_pillar_root(
@@ -5458,12 +7588,9 @@ fn append_inclined_pillar(
     contact: Vec3,
     surface_normal: Vec3,
     config: &SupportConfig,
+    joint: Option<Vec3>,
 ) {
-    let sides = if config.shape == SupportShape::Square {
-        4
-    } else {
-        config.radial_segments.max(6) as usize
-    };
+    let sides = section_sides(config);
     let base_radius = config.base_diameter_mm * 0.5;
     let trunk_radius = config.trunk_diameter_mm * 0.5;
     let lower_radius = (trunk_radius * (1.0 + config.pillar_taper)).min(base_radius);
@@ -5471,32 +7598,56 @@ fn append_inclined_pillar(
         z: root.z + config.base_height_mm,
         ..root
     };
-    append_tiered_solid(
-        output,
-        root.x,
-        root.y,
-        &[(root.z, base_radius), (base_top.z, base_radius)],
-        sides,
-        0.0,
-    );
     let mut shoulder = contact_shoulder(contact, surface_normal, config);
     shoulder.z = shoulder.z.max(base_top.z);
-    append_strut(
-        output,
-        base_top,
-        shoulder,
-        lower_radius,
-        trunk_radius,
-        sides,
-    );
-    append_workshop_top_joint(
-        output,
-        shoulder,
-        base_top,
-        contact,
-        trunk_radius,
-        config,
-    );
+    if let Some(w) = &config.workshop {
+        let top = joint.unwrap_or(shoulder);
+        let lower = w.trunk_bottom_width_mm * 0.5;
+        let upper = w.trunk_top_width_mm * 0.5;
+        let branch_start = w.branch_bottom_width_mm * 0.5;
+        let branch_end = w.branch_top_width_mm * 0.5;
+        append_workshop_ground(output, base_top, top, lower, upper, w, sides);
+        if let Some(joint) = joint {
+            append_workshop_strut(output, joint, shoulder, branch_start, branch_end, sides);
+            append_workshop_joint(output, joint, upper.max(branch_start));
+            append_workshop_joint(output, shoulder, branch_end);
+        } else {
+            append_workshop_joint(output, shoulder, upper.max(branch_end));
+        }
+    } else {
+        let foot_bottom = raft_foot_bottom(root.z, config);
+        let has_foot = base_top.z > root.z + 1.0e-9;
+        if has_foot {
+            append_tiered_solid(
+                output,
+                root.x,
+                root.y,
+                &[(foot_bottom, base_radius), (base_top.z, base_radius)],
+                sides,
+                0.0,
+            );
+        }
+        let trunk_bottom = (foot_bottom < root.z).then(|| {
+            if has_foot {
+                base_top.z - SUPPORT_JOIN_OVERLAP_MM.min(config.base_height_mm * 0.25)
+            } else {
+                foot_bottom
+            }
+        });
+        append_strut_profile(
+            output,
+            base_top,
+            joint.unwrap_or(shoulder),
+            &[(0.0, lower_radius), (1.0, trunk_radius)],
+            sides,
+            false,
+            trunk_bottom,
+        );
+        if let Some(joint) = joint {
+            append_strut(output, joint, shoulder, trunk_radius, trunk_radius, sides);
+            append_sphere(output, joint, trunk_radius, sides);
+        }
+    }
     append_contact_tip(
         output,
         shoulder,
@@ -5521,14 +7672,11 @@ fn append_pillar_normal(
 ) {
     let shoulder = contact_shoulder(contact, surface_normal, config);
     let base_on_platform = base_z <= foundation_top(config) + 1.0e-6;
-    let mut lower_trunk_z = if base_on_platform {
+    let lower_trunk_z = if base_on_platform {
         (base_z + config.base_height_mm).min(shoulder.z)
     } else {
         base_z
     };
-    if !base_on_platform && let Some(workshop) = config.workshop.as_ref() {
-        lower_trunk_z = (base_z + workshop.bottom_length_mm).min(shoulder.z);
-    }
     let upper_trunk_z = shoulder.z.max(lower_trunk_z);
     let trunk_radius = config.trunk_diameter_mm * 0.5;
     let tip_radius = config.tip_diameter_mm * 0.5;
@@ -5537,6 +7685,12 @@ fn append_pillar_normal(
     .min(trunk_radius)
     .max(tip_radius);
     let base_radius = config.base_diameter_mm * 0.5;
+    if base_on_platform && uses_tree(config) && config.workshop.is_some() {
+        append_inclined_pillar(
+            output, Vec3 { z: base_z, ..shoulder }, contact, surface_normal, config, None,
+        );
+        return;
+    }
     let lower_radius = match config.shape {
         SupportShape::Branch | SupportShape::Cylinder | SupportShape::Square => {
             (trunk_radius * (1.0 + config.pillar_taper)).min(base_radius)
@@ -5555,39 +7709,48 @@ fn append_pillar_normal(
         0.0
     };
 
+    if !base_on_platform && let Some(w) = config.workshop.as_ref() {
+        let base = Vec3 { z: base_z, ..shoulder };
+        let available = shoulder.z - base_z;
+        if available <= 1.0e-9 {
+            return;
+        }
+        let small = contact.z - base_z <= w.max_small_pillar_height_mm;
+        let length = w.bottom_length_mm.min(if small { available * 0.45 } else { available });
+        let joint = Vec3 { z: base_z + length, ..base };
+        let scale = w.auto_reduction_scale;
+        let radius = |width| (if small { w.small_pillar_width_mm } else { width * scale }) * 0.5;
+        let lower = radius(w.trunk_bottom_width_mm);
+        let upper = radius(w.trunk_top_width_mm);
+        let tip = WorkshopTip::new(w, radius(w.branch_top_width_mm), scale, true, small);
+        let has_shaft = joint.z < shoulder.z - 1.0e-9;
+        let link = WorkshopBottomLink::new(w, base, joint, if has_shaft { lower } else { upper }, scale, small, true);
+        link.append(output, sides);
+        if has_shaft {
+            append_workshop_strut(output, joint, shoulder, lower, upper, sides);
+            append_workshop_joint(output, joint, lower);
+        }
+        append_workshop_joint(output, shoulder, upper.max(tip.shoulder));
+        tip.append(output, shoulder, contact, config.penetration_mm, sides);
+        return;
+    }
+
     let mut tiers = Vec::<(f64, f64)>::new();
     if base_on_platform {
-        tiers.push((base_z, base_radius));
-        let platform_foot = config
-            .workshop
-            .as_ref()
-            .is_some_and(|workshop| workshop.platform_connection_enabled);
-        tiers.push((
-            lower_trunk_z,
-            if platform_foot {
-                lower_radius
-            } else {
-                base_radius
-            },
-        ));
+        let foot_bottom = raft_foot_bottom(base_z, config);
+        if lower_trunk_z > base_z + 1.0e-9 {
+            if foot_bottom < base_z {
+                tiers.push((foot_bottom, base_radius));
+            }
+            tiers.push((base_z, base_radius));
+            tiers.push((lower_trunk_z, base_radius));
+        } else if foot_bottom < base_z {
+            tiers.push((foot_bottom, lower_radius));
+        }
     } else {
-        if let Some(workshop) = config.workshop.as_ref() {
-            let embedded = (base_z - workshop.bottom_distance_in_model_mm).max(0.0);
-            let bottom_tip_radius = workshop.bottom_top_width_mm * 0.5;
-            let bottom_link_radius = workshop.bottom_contact_width_mm * 0.5;
-            tiers.push((embedded, bottom_tip_radius));
-            tiers.push((lower_trunk_z, bottom_link_radius));
-        } else {
-            tiers.push((base_z, lower_radius));
-        }
+        tiers.push((base_z, lower_radius));
     }
-    let bottom_connection = !base_on_platform && config.workshop.is_some();
-    if bottom_connection {
-        let transition_z = (lower_trunk_z + config.trunk_diameter_mm).min(upper_trunk_z);
-        if transition_z > lower_trunk_z + 1.0e-9 {
-            tiers.push((transition_z, lower_radius));
-        }
-    } else if tiers
+    if tiers
         .last()
         .is_none_or(|(z, radius)| (*z - lower_trunk_z).abs() > 1.0e-9 || *radius != lower_radius)
     {
@@ -5602,14 +7765,9 @@ fn append_pillar_normal(
         last.1 = tip_start_radius;
     }
     append_tiered_solid(output, shoulder.x, shoulder.y, &tiers, sides, rotation);
-    append_workshop_top_joint(
-        output,
-        shoulder,
-        Vec3 { z: lower_trunk_z, ..shoulder },
-        contact,
-        tip_start_radius,
-        config,
-    );
+    if config.workshop.is_some() {
+        append_workshop_joint(output, shoulder, tip_start_radius.max(trunk_radius));
+    }
     append_contact_tip(
         output,
         shoulder,
@@ -5643,13 +7801,6 @@ fn append_tiered_solid(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    for pair in rings.windows(2) {
-        for index in 0..sides {
-            let next = (index + 1) % sides;
-            output.push(Triangle([pair[0][index], pair[0][next], pair[1][next]]));
-            output.push(Triangle([pair[0][index], pair[1][next], pair[1][index]]));
-        }
-    }
     let bottom = Vec3 {
         x,
         y,
@@ -5660,6 +7811,19 @@ fn append_tiered_solid(
         y,
         z: tiers.last().expect("pillar has tiers").0,
     };
+    loft_rings(output, &rings, bottom, top, sides);
+}
+
+fn loft_rings(
+    output: &mut Vec<Triangle>, rings: &[Vec<Vec3>], bottom: Vec3, top: Vec3, sides: usize,
+) {
+    for pair in rings.windows(2) {
+        for index in 0..sides {
+            let next = (index + 1) % sides;
+            output.push(Triangle([pair[0][index], pair[0][next], pair[1][next]]));
+            output.push(Triangle([pair[0][index], pair[1][next], pair[1][index]]));
+        }
+    }
     for index in 0..sides {
         let next = (index + 1) % sides;
         output.push(Triangle([bottom, rings[0][next], rings[0][index]]));
@@ -5668,7 +7832,7 @@ fn append_tiered_solid(
     }
 }
 
-fn append_strut(
+pub(super) fn append_strut(
     output: &mut Vec<Triangle>,
     start: Vec3,
     end: Vec3,
@@ -5683,6 +7847,7 @@ fn append_strut(
         &[(0.0, start_radius), (1.0, end_radius)],
         sides,
         false,
+        None,
     );
 }
 
@@ -5695,13 +7860,114 @@ fn append_workshop_strut(
     sides: usize,
 ) {
     append_strut_profile(
-        output, start, end, &[(0.0, lower_radius), (1.0, upper_radius)], sides, true,
+        output,
+        start,
+        end,
+        &[(0.0, lower_radius), (1.0, upper_radius)],
+        sides,
+        true,
+        None,
     );
+}
+
+struct WorkshopBottomLink {
+    base: Vec3,
+    joint: Vec3,
+    embedded: Vec3,
+    tip_radius: f64,
+    surface_radius: f64,
+    shaft_radius: f64,
+    ball_radius: f64,
+}
+
+impl WorkshopBottomLink {
+    fn new(
+        w: &WorkshopSupportConfig,
+        base: Vec3,
+        joint: Vec3,
+        shaft_radius: f64,
+        scale: f64,
+        small: bool,
+        use_minimum: bool,
+    ) -> Self {
+        let axis = normalize(subtract(joint, base));
+        let requested_depth = if small {
+            w.small_pillar_width_mm * 0.5
+        } else {
+            w.bottom_distance_in_model_mm
+        };
+        let depth = requested_depth.min(if axis.z > 0.0 {
+            (base.z / axis.z).max(0.0)
+        } else {
+            f64::INFINITY
+        });
+        let minimum = if use_minimum { w.min_contact_width_mm } else { 0.0 };
+        let (surface_radius, tip_radius) = if small {
+            (shaft_radius, shaft_radius * 0.5)
+        } else {
+            (
+                (w.bottom_contact_width_mm * scale).max(minimum) * 0.5,
+                (w.top_contact_width_mm * scale).max(minimum) * 0.15,
+            )
+        };
+        Self {
+            base,
+            joint,
+            embedded: add_scaled(base, axis, -depth),
+            shaft_radius,
+            tip_radius,
+            surface_radius,
+            ball_radius: if w.bottom_ball_contact {
+                if small {
+                    shaft_radius
+                } else {
+                    (surface_radius * (w.bottom_ball_diameter_mm / w.bottom_contact_width_mm))
+                        .min(shaft_radius)
+                }
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn append(&self, output: &mut Vec<Triangle>, sides: usize) {
+        let length = distance(self.base, self.joint);
+        if length <= 1.0e-9 {
+            return;
+        }
+        let axis = normalize(subtract(self.joint, self.base));
+        let mut start = self.embedded;
+        if self.ball_radius > 0.0 {
+            let center = add_scaled(self.embedded, axis, self.ball_radius);
+            append_workshop_sphere(output, center, self.ball_radius);
+            if dot(subtract(center, self.base), axis) < 0.0 {
+                start = center;
+            } else {
+                start = self.base;
+            }
+        }
+        let depth = distance(start, self.base);
+        // Workshop has a narrow embedded tip and a second taper from the
+        // surface contact to the full-width shaft at the lower junction.
+        if depth > 1.0e-9 {
+            append_strut_profile(
+                output,
+                start,
+                self.joint,
+                &[(0.0, self.tip_radius), (depth / (depth + length), self.surface_radius), (1.0, self.shaft_radius)],
+                sides,
+                true,
+                None,
+            );
+        } else {
+            append_workshop_strut(output, self.base, self.joint, self.surface_radius, self.shaft_radius, sides);
+        }
+    }
 }
 
 /// Sections start on local +X, then rotate through the shortest arc from +Z
 /// to the segment direction, as in FUN_18004abb0.
-fn workshop_section_axes(direction: Vec3) -> (Vec3, Vec3) {
+fn shoulder_search_axes(direction: Vec3) -> (Vec3, Vec3) {
     let Vec3 { x, y, z } = direction;
     if 1.0 + z < 1.0e-12 {
         return (Vec3 { x: -1.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 });
@@ -5714,6 +7980,23 @@ fn workshop_section_axes(direction: Vec3) -> (Vec3, Vec3) {
     )
 }
 
+// The Workshop cylinder shader uses two cross products with the first
+// non-parallel basis axis. For a unit vector, X and Y cover all cases.
+// Factoring out the half-turn keeps the original ordering for even rings.
+fn workshop_section_axes(direction: Vec3) -> (Vec3, Vec3) {
+    let Vec3 { x, y, z } = direction;
+    let v = normalize(if y * y + z * z > 0.001 {
+        Vec3 { x: 0.0, y: z, z: -y }
+    } else {
+        Vec3 { x: -z, y: 0.0, z: x }
+    });
+    (cross(v, direction), v)
+}
+
+fn workshop_ring_phase(sides: usize) -> f64 {
+    if sides % 2 == 0 { 0.0 } else { std::f64::consts::PI }
+}
+
 fn append_strut_profile(
     output: &mut Vec<Triangle>,
     start: Vec3,
@@ -5721,6 +8004,7 @@ fn append_strut_profile(
     profile: &[(f64, f64)],
     sides: usize,
     workshop: bool,
+    bottom_plane_z: Option<f64>,
 ) {
     let axis = Vec3 {
         x: end.x - start.x,
@@ -5751,15 +8035,15 @@ fn append_strut_profile(
     };
     let (first, second, phase) = if workshop {
         let (first, second) = workshop_section_axes(direction);
-        (first, second, 0.0)
+        (first, second, workshop_ring_phase(sides))
     } else {
         let first = normalize(cross(direction, reference));
-        (first, normalize(cross(direction, first)), 0.5)
+        (first, normalize(cross(direction, first)), std::f64::consts::PI / sides as f64)
     };
     let ring = |center: Vec3, radius: f64| {
         (0..sides)
             .map(|index| {
-                let angle = (index as f64 + phase) * std::f64::consts::TAU / sides as f64;
+                let angle = index as f64 * std::f64::consts::TAU / sides as f64 + phase;
                 Vec3 {
                     x: center.x + radius * (first.x * angle.cos() + second.x * angle.sin()),
                     y: center.y + radius * (first.y * angle.cos() + second.y * angle.sin()),
@@ -5769,9 +8053,17 @@ fn append_strut_profile(
             .collect::<Vec<_>>()
     };
     let mut bottom = ring(start, profile[0].1);
+    let mut cap_center = start;
+    if let Some(z) = bottom_plane_z {
+        // A flat start keeps even an inclined trunk's entire cap inside the base.
+        cap_center.z = z;
+        for vertex in &mut bottom {
+            vertex.z = z;
+        }
+    }
     for index in 0..sides {
         let next = (index + 1) % sides;
-        output.push(Triangle([start, bottom[next], bottom[index]]));
+        output.push(Triangle([cap_center, bottom[next], bottom[index]]));
     }
     for &(fraction, radius) in &profile[1..] {
         let top = ring(add_scaled(start, axis, fraction), radius);
@@ -5788,8 +8080,17 @@ fn append_strut_profile(
     }
 }
 
-fn append_sphere(output: &mut Vec<Triangle>, center: Vec3, radius: f64, sides: usize) {
-    let latitudes = (sides / 2).max(4);
+pub(super) fn append_sphere(output: &mut Vec<Triangle>, center: Vec3, radius: f64, sides: usize) {
+    append_sphere_sections(output, center, radius, sides, (sides / 2).max(4));
+}
+
+fn append_sphere_sections(
+    output: &mut Vec<Triangle>,
+    center: Vec3,
+    radius: f64,
+    sides: usize,
+    latitudes: usize,
+) {
     let rings = (1..latitudes)
         .map(|latitude| {
             let polar = latitude as f64 * std::f64::consts::PI / latitudes as f64;
@@ -5835,7 +8136,7 @@ fn append_sphere(output: &mut Vec<Triangle>, center: Vec3, radius: f64, sides: u
     }
 }
 
-fn segment_triangle_distance_squared(start: Vec3, end: Vec3, triangle: Triangle) -> f64 {
+pub(super) fn segment_triangle_distance_squared(start: Vec3, end: Vec3, triangle: Triangle) -> f64 {
     if segment_intersects_triangle(start, end, triangle) {
         return 0.0;
     }
@@ -5851,7 +8152,7 @@ fn segment_intersects_triangle(start: Vec3, end: Vec3, triangle: Triangle) -> bo
     triangle_intersection_fraction(start, end, triangle).is_some()
 }
 
-fn triangle_intersection_fraction(start: Vec3, end: Vec3, triangle: Triangle) -> Option<f64> {
+pub(super) fn triangle_intersection_fraction(start: Vec3, end: Vec3, triangle: Triangle) -> Option<f64> {
     let [a, b, c] = triangle.0;
     let direction = subtract(end, start);
     let edge_ab = subtract(b, a);
@@ -5878,7 +8179,7 @@ fn triangle_intersection_fraction(start: Vec3, end: Vec3, triangle: Triangle) ->
         .then_some(along_segment)
 }
 
-fn point_triangle_distance_squared(point: Vec3, triangle: Triangle) -> f64 {
+pub(super) fn point_triangle_distance_squared(point: Vec3, triangle: Triangle) -> f64 {
     let [a, b, c] = triangle.0;
     let ab = subtract(b, a);
     let ac = subtract(c, a);
@@ -6183,16 +8484,83 @@ mod tests {
         );
         let model = Mesh { triangles };
         let mut config = SupportConfig::heavy().with_workshop_parameters();
+        config.workshop.as_mut().unwrap().reinforce_lowest_points = false;
         let contacts = auto_contacts(&model, &config, 0.0);
-        assert!(contacts.len() >= 8);
-        assert!(contacts.iter().all(|contact| {
+        assert!(contacts.iter().filter(|contact| {
             let [x, y, z] = contact.point.contact_mm;
             (0.5 - 1.0e-6..=0.75 + 1.0e-6).contains(&x)
                 && (0.5 - 1.0e-6..=19.5 + 1.0e-6).contains(&y)
                 && (z - 5.0).abs() < 1.0e-6
+        }).count() >= 8);
+
+        let mut triangles = Vec::new();
+        append_box_solid(
+            &mut triangles,
+            Vec3 { x: 0.0, y: 0.0, z: 5.0 },
+            Vec3 { x: 0.3, y: 20.0, z: 6.0 },
+        );
+        let thin = auto_contacts(&Mesh { triangles }, &config, 0.0);
+        assert!(thin.len() >= 8);
+        assert!(thin.iter().all(|contact| {
+            let [x, y, z] = contact.point.contact_mm;
+            (0.0..=0.3).contains(&x) && (0.0..=20.0).contains(&y) && (z - 5.0).abs() < 1.0e-6
         }));
         config.workshop = None;
         assert!(auto_contacts(&model, &config, 0.0).is_empty());
+    }
+
+    #[test]
+    fn workshop_lowest_edge_uses_measured_spacing_and_keeps_adjacent_raft_trees() {
+        let points = [0.0, 20.0].into_iter().flat_map(|x| {
+            [(0.0, 5.0), (4.0, 11.0), (-4.0, 11.0)]
+                .map(|(y, z)| Vec3 { x, y, z })
+        }).collect::<Vec<_>>();
+        let faces = [
+            [0, 2, 1], [0, 1, 4], [0, 4, 3], [1, 2, 5],
+            [1, 5, 4], [2, 0, 3], [2, 3, 5], [3, 4, 5],
+        ];
+        let mesh = Mesh {
+            triangles: faces.map(|face| Triangle(face.map(|i| points[i]))).into(),
+        };
+        let mut config = SupportConfig::heavy();
+        config.enabled = true;
+        let workshop = config.workshop.as_mut().unwrap();
+        workshop.trunk_bottom_width_mm = 2.2;
+        workshop.reinforce_lowest_points = false;
+        workshop.reinforce_lowest_lines = false;
+        let mut cache = SupportCache::default();
+        let result = generate_supports_cached(
+            &mesh, &config, [100.0, 100.0, 100.0], 0.05, None, &mut cache,
+        ).unwrap();
+        assert_eq!(result.count, 11);
+        for i in 0..11 {
+            let x = 25.0 / 21.0 + f64::from(i) * 37.0 / 21.0;
+            assert!(result.automatic_points.iter().any(|point| {
+                let [px, y, z] = point.contact_mm;
+                (px - x).abs() < 1.0e-5 && y.abs() < 1.0e-6 && (z - 5.0).abs() < 1.0e-6
+            }));
+        }
+
+        config.workshop.as_mut().unwrap().min_support_line_length_mm = 30.0;
+        let filtered = generate_supports_cached(
+            &mesh, &config, [100.0, 100.0, 100.0], 0.05, None, &mut cache,
+        ).unwrap();
+        assert_eq!(filtered.count, 0);
+    }
+
+    #[test]
+    fn tapered_clearance_uses_the_local_radius_and_checks_the_interior() {
+        let p = |x, y, z| Vec3 { x, y, z };
+        let shaft = SupportSpan::tapered(p(0., 0., 0.), p(0., 0., 10.), 1.1, 0.8);
+        let cross = |z| SupportSpan::new(p(-2., 1.1, z), p(2., 1.1, z), 0.2);
+        for (z, hits) in [(0., true), (5., true), (10., false)] {
+            assert_eq!(shaft.intersects(cross(z), 0.), hits);
+            assert_eq!(cross(z).intersects(shaft, 0.), hits);
+        }
+        let mesh = Mesh { triangles: vec![Triangle([p(-1., 1., 9.), p(1., 1., 9.), p(0., 2., 9.)])] };
+        let index = CollisionIndex::new(&mesh);
+        assert!(index.tapered_shaft_clear(shaft.start, shaft.end, [1.1, 0.8], false));
+        assert!(!index.tapered_shaft_clear(shaft.start, shaft.end, [0.8, 1.1], false));
     }
 
     #[test]
@@ -6203,6 +8571,38 @@ mod tests {
         let crossing = |z| SupportSpan::new(p(7.0, -7.0, z), p(-7.0, 7.0, z), 0.5);
         assert!(!obstacles.clear(crossing(3.0)));
         assert!(obstacles.clear(crossing(5.0)));
+    }
+
+    #[test]
+    fn neighbouring_trunks_can_join_on_a_common_raft_without_exempting_arms() {
+        let mut config = SupportConfig::named_preset("heavy").unwrap();
+        let base = Vec3 {
+            z: foundation_top(&config),
+            ..Vec3::default()
+        };
+        let shaft = |x| {
+            let root = Vec3 { x, ..base };
+            trunk_spans(root, Vec3 { z: 8.0, ..root }, &config)[1]
+        };
+        let a = shaft(0.0);
+        let b = shaft(1.3);
+        assert!(shared_raft(&config));
+        assert!(a.collides(b));
+        assert!(a.on_common_raft(true).collides(b));
+        assert!(!a.on_common_raft(true).collides(b.on_common_raft(true)));
+        config
+            .workshop
+            .as_mut()
+            .unwrap()
+            .platform_connection_enabled = true;
+        assert!(!shared_raft(&config));
+        config
+            .workshop
+            .as_mut()
+            .unwrap()
+            .platform_connection_enabled = false;
+        config.base_type = SupportBaseType::IndividualFeet;
+        assert!(!shared_raft(&config));
     }
 
     #[test]
@@ -6221,32 +8621,703 @@ mod tests {
             },
             surface_normal: downward_normal(),
             base_z: root.z,
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
             automatic: false,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 0.0,
-        };
-        let route = TreeRoute {
-            root,
-            paths: vec![vec![shoulder]],
-            contact_indices: vec![0],
-            load: 1.0,
         };
         let model = Mesh {
             triangles: Vec::new(),
         };
+        let collision = CollisionIndex::new(&model);
+        let workshop = config.workshop.as_ref().unwrap();
+        let build = [200.0, 120.0, 100.0];
+        let mut obstacles = SupportObstacles::default();
+        let route = find_workshop_ground_route(
+            0, anchor, workshop.min_spacing_from_model_mm, &config, build, &collision, &obstacles, 0.05,
+        ).unwrap();
+        assert_eq!(route.paths, [vec![shoulder]]);
         let mut output = Vec::new();
         emit_tree_route(
             &mut output,
             &route,
             &[anchor],
             &config,
-            &CollisionIndex::new(&model),
+            &collision,
         );
-        let width = config.workshop.as_ref().unwrap().branch_top_width_mm;
-        assert!(output.iter().flat_map(|triangle| triangle.0).any(|point| {
-            (point.z - shoulder.z - width * 0.5 * (std::f64::consts::PI / 32.0).sin()).abs() < 1.0e-6
-                && point.x.hypot(point.y) > width * 0.49
+        let width = config.workshop.as_ref().unwrap().trunk_top_width_mm;
+        for sign in [-1.0, 1.0] {
+            let pole = Vec3 { z: shoulder.z + sign * width * 0.5, ..shoulder };
+            assert!(output.iter().flat_map(|t| t.0).any(|p| distance(p, pole) < 1.0e-8));
+        }
+
+        obstacles.insert(SupportSpan::new(root, Vec3 { z: 2.0, ..root }, 0.8));
+        let route = find_workshop_ground_route(
+            0, anchor, workshop.min_spacing_from_model_mm, &config, build, &collision, &obstacles, 0.05,
+        ).unwrap();
+        let [joint, end] = route.paths[0].as_slice() else {
+            panic!("a blocked vertical root needs one inclined branch");
+        };
+        let horizontal = (end.x - joint.x).hypot(end.y - joint.y);
+        assert!((end.z - joint.z - horizontal).abs() < 1.0e-8);
+        let length = distance(*end, *joint);
+        assert!((length - length.round()).abs() < 1.0e-8);
+    }
+
+    #[test]
+    fn workshop_model_roots_flare_from_the_surface_to_the_adaptive_shaft() {
+        for config in [SupportConfig::medium(), SupportConfig::heavy()] {
+            let config = config.with_workshop_parameters();
+            let w = config.workshop.as_ref().unwrap();
+            assert!(!w.bottom_ball_contact);
+            let preview = preview_model_connection(&config).unwrap();
+            let base = preview["base"].as_f64().unwrap();
+            let points = preview["vertices"].as_array().unwrap();
+            let has_ring = |z: f64, radius: f64| {
+                points.chunks_exact(3).any(|p| {
+                    let [x, y, height] = std::array::from_fn(|i| p[i].as_f64().unwrap());
+                    (height - z).abs() < 1.0e-8 && (x.hypot(y) - radius).abs() < 1.0e-8
+                })
+            };
+            // The six-mm preview leaves 1 mm for the shaft after the two
+            // contact links, less than the configured trunk diameter.
+            let scale = (1.0 / w.trunk_bottom_width_mm).max(0.5);
+            let surface = (w.bottom_contact_width_mm * scale).max(w.min_contact_width_mm) * 0.5;
+            let top_surface = (w.top_contact_width_mm * scale).max(w.min_contact_width_mm) * 0.5;
+            assert!(has_ring(base - w.bottom_distance_in_model_mm, top_surface * 0.3));
+            assert!(has_ring(base, surface));
+            assert!(has_ring(base + w.bottom_length_mm, w.trunk_bottom_width_mm * scale * 0.5));
+
+            let mut w = w.clone();
+            w.bottom_ball_contact = true;
+            let lower = Vec3 { z: base, ..Vec3::default() };
+            let joint = Vec3 { z: base + w.bottom_length_mm, ..lower };
+            let link = WorkshopBottomLink::new(&w, lower, joint, w.trunk_bottom_width_mm * 0.5, 1.0, false, true);
+            let mut output = Vec::new();
+            link.append(&mut output, section_sides(&config));
+            let center = Vec3 { z: link.embedded.z + link.ball_radius, ..lower };
+            assert!(output.iter().filter(|t| t.0.iter().all(|&p|
+                (distance(center, p) - link.ball_radius).abs() < 1.0e-8)).count() > 100);
+        }
+    }
+
+    fn model_root_fixture() -> super::super::workshop::TreeGroup {
+        use super::super::workshop::{SupportTree, TreeEdge, TreeGroup, TreeNode};
+        let nodes = [(5, [0.0, 0.0, 8.0]), (4, [1.0, 0.0, 10.0]), (3, [1.0, 0.0, 15.0])];
+        let tree = SupportTree {
+            id: 1,
+            config_id: 0,
+            support_tip_id: 1,
+            is_valid: true,
+            is_ground_tree: false,
+            is_merge_from: false,
+            is_merge_to: false,
+            merge_to_tree_id: -1,
+            node_map: nodes.into_iter().map(|(attribute, point)| {
+                let id = i64::from(attribute);
+                (id, TreeNode { id, attribute, point, extra: Default::default() })
+            }).collect(),
+            connects: [(5, 4), (4, 3)].map(|(parent, child)|
+                TreeEdge { parent, child, extra: Default::default() }).into(),
+            extra: Default::default(),
+        };
+        TreeGroup {
+            base_config: 0,
+            model_config_id: 0,
+            config: serde_json::Value::Null,
+            invert_matrix: [0.0; 16],
+            tree_map: vec![(1, tree)],
+            support_tip_map: Vec::new(),
+            cross_bar_map: Vec::new(),
+            project_points: serde_json::Value::Null,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn short_and_reduced_supports_keep_the_printed_diameters() {
+        let config = SupportConfig::named_preset("heavy").unwrap();
+        let mut group = model_root_fixture();
+        let tree = &mut group.tree_map[0].1;
+        tree.node_map.push((0, super::super::workshop::TreeNode {
+            id: 0, attribute: 0, point: [1.0, 0.0, 17.0], extra: Default::default(),
         }));
+        tree.connects.push(super::super::workshop::TreeEdge {
+            parent: 3, child: 0, extra: Default::default(),
+        });
+        tree.extra.insert("isAdaptivePara".into(), true.into());
+        tree.extra.insert("upLinkScale".into(), 0.5.into());
+        // Parameters from 13.11 (short internal column) and 9.11
+        // (reduced branch on a ground tree). Values are full diameters.
+        for (small, whole, reduction, contact, shaft) in [
+            (true, 0.25, 0.90909088, 0.5, 0.5),
+            (false, 0.5, 0.72727275, 0.35, 1.6 * 0.5 * 0.72727275),
+        ] {
+            let tree = &mut group.tree_map[0].1;
+            tree.is_ground_tree = !small;
+            tree.extra.insert("isSmallPillar".into(), small.into());
+            tree.extra.insert("wholeScale".into(), whole.into());
+            tree.extra.insert("retrogradeScale".into(), reduction.into());
+            let result = render_saved_trees(
+                &Mesh { triangles: Vec::new() }, &group, &config, [200.0, 120.0, 200.0],
+                |[x, y, z]| Vec3 { x, y, z }, Vec::new(),
+            ).unwrap();
+            let width = |z: f64| {
+                result.mesh.triangles.iter().flat_map(|t| t.0)
+                    .filter(|p| (p.z - z).abs() < 1.0e-8)
+                    .map(|p| 2.0 * (p.x - 1.0).hypot(p.y)).fold(0.0, f64::max)
+            };
+            assert!((width(17.0) - contact).abs() < 1.0e-7);
+            assert!((width(15.0) - shaft).abs() < 1.0e-7);
+        }
+    }
+
+    #[test]
+    fn internal_profile_uses_shortest_link_and_limits_contact_balls() {
+        let mut w = WorkshopSupportConfig::heavy();
+        w.trunk_bottom_width_mm = 2.2;
+        w.top_ball_contact = true;
+        w.bottom_ball_contact = true;
+        w.top_ball_diameter_mm = 5.0;
+        w.bottom_ball_diameter_mm = 5.0;
+        let at = |z| Vec3 { z, ..Default::default() };
+        for (lengths, diameter) in [
+            ([3.0, 6.0, 2.0], 1.6),
+            ([1.3, 6.0, 2.0], 1.3),
+            ([3.0, 1.4, 2.0], 1.4),
+            ([3.0, 6.0, 1.2], 1.2),
+            ([3.0, 0.5, 2.0], 1.1),
+        ] {
+            let [a, b, c] = lengths;
+            let scale = workshop_model_scale(&w, at(0.0), at(a), at(a + b), at(a + b + c), false);
+            assert!((scale * w.trunk_bottom_width_mm - diameter).abs() < 1.0e-8);
+            let upper = WorkshopTip::new(&w, w.branch_top_width_mm * scale * 0.5, scale, true, false);
+            let lower = WorkshopBottomLink::new(&w, at(2.0), at(2.0 + a), diameter * 0.5, scale, false, true);
+            assert!((upper.ball * 2.0 - diameter).abs() < 1.0e-8);
+            assert!((lower.ball_radius * 2.0 - diameter).abs() < 1.0e-8);
+        }
+    }
+
+    #[test]
+    fn workshop_restores_the_model_side_of_the_saved_root_edge() {
+        let mut group = model_root_fixture();
+        let point = |[x, y, z]: [f64; 3]| Vec3 { x, y, z };
+        let root = point(group.tree_map[0].1.node_map[0].1.point);
+        let upper = point(group.tree_map[0].1.node_map[2].1.point);
+        let config = SupportConfig::medium();
+        let w = config.workshop.as_ref().unwrap();
+        let expected = (w.bottom_contact_width_mm * w.auto_reduction_scale).max(w.min_contact_width_mm) * 0.5;
+        let geometry = render_saved_trees(&Mesh { triangles: Vec::new() }, &group, &config,
+            [200.0, 120.0, 200.0], point, Vec::new()).unwrap();
+        assert!(geometry.mesh.triangles.iter().flat_map(|t| t.0).any(|p|
+            (distance(p, root) - expected).abs() < 1.0e-8));
+
+        let tree = &mut group.tree_map[0].1;
+        tree.is_ground_tree = true;
+        tree.extra.insert("retrogradeScale".into(), serde_json::json!(0.5));
+        let geometry = render_saved_trees(
+            &Mesh { triangles: Vec::new() },
+            &group,
+            &config,
+            [200.0, 120.0, 200.0],
+            point,
+            Vec::new(),
+        ).unwrap();
+        let upper_radius = geometry.mesh.triangles.iter().flat_map(|triangle| triangle.0)
+            .filter(|point| point.z == upper.z)
+            .map(|point| distance(point, upper))
+            .fold(0.0, f64::max);
+        assert!((upper_radius - w.trunk_top_width_mm * 0.25).abs() < 1.0e-8);
+    }
+
+    #[test]
+    fn workshop_joint_is_a_closed_sphere_with_radial_shading() {
+        let center = Vec3 { x: 2.0, y: 1.0, z: 5.0 };
+        let mut triangles = Vec::new();
+        append_workshop_joint(&mut triangles, center, 0.8);
+        let normals = super::super::viewport_mesh::triangle_corner_normals(&triangles);
+        let mut edges = HashMap::new();
+        let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        for (tri, shading) in triangles.iter().zip(normals) {
+            assert!(triangle_area(*tri) > 1.0e-12);
+            for (i, normal) in shading.iter().enumerate() {
+                let p = tri.0[i];
+                let radial = normalize(p - center);
+                assert!((distance(p, center) - 0.8).abs() < 1.0e-9);
+                assert!(dot(triangle_normal(*tri), radial) > 0.9);
+                assert!(dot(*normal, radial) > 0.995);
+                *edges.entry((key(p), key(tri.0[(i + 1) % 3]))).or_insert(0) += 1;
+            }
+        }
+        for (&(a, b), &count) in &edges {
+            assert_eq!(count, 1);
+            assert_eq!(edges.get(&(b, a)), Some(&1));
+        }
+    }
+
+    #[test]
+    fn workshop_joint_matches_printed_sections_above_the_equator() {
+        // Windows 01_16.11.pwsz, part 0, tree 7. A belt ends 0.078 mm
+        // above the centre and exposes the narrow tip on all these layers.
+        let mut triangles = Vec::new();
+        let center = Vec3 { z: 3.01813675, ..Vec3::default() };
+        append_workshop_joint(&mut triangles, center, 0.8);
+        let layers = super::super::geometry::slice_support_mesh(
+            &Mesh { triangles }, 0.05, 0.001, 0.02, &[],
+        ).unwrap();
+        for (index, expected) in [(62, 1.5717), (64, 1.5448), (67, 1.4207), (70, 1.2207)] {
+            let layer = &layers[index];
+            assert_eq!(layer.contours.len(), 1);
+            let x = layer.contours[0].iter().map(|p| p.x);
+            let width = x.clone().fold(f64::NEG_INFINITY, f64::max) - x.fold(f64::INFINITY, f64::min);
+            assert!((width - expected).abs() < 0.0015, "layer {index} width {width}");
+        }
+    }
+
+    #[test]
+    fn inclined_workshop_cone_projects_the_same_meridian_at_both_ends() {
+        let start = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
+        for axis in [
+            Vec3 { x: 3.0, y: 4.0, z: 5.0 },
+            Vec3 { x: 3.0, y: 4.0, z: -5.0 },
+            Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            Vec3 { x: 1.0, y: 0.01, z: 0.02 },
+        ] {
+            let mut mesh = Vec::new();
+            let end = add_scaled(start, axis, 1.0);
+            append_workshop_strut(&mut mesh, start, end, 0.8, 0.7, 6);
+            let direction = normalize(axis);
+            let reference = if axis.x == 1.0 {
+                Vec3 { y: 1.0, ..Default::default() }
+            } else {
+                Vec3 { x: 1.0, ..Default::default() }
+            };
+            let u = normalize(add_scaled(reference, direction, -dot(direction, reference)));
+            for (origin, radius) in [(start, 0.8), (end, 0.7)] {
+                let target = add_scaled(origin, u, radius);
+                assert!(mesh.iter().flat_map(|t| t.0).any(|p| distance(p, target) < 1.0e-8));
+            }
+            assert!(mesh.iter().all(|t| triangle_area(*t) > 1.0e-10));
+        }
+    }
+
+    #[test]
+    fn manual_workshop_tip_tapers_from_branch_width_with_or_without_an_arm() {
+        let cfg = SupportConfig::medium().with_workshop_parameters();
+        let w = cfg.workshop.as_ref().unwrap();
+        let root = Vec3 { z: foundation_top(&cfg), ..Default::default() };
+        let contact = Vec3 { z: 10.0, ..root };
+        let shoulder = contact_shoulder(contact, downward_normal(), &cfg);
+        for joint in [None, Some(Vec3 { x: 1.0, z: 5.0, ..root })] {
+            let mut mesh = Vec::new();
+            append_inclined_pillar(&mut mesh, root, contact, downward_normal(), &cfg, joint);
+            let edges = mesh.iter().filter(|t| t.0.iter().any(|p| p.z == contact.z))
+                .flat_map(|t| t.0).filter(|p| p.z == shoulder.z).collect::<Vec<_>>();
+            assert!(!edges.is_empty());
+            assert!(edges.iter().all(|p| (distance(*p, shoulder) - w.branch_top_width_mm * 0.5).abs() < 1.0e-8));
+            let diameter = if joint.is_some() { w.branch_top_width_mm } else { w.trunk_top_width_mm };
+            let pole = Vec3 { z: shoulder.z + diameter * 0.5, ..shoulder };
+            assert!(mesh.iter().flat_map(|t| t.0).any(|p| distance(p, pole) < 1.0e-8));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires test/test_first_print.pwscene"]
+    fn charger_has_real_contacts_on_both_slot_lips_after_regeneration() {
+        use crate::slicer::{WorkshopSupportSource, instance_config, prepare_uncached_model, workshop};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/test_first_print.pwscene");
+        let scene = workshop::import_scene(&path).unwrap();
+        let project = scene.project;
+        let mut part = project.objects[5].clone();
+        assert_eq!(scene.names[5], "Plastic_Insert_V6_Charger.stl");
+        for i in [5, 9, 10] {
+            let w = project.objects[i].supports.workshop.as_ref().unwrap();
+            assert_eq!((w.trunk_bottom_width_mm, w.trunk_top_width_mm), (2.2, 1.6));
+        }
+        // Centre lines on the two rounded lips in the original build coordinates.
+        let lips = [
+            (Vec3 { x: -68.711, y: 17.943, z: 12.312 }, Vec3 { x: -65.072, y: 18.248, z: 9.197 }),
+            (Vec3 { x: -64.047, y: 7.791, z: 25.706 }, Vec3 { x: -57.375, y: 8.349, z: 19.996 }),
+        ];
+        part.workshop_supports = Some(WorkshopSupportSource::Regenerate);
+        for preset in ["heavy", "medium"] {
+            part.supports = SupportConfig::named_preset(preset).unwrap();
+            let config = instance_config(&project.config, &part).unwrap();
+            let (model, generated) = prepare_uncached_model(&part, &config).unwrap();
+            let surface = crate::slicer::spatial::TriangleIndex::new(&model.mesh);
+            for (a, b) in lips {
+                let mut hits = 0;
+                for point in &generated.automatic_points {
+                    let [x, y, z] = point.contact_mm;
+                    let p = Vec3 { x, y, z };
+                    if point_segment_distance_squared(p, a, b) < 0.35_f64.powi(2) {
+                        assert!(surface.nearest_triangle(p, 0.001).1.is_some());
+                        hits += 1;
+                    }
+                }
+                assert!(hits >= 2, "{preset} has {hits} routed tips near {a:?}");
+            }
+            // The two openings flanking the centre bores, in build coordinates.
+            // Check both the upper contact and a ring on the opposite lip.
+            let windows = [
+                (Vec3 { x: -71.10, y: 15.37, z: 15.05 }, Vec3 { x: -68.03, y: 16.63, z: 11.62 }),
+                (Vec3 { x: -66.22, y: 10.20, z: 20.24 }, Vec3 { x: -63.24, y: 11.40, z: 16.84 }),
+            ];
+            let mut pinned = Vec::new();
+            for (roof, lip) in windows {
+                let point = generated.automatic_points.iter().find(|p| {
+                    let [x, y, z] = p.contact_mm;
+                    distance(Vec3 { x, y, z }, roof) < 0.6
+                        && p.base_z_mm.is_some_and(|z| (z - lip.z).abs() < 0.4)
+                }).unwrap_or_else(|| panic!("{preset} missing bridge at {roof:?}"));
+                let [x, y, z] = point.contact_mm;
+                assert!(surface.nearest_triangle(Vec3 { x, y, z }, 0.001).1.is_some());
+                let base_z = point.base_z_mm.unwrap();
+                let ring_vertices = generated.mesh.triangles.iter().flat_map(|t| t.0)
+                    .filter(|&p| distance(p, lip) < 0.75 && (p.z - base_z).abs() < 0.25)
+                    .count();
+                assert!(ring_vertices >= 6, "{preset} missing lower link near {lip:?}");
+                pinned.push(point.clone());
+            }
+            // Editing another point pins the remaining automatic contacts.
+            let mut edit = part.supports.clone();
+            edit.automatic_points = Some(pinned);
+            let rerouted = generate_supports(&model.mesh, &edit, [200.0; 3], 0.05).unwrap();
+            assert_eq!(rerouted.count, 2);
+            assert!(rerouted.automatic_points.iter().all(|p| p.base_z_mm.is_some()));
+            assert_eq!(rerouted.automatic_points.len(), 2);
+            edit.manual_points = edit.automatic_points.take().unwrap();
+            edit.auto_generate = false;
+            let manual = generate_supports(&model.mesh, &edit, [200.0; 3], 0.05).unwrap();
+            assert_eq!(manual.count, 2);
+            // Regenerate an independently placed copy as well as the shared
+            // source. An optional arm of an island tree used to take slot 2.
+            let mut copy = project.objects[9].clone();
+            copy.copy_source = None;
+            copy.supports = part.supports.clone();
+            copy.workshop_supports = Some(WorkshopSupportSource::Regenerate);
+            let config = instance_config(&project.config, &copy).unwrap();
+            let (_, shifted) = prepare_uncached_model(&copy, &config).unwrap();
+            let offset = |i: usize| copy.transform.translation_mm[i] - part.transform.translation_mm[i];
+            for (roof, lip) in windows {
+                assert!(shifted.automatic_points.iter().any(|p| {
+                    let [x, y, z] = p.contact_mm;
+                    distance(Vec3 { x: x - offset(0), y: y - offset(1), z }, roof) < 1.1
+                        && p.base_z_mm.is_some_and(|z| (z - lip.z).abs() < 0.6)
+                }), "{preset} lost bridge near {roof:?} after translation");
+            }
+            let mut ground = part.supports.clone();
+            ground.workshop.as_mut().unwrap().only_ground_supports = true;
+            let ground = generate_supports(&model.mesh, &ground, [200.0; 3], 0.05).unwrap();
+            assert!(ground.count > 0);
+            assert!(ground.automatic_points.iter().all(|p| p.base_z_mm.is_none_or(|z| z == 0.0)));
+        }
+    }
+
+    #[test]
+    fn short_ground_preserves_the_preset_taper_on_a_three_interval_tree() {
+        let config = SupportConfig::named_preset("heavy").unwrap();
+        let z = 3.3732414;
+        let p = Vec3 { x: 0.0, y: 0.0, z };
+        let mut model = Mesh { triangles: Vec::new() };
+        append_box_solid(&mut model.triangles,
+            Vec3 { x: -2.0, y: -2.0, z }, Vec3 { x: 2.0, y: 2.0, z: z + 1.0 });
+        let anchor = SupportAnchor {
+            contact: p, surface_normal: downward_normal(), adjusted_shoulder: None,
+            ground_tip_clear: true, base_z: foundation_top(&config), fixed_base_z: false,
+            manual_root: None, manual_joint: None, automatic: true, kind: ContactKind::LowestVertex,
+            mandatory: true, risk: 2.0,
+        };
+        let mut columns = Vec::new();
+        let mut mesh = Vec::new();
+        let routed = append_branch_forest(
+            &mut mesh, &model, &[anchor], &config, [100.0; 3], 0.05, &mut columns, &mut Vec::new(),
+        );
+        assert_eq!(routed, (1, 1));
+        assert_eq!(columns.len(), 1);
+        let third = z / 3.0;
+        assert!((columns[0].bottom_z - third).abs() < 1e-6);
+        assert!((columns[0].top_z - 2.0 * third).abs() < 1e-6);
+        let scale = third / 2.2;
+        for (height, diameter) in [(third, 2.2), (2.0 * third, 1.6)] {
+            let r = mesh.iter().flat_map(|t| t.0).filter(|v| (v.z - height).abs() < 1e-6)
+                .map(|v| v.x.hypot(v.y)).fold(0.0, f64::max);
+            assert!((r * 2.0 - diameter * scale).abs() < 1e-6, "r={r}");
+        }
+    }
+
+    #[test]
+    fn merged_arms_share_one_junction_and_drop_is_relative_to_carrier() {
+        let config = SupportConfig::named_preset("heavy").unwrap();
+        let model = Mesh { triangles: Vec::new() };
+        let shoulders = [
+            Vec3 { x: 0.0, y: 0.0, z: 20.0 },
+            Vec3 { x: 3.0, y: 0.0, z: 15.0 },
+            Vec3 { x: -3.0, y: 0.0, z: 24.0 },
+        ];
+        let anchors = shoulders.map(|s| SupportAnchor {
+            contact: Vec3 { z: s.z + 2.0, ..s }, surface_normal: downward_normal(),
+            adjusted_shoulder: Some(s), ground_tip_clear: true,
+            base_z: foundation_top(&config), fixed_base_z: false,
+            manual_root: None, manual_joint: None, automatic: true, kind: ContactKind::Regular,
+            mandatory: false, risk: 1.0,
+        });
+        let merge = |drop| {
+            let rules = crate::slicer::workshop::MergeRules {
+                anchor_distance_mm: 3.0, minimum_branch_angle_deg: 45.0,
+                maximum_branches: 8, merge_position_drop_mm: drop,
+            };
+            workshop_shared_junction(&rules, 0, &[0, 1, 2], &shoulders, &anchors, &config,
+                [100.0; 3], &CollisionIndex::new(&model), &SupportObstacles::default(), 0.05).unwrap()
+        };
+        let route = merge(10.0);
+        assert_eq!(route.paths.len(), 3);
+        for (path, &i) in route.paths.iter().zip(&route.contact_indices) {
+            assert_eq!(path[0], route.paths[0][0]);
+            assert!((path[0].z - 12.0).abs() < 0.01);
+            assert_eq!(path[1], shoulders[i]);
+        }
+        assert_eq!(merge(5.0).contact_indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn optional_merge_cannot_block_the_only_path_to_an_island() {
+        let mut config = SupportConfig::heavy().with_workshop_parameters();
+        let w = config.workshop.as_mut().unwrap();
+        w.only_ground_supports = true;
+        w.max_offset_from_contact_mm = 0.1;
+        let mut model = Mesh { triangles: Vec::new() };
+        let anchor = |x, z, mandatory| SupportAnchor {
+            contact: Vec3 { x, y: 0.0, z },
+            surface_normal: downward_normal(),
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
+            base_z: foundation_top(&config),
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            automatic: true,
+            kind: ContactKind::LowestFace,
+            mandatory,
+            risk: 1.0,
+        };
+        // A diagonal joining the two lower tips crosses the only vertical
+        // path to the top island, which is outside their merge radius.
+        let island = anchor(0.0, 30.0, true);
+        let left = anchor(-2.5, 14.0, false);
+        let right = anchor(2.5, 14.0, false);
+        for tip in [left, right, island] {
+            let Vec3 { x, z, .. } = tip.contact;
+            append_box_solid(
+                &mut model.triangles,
+                Vec3 { x: x - 0.3, y: -0.3, z },
+                Vec3 { x: x + 0.3, y: 0.3, z: z + 1.0 },
+            );
+        }
+        let run = |anchors: &[SupportAnchor]| {
+            let mut columns = Vec::new();
+            let mut points = Vec::new();
+            let routed = append_branch_forest(
+                &mut Vec::new(), &model, anchors, &config, [100.0; 3], 0.05,
+                &mut columns, &mut points,
+            );
+            assert_eq!(points.len(), routed.0);
+            (routed, columns.len())
+        };
+        assert_eq!(run(&[left, right]), ((2, 0), 1));
+        assert_eq!(run(&[island, left, right]), ((3, 1), 3));
+        assert_eq!(run(&[right, left, island]), ((3, 1), 3));
+    }
+
+    #[test]
+    fn workshop_lowest_retry_keeps_the_trunk_clear_of_a_vertical_wall() {
+        let mut config = SupportConfig::heavy().with_workshop_parameters();
+        let w = config.workshop.as_mut().unwrap();
+        w.min_spacing_from_model_mm = 0.5;
+        w.max_offset_from_contact_mm = 0.1; // Only the vertical root can fit.
+        w.only_ground_supports = true;
+        let bottom_radius = w.trunk_bottom_width_mm * 0.5;
+        let root = Vec3 { z: foundation_top(&config), ..Default::default() };
+        let run = |kind, gap| {
+            let mut model = Mesh { triangles: Vec::new() };
+            append_box_solid(
+                &mut model.triangles,
+                Vec3 { x: bottom_radius + gap, y: -3.0, z: root.z },
+                Vec3 { x: 4.0, y: 3.0, z: 7.0 },
+            );
+            let contact = SupportAnchor {
+                kind,
+                contact: Vec3 { z: 12.0, ..root },
+                surface_normal: downward_normal(),
+                base_z: root.z,
+                fixed_base_z: false,
+                manual_root: None,
+                manual_joint: None,
+                adjusted_shoulder: None,
+                ground_tip_clear: true,
+                automatic: true,
+                mandatory: true,
+                risk: 1.0,
+            };
+            let mut mesh = Vec::new();
+            let (count, mandatory) = append_branch_forest(
+                &mut mesh, &model, &[contact], &config, [100.0; 3], 0.05,
+                &mut Vec::new(), &mut Vec::new(),
+            );
+            assert_eq!(mandatory, count);
+            assert_eq!(mesh.is_empty(), count == 0);
+            assert!(mesh.iter().flat_map(|t| t.0).all(|p| p.x < bottom_radius + gap));
+            count
+        };
+        assert_eq!(run(ContactKind::Regular, 0.6), 1);
+        assert_eq!(run(ContactKind::Regular, 0.2), 0);
+        for kind in [ContactKind::LowestFace, ContactKind::LowestLine, ContactKind::LowestVertex] {
+            assert_eq!(run(kind, 0.2), 1);
+            assert_eq!(run(kind, 0.05), 0);
+            assert_eq!(run(kind, -0.2), 0);
+        }
+        assert_eq!(config.workshop.unwrap().min_spacing_from_model_mm, 0.5);
+    }
+
+    #[test]
+    fn workshop_short_filter_uses_projected_endpoints_and_the_sampling_class() {
+        let mut w = SupportConfig::heavy().workshop.unwrap();
+        w.remove_short_supports = true;
+        w.short_support_length_mm = 1.0;
+        let base = Vec3 { z: 8.0, ..Default::default() };
+        let contact = Vec3 { z: 8.75, ..base };
+        assert!(ContactKind::Regular.filter_model_link(&w, base, contact));
+        for kind in [ContactKind::LowestFace, ContactKind::LowestLine, ContactKind::LowestVertex] {
+            assert!(!kind.filter_model_link(&w, base, contact));
+        }
+        let inclined = Vec3 { x: 0.8, ..contact };
+        assert!(!ContactKind::Regular.filter_model_link(&w, base, inclined));
+        assert!(!ContactKind::Regular.filter_model_link(&w, base, Vec3 { z: 9.0, ..contact }));
+        w.remove_short_supports = false;
+        assert!(!ContactKind::Regular.filter_model_link(&w, base, contact));
+    }
+
+    #[test]
+    fn bridge_rejects_a_rim_thinner_than_the_required_insertion() {
+        let mut mesh = Mesh { triangles: Vec::new() };
+        append_box_solid(&mut mesh.triangles,
+            Vec3 { x: -1.0, y: -1.0, z: 8.98 },
+            Vec3 { x: 1.0, y: 1.0, z: 9.0 },
+        );
+        let index = super::super::spatial::TriangleIndex::new(&mesh);
+        let point = Vec3 { x: 0.1, y: 0.0, z: 9.0 };
+        let joint = Vec3 { z: 10.0, ..point };
+        assert!(has_embedding_depth(&index, point, joint, 0.01));
+        assert!(!has_embedding_depth(&index, point, joint, 0.2));
+    }
+
+    #[test]
+    fn narrow_lip_can_land_beside_an_empty_vertical_ray() {
+        let mut cfg = SupportConfig::heavy().with_workshop_parameters();
+        let contact = Vec3 { x: 0.0, y: 0.0, z: 12.0 };
+        let normal = normalize(Vec3 { x: 1.0, y: 0.0, z: -1.0 });
+        let anchor = SupportAnchor {
+            contact, surface_normal: normal, adjusted_shoulder: None, ground_tip_clear: true,
+            base_z: 0.0, fixed_base_z: false, manual_root: None, manual_joint: None,
+            automatic: true, kind: ContactKind::NarrowBorder, mandatory: false, risk: 0.0,
+        };
+        let mut model = Mesh { triangles: Vec::new() };
+        for z in [0.0, -5.8] {
+            append_box_solid(&mut model.triangles,
+                Vec3 { x: -0.85, y: -3.0, z }, Vec3 { x: 0.85, y: 3.0, z: z + 1.0 });
+        }
+        let tangent = Vec3 { x: -normal.z, y: 0.0, z: normal.x };
+        for p in model.triangles.iter_mut().flat_map(|t| &mut t.0) {
+            *p = add_scaled(add_scaled(Vec3 { y: p.y, ..contact }, tangent, p.x), normal, -p.z);
+        }
+        let index = CollisionIndex::new(&model);
+        let shoulder = anchor.shoulder(&cfg);
+        assert!(workshop_model_root_surface(&index, shoulder, 0.0, shoulder.z).is_none());
+        let mut obstacles = SupportObstacles::default();
+        let mut output = Vec::new();
+        let route = |cfg: &SupportConfig, obstacles: &mut SupportObstacles, output: &mut Vec<Triangle>| {
+            append_lip_model_root(output, anchor, cfg, &index, model.bounds().0.z, obstacles)
+        };
+        cfg.workshop.as_mut().unwrap().only_ground_supports = true;
+        assert!(route(&cfg, &mut obstacles, &mut output).is_none());
+        assert!(output.is_empty());
+        cfg.workshop.as_mut().unwrap().only_ground_supports = false;
+        let z = route(&cfg, &mut obstacles, &mut output).unwrap();
+        let base = obstacles.spans[0].end;
+        assert_eq!(base.z, z);
+        assert!((dot(base - contact, normal) - 4.8).abs() < 1.0e-6);
+        assert!(index.tree.nearest_triangle(base, 1.0e-5).1.is_some());
+        assert!(dot(obstacles.spans[0].start - base, normal) > 0.0);
+        assert!(output.iter().flat_map(|t| t.0).any(|p| dot(p - contact, normal) < -0.01));
+        let original = output.len();
+        assert!(route(&cfg, &mut obstacles, &mut output).is_none());
+        assert_eq!(output.len(), original);
+    }
+
+    #[test]
+    fn workshop_generates_model_roots_even_if_the_standard_tip_does_not_fit() {
+        let mut config = SupportConfig::heavy();
+        config.enabled = true;
+        let workshop = config.workshop.as_mut().unwrap();
+        workshop.trunk_bottom_width_mm = 2.2;
+        workshop.min_contact_width_mm = 0.35;
+        workshop.cross_connection_enabled = false;
+        for (gap, below, lower_radius) in [(1.5, 0.75, 0.25), (2.5, 1.25, 0.25), (3.0, 0.5, 0.55), (5.0, 1.5, 0.75)] {
+            let mut mesh = Mesh { triangles: Vec::new() };
+            for z in [5.0, 10.0 + gap] {
+                append_box_solid(&mut mesh.triangles,
+                    Vec3 { x: -7.0, y: -7.0, z },
+                    Vec3 { x: 7.0, y: 7.0, z: if z == 5.0 { 10.0 } else { z + 2.0 } });
+            }
+            config.automatic_points = Some(vec![SupportPoint {
+                contact_mm: [0.0, 0.0, 10.0 + gap],
+                base_z_mm: None,
+                surface_normal: Some([0.0, 0.0, -1.0]),
+                profile: None,
+            }]);
+            let generated = generate_supports(&mesh, &config, [100.0, 100.0, 100.0], 0.05).unwrap();
+            assert_eq!(generated.count, 1, "gap {gap}");
+            let vertices: Vec<_> = generated.mesh.triangles.iter().flat_map(|t| t.0).collect();
+            assert!(vertices.iter().all(|p| p.z >= 9.75 - 1.0e-6), "gap {gap}");
+            assert!(vertices.iter().any(|p| {
+                (p.z - (10.0 + below)).abs() < 1.0e-6
+                    && (p.x.hypot(p.y) - lower_radius).abs() < 1.0e-6
+            }), "gap {gap}");
+            if gap < 3.0 {
+                for z in [10.0 + below, 10.0 + below + WORKSHOP_SMALL_PILLAR_OVERLAP_MM] {
+                    let center = Vec3 { z, ..Vec3::default() };
+                    let sphere = generated.mesh.triangles.iter().filter(|t| {
+                        t.0.iter().all(|&p| (distance(center, p) - lower_radius).abs() < 1.0e-7)
+                    }).count();
+                    assert_eq!(sphere, 264, "gap {gap}, joint at {z}");
+                }
+            }
+
+            for base_z in [None, Some(10.0), Some(9.0)] {
+                let mut manual = config.clone();
+                manual.auto_generate = false;
+                manual.manual_points = manual.automatic_points.take().unwrap();
+                manual.manual_points[0].base_z_mm = base_z;
+                let result = generate_supports(&mesh, &manual, [100.0; 3], 0.05).unwrap();
+                assert_eq!(result.count, usize::from(base_z != Some(9.0)), "gap {gap}, {base_z:?}");
+                assert!(result.mesh.triangles.iter().flat_map(|t| t.0).all(|p| p.z >= 9.75 - 1.0e-6));
+                if result.count > 0 {
+                    assert!(result.mesh.triangles.iter().flat_map(|t| t.0).any(|p|
+                        (p.z - (10.0 + below)).abs() < 1.0e-6
+                            && (p.x.hypot(p.y) - lower_radius).abs() < 1.0e-6));
+                }
+            }
+
+            let mut platform_only = config.clone();
+            platform_only.workshop.as_mut().unwrap().only_ground_supports = true;
+            let generated = generate_supports(&mesh, &platform_only, [100.0, 100.0, 100.0], 0.05).unwrap();
+            assert_eq!(generated.count, 0, "ground-only gap {gap}");
+        }
     }
 
     #[test]
@@ -6270,7 +9341,13 @@ mod tests {
             ),
             surface_normal: downward_normal(),
             base_z: root.z,
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
             automatic: false,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 0.0,
         }];
@@ -6285,23 +9362,19 @@ mod tests {
             &config,
             &CollisionIndex::new(&model),
         );
-        let radius = branch_flare_radius(&config);
-        for z in [join.z - radius, join.z + radius] {
-            assert!(
-                output
-                    .iter()
-                    .flat_map(|triangle| triangle.0)
-                    .any(|point| { distance(point, p(join.x, join.y, z)) < 1.0e-8 })
-            );
-        }
+        let workshop = config.workshop.as_ref().unwrap();
+        let radius = workshop.trunk_top_width_mm.max(workshop.branch_bottom_width_mm) * 0.5;
         let direction = normalize(subtract(shoulder, join));
-        let first_ring =
-            distance(join, shoulder) * branch_flare_fraction(join, shoulder, radius) * 0.25;
         assert!(
             output.iter().flat_map(|triangle| triangle.0).any(|point| {
-                (dot(subtract(point, join), direction) - first_ring).abs() < 1.0e-8
+                (distance(point, join) - radius).abs() < 1.0e-8
+                    && dot(subtract(point, join), direction) < -1.0e-4
             })
         );
+        assert!(output.iter().flat_map(|t| t.0).any(|point| {
+            dot(subtract(point, shoulder), direction).abs() < 1.0e-8
+                && (distance(point, shoulder) - workshop.branch_top_width_mm * 0.5).abs() < 1.0e-8
+        }));
         let support = Mesh { triangles: output };
         let layers = super::super::geometry::slice_support_mesh(&support, 0.05, 0.001, 0.02, &[])
             .expect("closed trunk/branch transition");
@@ -6475,6 +9548,46 @@ mod tests {
     }
 
     #[test]
+    fn manual_trunks_join_the_raft_without_faces_on_its_surface() {
+        let config = SupportConfig {
+            base_type: SupportBaseType::Raft,
+            base_height_mm: 0.0,
+            platform_thickness_mm: 0.8,
+            ..SupportConfig::medium()
+        };
+        let raft_top = foundation_top(&config);
+        let contact = Vec3 {
+            x: 2.0,
+            y: 0.0,
+            z: 10.0,
+        };
+        let mut straight = Vec::new();
+        let mut inclined = Vec::new();
+        append_pillar(&mut straight, contact, raft_top, &config);
+        append_inclined_pillar(
+            &mut inclined,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: raft_top,
+            },
+            contact,
+            downward_normal(),
+            &config,
+            None,
+        );
+
+        for triangles in [straight, inclined] {
+            assert!(triangles.iter().any(|t| t.0.iter().all(|p| p.z == 0.0)));
+            for triangle in triangles {
+                assert!(triangle_area(triangle) > 1.0e-12);
+                assert!(triangle.0.iter().all(|p| p.z >= 0.0));
+                assert!(triangle.0.iter().any(|p| (p.z - raft_top).abs() > 1.0e-9));
+            }
+        }
+    }
+
+    #[test]
     fn contact_tip_axis_is_perpendicular_to_the_contact_surface() {
         let config = SupportConfig {
             tip_shape: SupportTipShape::Cone,
@@ -6614,6 +9727,127 @@ mod tests {
     }
 
     #[test]
+    fn projection_keeps_inner_channels_and_disjoint_footprints() {
+        let p = |x, y, z| Vec3 { x, y, z };
+        let mut model = Mesh { triangles: Vec::new() };
+        for (x0, x1, y0, y1) in [
+            (-20., 20., -20., -12.), (-20., 20., 12., 20.),
+            (-20., -12., -12., 12.), (12., 20., -12., 12.),
+            (32., 40., -8., 8.),
+        ] {
+            append_box_solid(&mut model.triangles, p(x0, y0, 5.), p(x1, y1, 7.));
+        }
+        let mut config = SupportConfig::medium().with_workshop_parameters();
+        let columns = [-15., 35.].map(|x| SupportColumn {
+            center: p(x, 0., 0.), bottom_z: 0.5, top_z: 5.,
+        });
+        for slope in [60., 90.] {
+            let w = config.workshop.as_mut().unwrap();
+            w.base_plate_type = WorkshopBasePlateType::ProjectArea;
+            w.base_plate_slope_deg = slope;
+            let mut triangles = Vec::new();
+            let (holes, base_count) = finish_platform(&mut triangles, &model, &columns, &config, [100.; 3], &[]).unwrap();
+            assert!(holes.is_empty() && base_count == triangles.len());
+            let layers = super::super::geometry::slice_support_base_contours(
+                &Mesh { triangles }, 0.05, 0.001,
+            ).unwrap();
+            for layer in layers.iter().filter(|l| !l.contours.is_empty()) {
+                let winding = |x| layer.contours.iter()
+                    .filter(|ring| point_in_polygon(Vec2 { x, y: 0. }, ring))
+                    .map(|ring| signed_polygon_area(ring).signum() as i32).sum::<i32>();
+                assert_eq!(winding(0.), 0);
+                assert_eq!(winding(26.), 0);
+                assert_eq!(winding(-15.), 1);
+                assert_eq!(winding(35.), 1);
+                assert!(layer.contours.iter().filter(|c| signed_polygon_area(c) < 0.).count() > 1);
+            }
+            assert!(layers[0].area() > 0.);
+        }
+    }
+
+    #[test]
+    fn hollow_toggle_filters_cavity_faces_but_keeps_external_shelves() {
+        let p = |x, y, z| Vec3 { x, y, z };
+        let mut model = Mesh { triangles: Vec::new() };
+        append_box_solid(&mut model.triangles, p(-10., -10., 5.), p(10., 10., 20.));
+        let first = model.triangles.len();
+        append_box_solid(&mut model.triangles, p(-8., -8., 8.), p(8., 8., 16.));
+        for triangle in &mut model.triangles[first..] {
+            triangle.0.swap(1, 2);
+        }
+        let mut cache = SupportCache::for_geometry(Some(first));
+        let mut config = SupportConfig::named_preset("medium").unwrap();
+        for enabled in [true, false, true] {
+            config.workshop.as_mut().unwrap().support_inside_hollowed = enabled;
+            let generated = generate_supports_cached(
+                &model, &config, [100.; 3], 0.05, None, &mut cache,
+            ).unwrap();
+            assert!(generated.automatic_points.iter().any(|c| c.contact_mm[2] == 5.));
+            assert_eq!(generated.automatic_points.iter().any(|c| c.contact_mm[2] == 16.), enabled);
+        }
+    }
+
+    #[test]
+    fn short_diagonal_model_link_retains_the_vertical_shaft() {
+        let p = |x, y, z| Vec3 { x, y, z };
+        let mut mesh = Mesh { triangles: Vec::new() };
+        append_box_solid(&mut mesh.triangles, p(-5., -5., 1.), p(5., 5., 8.));
+        for v in mesh.triangles.iter_mut().flat_map(|t| &mut t.0) {
+            if v.z == 8. { v.z += v.x; }
+        }
+        let mut config = SupportConfig::named_preset("heavy").unwrap();
+        config.auto_generate = false;
+        config.add_manual_point([0., 0., 10.8], None);
+        let w = config.workshop.as_mut().unwrap();
+        w.max_offset_from_contact_mm = 2.;
+        let result = generate_supports(&mesh, &config, [100.; 3], 0.05).unwrap();
+        assert_eq!(result.count, 1);
+        assert!(result.mesh.bounds().0.z > 7.0);
+        // The small shaft is distinct from the inclined link at its foot.
+        assert!(result.mesh.triangles.iter().any(|t| {
+            t.0.iter().all(|v| (v.x.hypot(v.y) - 0.25).abs() < 1.0e-6)
+                && (t.0[0].z - t.0[2].z).abs() > 0.1
+        }));
+    }
+
+    #[test]
+    fn collapsed_square_join_does_not_close_the_perforation_grid() {
+        let config = SupportConfig::medium().with_workshop_parameters();
+        let mut outline = vec![Vec2 { x: -20.0, y: -10.0 }, Vec2 { x: 20.0, y: -10.0 },
+            Vec2 { x: 20.0, y: 10.0 }, Vec2 { x: -20.0, y: 10.0 }];
+        let generate = |ring: Vec<Vec2>| {
+            let mut triangles = Vec::new();
+            let holes = append_workshop_raft(&mut triangles, ring.clone(), ring, &[], &config).unwrap();
+            assert!(!holes.is_empty());
+            assert!(triangles.iter().all(|t| triangle_area(*t) > 1.0e-12));
+            holes.into_iter().map(|h| h.contour).collect::<Vec<_>>()
+        };
+        let expected = generate(outline.clone());
+        outline.insert(2, outline[1]);
+        assert_eq!(generate(outline.clone()), expected);
+        outline.reverse();
+        assert_eq!(generate(outline), expected);
+    }
+
+    #[test]
+    fn plate_slope_and_platform_connection_have_distinct_dimensions() {
+        assert!((workshop_raft_bevel(0.8, 30.0) - 0.8 * 3.0_f64.sqrt()).abs() < 1.0e-10);
+        assert_eq!(workshop_raft_bevel(0.8, 85.0), 0.0);
+        let mut w = SupportConfig::medium().workshop.unwrap();
+        w.platform_connection_enabled = true;
+        w.platform_connection_radius_mm = 7.0;
+        w.platform_connection_height_mm = 0.8;
+        w.platform_connection_slope_deg = 60.0;
+        let tiers = workshop_ground_tiers(1.3, 10.0, 1.1, 0.8, &w);
+        assert_eq!(tiers[0], (0.0, 3.5));
+        assert!((tiers[1].1 - (3.5 + 0.8 / 3.0_f64.sqrt())).abs() < 1.0e-9);
+        assert_eq!(tiers[2..], [(1.3, 1.1), (10.0, 0.8)]);
+        w.platform_connection_enabled = false;
+        assert_eq!(workshop_ground_tiers(0.5, 6.0, 1.1, 0.8, &w),
+                   [(0.0, 1.1), (0.5, 1.1), (6.0, 0.8)]);
+    }
+
+    #[test]
     fn workshop_perforation_without_honeycomb_setting_uses_legacy_layout() {
         let mut config = SupportConfig::medium().with_workshop_parameters();
         let mut saved = serde_json::to_value(config.workshop.as_ref().unwrap()).unwrap();
@@ -6631,8 +9865,8 @@ mod tests {
         let pitch = 2.0 * radius + workshop.base_hole_interval_mm;
         assert!((second.x - first.x - pitch).abs() < 1.0e-8);
         assert!((second.y - first.y).abs() < 1.0e-8);
-        assert!((holes[0].contour[0].x - first.x - radius).abs() < 1.0e-8);
-        assert!((holes[0].contour[0].y - first.y).abs() < 1.0e-8);
+        assert!((holes[0].contour[0].x - first.x).abs() < 1.0e-8);
+        assert!((holes[0].contour[0].y - first.y - radius).abs() < 1.0e-8);
     }
 
     #[test]
@@ -6675,6 +9909,39 @@ mod tests {
             assert!((far_side - near_side - workshop.base_hole_interval_mm).abs() < 1.0e-8);
         }
         assert_eq!(adjacent, 6);
+    }
+
+    #[test]
+    fn workshop_convex_raft_matches_wine_root_offset() {
+        let config = SupportConfig::heavy().with_workshop_parameters();
+        // Five ground roots from the regenerated 02.12.pwscene node 0.
+        let roots = [
+            (16.80545425415039, 9.19235610961914),
+            (13.139727592468262, 10.068170547485352),
+            (20.512027740478516, 9.258625984191895),
+            (23.46938705444336, 10.35949993133545),
+            (10.557206153869629, 11.399738311767578),
+        ].map(|(x, y)| SupportColumn {
+            center: Vec3 { x, y, z: 0.0 },
+            bottom_z: 0.8,
+            top_z: 5.0,
+        });
+        let mut mesh = Vec::new();
+        append_support_platform(
+            &mut mesh, &Mesh { triangles: Vec::new() }, &roots, &config, [100.0; 3],
+        ).unwrap();
+        let bounds_at = |z: f64| {
+            mesh.iter().flat_map(|t| t.0).filter(|p| p.z == z)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p.x), hi.max(p.x))
+                })
+        };
+        let (bottom_lo, bottom_hi) = bounds_at(0.0);
+        let (top_lo, top_hi) = bounds_at(config.platform_thickness_mm);
+        for (observed, expected) in [(bottom_lo, 6.87876), (bottom_hi, 26.88210),
+                                    (top_lo, 6.33070), (top_hi, 27.39057)] {
+            assert!((observed - expected).abs() < 1.0e-4, "{observed} vs {expected}");
+        }
     }
 
     #[test]
@@ -6922,6 +10189,7 @@ mod tests {
             &mut triangles,
             &model,
             &mut columns,
+            &[],
             &config,
             [100.0, 100.0, 100.0],
         );
@@ -6938,7 +10206,81 @@ mod tests {
                 .abs()
                 < 1.0e-9
         );
-        assert!(!triangles.is_empty());
+        let sides = section_sides(&config);
+        let mut beams = triangles[6 * sides..].chunks_exact(4 * sides);
+        let joint_heights: Vec<_> = beams.by_ref().map(|beam| beam[3 * sides].0[0].z).collect();
+        assert!(beams.remainder().is_empty());
+        assert!(joint_heights.len() > 2);
+        let last = joint_heights.into_iter().max_by(f64::total_cmp).unwrap();
+        let radius = config.workshop.as_ref().unwrap().cross_width_mm * 0.5;
+        assert!((columns[1].top_z - last - radius).abs() < 1.0e-9);
+        assert!(columns[1].top_z < original.top_z);
+    }
+
+    #[test]
+    fn workshop_skips_a_companion_with_only_upper_connections() {
+        let config = SupportConfig::medium().with_workshop_parameters();
+        let column = SupportColumn {
+            center: Vec3 { x: -3.0, y: 0.0, z: 0.0 },
+            bottom_z: foundation_top(&config),
+            top_z: 25.5,
+        };
+        let companion = SupportColumn {
+            center: Vec3::default(),
+            ..column
+        };
+        let [a, b, c, d] = [
+            (-2.0, 0.0), (2.0, 0.0), (2.0, 19.5), (-2.0, 19.5),
+        ].map(|(y, z)| Vec3 { x: -1.5, y, z });
+        let model = Mesh {
+            triangles: vec![Triangle([a, b, c]), Triangle([a, c, d])],
+        };
+        let mut allowed_braces = Vec::new();
+        for_each_workshop_brace(
+            &CollisionIndex::new(&model), [column, companion], &config,
+            |start, end| allowed_braces.push(start.z.min(end.z)),
+        );
+        assert_eq!(allowed_braces.len(), 2);
+        assert!(allowed_braces.iter().all(|&z| z > 19.0));
+
+        let mut columns = vec![column];
+        let mut triangles = Vec::new();
+        // Width and depth leave only the unblocked vertical column at x = 0
+        // inside the plate. Its two possible links are both near the top.
+        append_single_tree_reinforcements(
+            &mut triangles, &model, &mut columns, &[], &config, [8.0, 2.0, 100.0],
+        );
+        assert_eq!(columns.len(), 1);
+        assert!(triangles.is_empty());
+    }
+
+    #[test]
+    fn workshop_uses_existing_braced_trees_without_creating_companions() {
+        let config = SupportConfig {
+            base_type: SupportBaseType::IndividualFeet,
+            ..SupportConfig::medium().with_workshop_parameters()
+        };
+        let model = Mesh { triangles: Vec::new() };
+        let columns = [-2.5, 2.5].map(|x| SupportColumn {
+            center: Vec3 { x, y: 0.0, z: 0.0 },
+            bottom_z: 0.0,
+            top_z: 35.0,
+        });
+        let core = SupportCore {
+            triangles: Vec::new(),
+            columns: columns.to_vec(),
+            automatic_points: Vec::new(),
+            count: 2,
+            mandatory_routed: 2,
+            mandatory_contact_count: 2,
+            warnings: Vec::new(),
+        };
+        let mut braces = Vec::new();
+        assert_eq!(append_reinforcements(&mut braces, &model, &columns, &config), [1, 1]);
+        assert!(!braces.is_empty());
+        let generated = finish_supports(&model, &config, [100.0, 100.0, 100.0], &core).unwrap();
+        assert_eq!(generated.count, core.count);
+        assert_eq!(generated.mesh.triangles.len(), braces.len());
     }
 
     #[test]
@@ -7153,7 +10495,13 @@ mod tests {
                 },
                 surface_normal: downward_normal(),
                 base_z: 0.0,
+                fixed_base_z: false,
+                manual_root: None,
+                manual_joint: None,
+                adjusted_shoulder: None,
+                ground_tip_clear: true,
                 automatic: true,
+                kind: ContactKind::Regular,
                 mandatory: false,
                 risk: 1.0,
             },
@@ -7165,7 +10513,13 @@ mod tests {
                 },
                 surface_normal: downward_normal(),
                 base_z: 0.0,
+                fixed_base_z: false,
+                manual_root: None,
+                manual_joint: None,
+                adjusted_shoulder: None,
+                ground_tip_clear: true,
                 automatic: true,
+                kind: ContactKind::Regular,
                 mandatory: false,
                 risk: 1.0,
             },
@@ -7183,6 +10537,7 @@ mod tests {
             [100.0, 100.0, 100.0],
             0.05,
             &mut reinforcement_columns,
+            &mut Vec::new(),
         );
         assert_eq!(count.0, 2);
         assert!(!triangles.is_empty());
@@ -7190,6 +10545,45 @@ mod tests {
             let [first, second, _] = triangle.0;
             (first.x - second.x).abs() > 1.0e-4 && (first.z - second.z).abs() > 1.0e-4
         }));
+    }
+
+    #[test]
+    fn manual_branch_shares_a_shoulder_only_when_the_incline_allows_it() {
+        let config = SupportConfig::medium();
+        let model = Mesh {
+            triangles: vec![horizontal_triangle(100.0, true)],
+        };
+        let anchor = |x, z| SupportAnchor {
+            contact: Vec3 { x, y: 0.0, z },
+            surface_normal: downward_normal(),
+            base_z: foundation_top(&config),
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
+            automatic: false,
+            kind: ContactKind::Regular,
+            mandatory: true,
+            risk: 1.0,
+        };
+        for (height, expected_roots) in [(16.0, 1), (10.0, 2)] {
+            let mut columns = Vec::new();
+            let mut automatic = Vec::new();
+            let counts = append_branch_forest(
+                &mut Vec::new(),
+                &model,
+                &[anchor(0.0, 10.0), anchor(4.0, height)],
+                &config,
+                [100.0, 100.0, 150.0],
+                0.05,
+                &mut columns,
+                &mut automatic,
+            );
+            assert_eq!(counts, (2, 2));
+            assert_eq!(columns.len(), expected_roots);
+            assert!(automatic.is_empty());
+        }
     }
 
     #[test]
@@ -7212,7 +10606,13 @@ mod tests {
             },
             surface_normal: downward_normal(),
             base_z: config.platform_thickness_mm,
+            fixed_base_z: false,
+            manual_root: None,
+            manual_joint: None,
+            adjusted_shoulder: None,
+            ground_tip_clear: true,
             automatic: true,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 1.0,
         });
@@ -7231,6 +10631,7 @@ mod tests {
             [100.0, 100.0, 150.0],
             0.05,
             &mut reinforcement_columns,
+            &mut Vec::new(),
         );
         assert_eq!(count.0, 2);
         assert_eq!(reinforcement_columns.len(), 2);
@@ -7555,13 +10956,16 @@ mod tests {
             point: SupportPoint {
                 contact_mm: [x, 0.0, 10.0],
                 base_z_mm: None,
+                surface_normal: None,
+                profile: None,
             },
             surface_normal: downward_normal(),
             automatic: true,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 0.5,
         };
-        let filtered = separate_contacts(vec![point(0.0), point(0.1), point(3.0)], 1.0, None);
+        let filtered = separate_contacts(vec![point(0.0), point(0.1), point(3.0)], 1.0, ContactSeparation::Planar);
         assert_eq!(filtered.len(), 2);
     }
 
@@ -7630,9 +11034,12 @@ mod tests {
             point: SupportPoint {
                 contact_mm: [x, 0.0, 10.0],
                 base_z_mm: None,
+                surface_normal: None,
+                profile: None,
             },
             surface_normal: downward_normal(),
             automatic: true,
+            kind: ContactKind::Regular,
             mandatory: false,
             risk: 0.5,
         };
@@ -7640,7 +11047,7 @@ mod tests {
         let filtered = separate_contacts(
             vec![point(0.0), point(4.0), point(5.0)],
             config.base_diameter_mm + clearance,
-            None,
+            ContactSeparation::Planar,
         );
         assert_eq!(filtered.len(), 2);
     }

@@ -52,7 +52,9 @@ static void appendTriangle(QVector<float> &target, const QVector3D (&points)[3])
     }
 }
 
-bool loadScene(const QString &path, SceneData &scene, QString &error) {
+bool loadScene(const QString &path, SceneData &scene, QString &error, ImportParts *import_parts) {
+    if (import_parts)
+        import_parts->clear();
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         error = file.errorString();
@@ -69,7 +71,7 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
     float build_x, build_y, build_z;
     stream >> version >> build_x >> build_y >> build_z;
     stream >> model_count >> support_count >> layer_count;
-    if ((version != 1 && version != 2) || model_count > 20'000'000 || support_count > 20'000'000 ||
+    if ((version < 1 || version > 3) || model_count > 20'000'000 || support_count > 20'000'000 ||
         layer_count > 100'000) {
         error = "Unsupported or unreasonable viewer scene header";
         return false;
@@ -84,7 +86,7 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
     bool has_point = false;
     auto readTriangles = [&](quint32 count, QVector<float> &vertices, bool index_model) {
         constexpr int block_triangles = 256;
-        const bool has_normals = index_model && version == 2;
+        const bool has_normals = index_model ? version == 2 : version == 3;
         QVector3D block_minimum, block_maximum;
         for (quint32 index = 0; index < count; ++index) {
             QVector3D points[3];
@@ -181,7 +183,32 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
         error = "Viewer scene is truncated";
         return false;
     }
-    if (file.read(8) == QByteArray("ACVSTAT1", 8)) {
+    const auto trailer = file.read(8);
+    if (import_parts && trailer == "ACVSPLT1") {
+        quint32 count;
+        stream >> count;
+        if (stream.status() != QDataStream::Ok || count < 2 || count > model_count ||
+            file.bytesAvailable() != qint64(model_count) * 4) {
+            error = "Invalid model part count";
+            return false;
+        }
+        for (quint32 face = 0; face < model_count; ++face) {
+            quint32 id;
+            stream >> id;
+            // Part IDs are assigned in order of first appearance.
+            if (stream.status() != QDataStream::Ok || id >= count || id > import_parts->size()) {
+                error = "Invalid model part index";
+                return false;
+            }
+            if (id == import_parts->size())
+                import_parts->emplaceBack();
+            (*import_parts)[id].append(face);
+        }
+        if (import_parts->size() != count) {
+            error = "Incomplete model part list";
+            return false;
+        }
+    } else if (trailer == "ACVSTAT1") {
         double resin_ml;
         quint32 count;
         stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
@@ -201,6 +228,31 @@ bool loadScene(const QString &path, SceneData &scene, QString &error) {
             return false;
         }
         scene.print_estimates = std::move(estimates);
+        if (file.read(8) == QByteArray("ACVPART1", 8)) {
+            quint32 parts;
+            stream >> parts;
+            if (stream.status() != QDataStream::Ok || parts > 100'000) {
+                error = "Invalid viewer part count";
+                return false;
+            }
+            for (quint32 i = 0; i < parts; ++i) {
+                quint32 index, body, supports;
+                stream >> index >> body >> supports;
+                if (stream.status() != QDataStream::Ok || index > INT_MAX ||
+                    body > model_count || supports > support_count ||
+                    (i && int(index) <= scene.prepared_parts.back().index)) {
+                    error = "Invalid viewer part range";
+                    return false;
+                }
+                model_count -= body;
+                support_count -= supports;
+                scene.prepared_parts.push_back({int(index), int(body * 3), int(supports * 3)});
+            }
+            if (model_count || support_count) {
+                error = "Incomplete viewer part ranges";
+                return false;
+            }
+        }
     }
     if (has_point) {
         scene.minimum = minimum;
@@ -220,6 +272,16 @@ QVector2D SceneObject::supportReferenceOrigin(const QVector2D &position) const {
         origin = reference.display_transform.column(3).toVector2D();
     }
     return origin + (position - move.toVector2D());
+}
+
+QMatrix4x4 SceneObject::placementFrom(const SceneObject &other) const {
+    QMatrix4x4 placement;
+    if (this != &other) {
+        placement.translate(display_transform.column(3).toVector3D());
+        placement.rotate(rotate.z() - other.rotate.z(), 0, 0, 1);
+        placement.translate(-other.display_transform.column(3).toVector3D());
+    }
+    return placement;
 }
 
 QMatrix4x4 SceneObject::manualSupportTransform() const {

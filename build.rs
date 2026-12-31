@@ -1,59 +1,5 @@
 use std::{env, path::PathBuf, process::Command};
 
-fn configure_workshop_runner() {
-    println!("cargo:rerun-if-changed=native/workshop_runner.c");
-    println!("cargo:rustc-check-cfg=cfg(anycubic_workshop_runner)");
-    if !env::var("TARGET")
-        .unwrap_or_default()
-        .starts_with("x86_64-unknown-linux")
-    {
-        return;
-    }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let exports = out.join("workshop_kernel32.def");
-    let import_library = out.join("workshop_kernel32.lib");
-    let object = out.join("workshop_runner.obj");
-    let binary = out.join("workshop_runner.exe");
-    std::fs::write(
-        &exports,
-        concat!(
-            "LIBRARY kernel32.dll\nEXPORTS\nGetStdHandle\nWriteFile\nReadFile\nCreateFileW\n",
-            "CloseHandle\nGetFileSize\nGetEnvironmentVariableW\nSetDllDirectoryW\n",
-            "LoadLibraryW\nGetProcAddress\nExitProcess\n"
-        ),
-    )
-    .expect("write Workshop import definitions");
-    let succeeded = |command: &mut Command| command.status().is_ok_and(|status| status.success());
-    if succeeded(
-        Command::new("llvm-dlltool")
-            .args(["-m", "i386:x86-64", "-d"])
-            .arg(exports)
-            .arg("-l")
-            .arg(&import_library),
-    ) && succeeded(
-        Command::new("clang")
-            .args([
-                "--target=x86_64-windows-msvc",
-                "-fno-stack-protector",
-                "-fno-builtin",
-                "-Wall",
-                "-Wextra",
-                "-c",
-                "native/workshop_runner.c",
-                "-o",
-            ])
-            .arg(&object),
-    ) && succeeded(
-        Command::new("lld-link")
-            .args(["/entry:start", "/subsystem:console", "/nodefaultlib"])
-            .arg(format!("/out:{}", binary.display()))
-            .arg(object)
-            .arg(import_library),
-    ) {
-        println!("cargo:rustc-cfg=anycubic_workshop_runner");
-    }
-}
-
 fn configure_svg() {
     println!("cargo:rerun-if-changed=native/svg_rasterizer.c");
     println!("cargo:rustc-check-cfg=cfg(anycubic_librsvg)");
@@ -117,7 +63,6 @@ fn occt_root() -> Option<PathBuf> {
 
 fn main() {
     configure_svg();
-    configure_workshop_runner();
     println!("cargo:rerun-if-changed=native/occt_tessellator.cpp");
     println!("cargo:rerun-if-env-changed=OPENCASCADE_ROOT");
     println!("cargo:rustc-check-cfg=cfg(anycubic_occt)");

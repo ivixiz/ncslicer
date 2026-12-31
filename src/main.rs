@@ -28,6 +28,18 @@ use anycubicstudio::slicer::{
 async fn main() -> anyhow::Result<()> {
     let mut arguments = std::env::args().skip(1);
     let host = arguments.next();
+    if host.as_deref() == Some("geometry-edit") {
+        let usage = "usage: anycubicstudio geometry-edit <REQUEST.bin> <OUTPUT-DIR>";
+        let request = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let output = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        if arguments.next().is_some() {
+            anyhow::bail!(usage);
+        }
+        if !anycubicstudio::slicer::geometry_edit::edit_request(Path::new(&request), Path::new(&output))? {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     if host.as_deref() == Some("workshop-scene-plates") {
         let usage = "usage: anycubicstudio workshop-scene-plates <FILE.pwscene>";
         let path = arguments.next().ok_or_else(|| anyhow::anyhow!(usage))?;
@@ -95,6 +107,9 @@ async fn main() -> anyhow::Result<()> {
             "Imported {} Workshop model instance(s)",
             imported.project.objects.len()
         );
+        for warning in &imported.warnings {
+            println!("PWSCENE warning: {warning}");
+        }
         return Ok(());
     }
     if matches!(
@@ -171,6 +186,9 @@ async fn main() -> anyhow::Result<()> {
         } else {
             None
         };
+        let mut arguments = arguments.peekable();
+        let detect_parts = operation == "project-model-viewer-scene"
+            && arguments.next_if_eq("--detect-parts").is_some();
         if arguments.next().is_some() {
             return Err(anyhow::anyhow!(
                 "usage: anycubicstudio {operation} <PROJECT.json> <OUTPUT>"
@@ -207,8 +225,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             let report = if let Some(index) = object_index {
                 if operation == "project-model-viewer-scene" {
-                    anycubicstudio::slicer::export_project_model_viewer_scene(
-                        &project, index, output,
+                    anycubicstudio::slicer::export_model_preview(
+                        &project, index, output, detect_parts,
                     )?
                 } else {
                     anycubicstudio::slicer::export_project_object_viewer_scene(

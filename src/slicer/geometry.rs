@@ -108,6 +108,18 @@ pub(super) fn slice_support_base_contours(
     )
 }
 
+/// Slice the overlapping infill beams and joints independently of the cavity.
+pub(super) fn slice_infill_contours(
+    mesh: &Mesh,
+    layer_height: f64,
+    stitch_tolerance_mm: f64,
+) -> Result<Vec<LayerSlice>> {
+    slice_mesh_with_orientation(
+        mesh, layer_height, stitch_tolerance_mm, stitch_tolerance_mm,
+        ContourOrientation::PositiveUnion, &[], false,
+    )
+}
+
 /// Slices generated support primitives as a positive union. Supports are made
 /// from overlapping closed cylinders/cones/branches. Treating a contour inside a
 /// neighbouring primitive as a model hole creates layer-dependent pinholes at
@@ -466,7 +478,7 @@ fn weld_segment_endpoints(segments: &[[Vec2; 2]], tolerance: f64) -> (Vec<Vec2>,
     (nodes, endpoint_nodes)
 }
 
-fn stitch_directed_segments(
+pub(super) fn stitch_directed_segments(
     segments: &[[Vec2; 2]],
     tolerance: f64,
 ) -> std::result::Result<Vec<Vec<Vec2>>, String> {

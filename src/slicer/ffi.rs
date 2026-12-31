@@ -607,6 +607,8 @@ pub unsafe extern "C" fn anycubic_slicer_slice_with_supports(
             .extend(points.iter().map(|point| SupportPoint {
                 contact_mm: point.contact_mm,
                 base_z_mm: point.base_z_mm.is_finite().then_some(point.base_z_mm),
+                surface_normal: None,
+                profile: None,
             }));
         config.supports.enabled = true;
     }

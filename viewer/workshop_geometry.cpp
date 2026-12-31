@@ -1,15 +1,12 @@
 #include "workshop_geometry.hpp"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QDataStream>
-#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QProgressDialog>
-#include <QStandardPaths>
 #include <QTemporaryDir>
 
 #include <algorithm>
@@ -40,11 +37,12 @@ struct PointHash {
     }
 };
 
-bool writeRequest(const QString &path, const SceneObject &object, qsizetype faces,
+bool writeRequest(const QString &path, const SceneObject &object, qsizetype first, qsizetype end,
                   qsizetype exterior, const HollowSettings &hollow, const PunchSettings *punch,
                   QString &error) {
+    const auto faces = end - first;
     if (faces <= 0 || faces > max_exchange_bytes / 48 || exterior > faces) {
-        error = "Model exceeds the Workshop geometry exchange limit or has no triangles.";
+        error = "Model exceeds the geometry exchange limit or has no triangles.";
         return false;
     }
     QVector<QVector3D> vertices;
@@ -54,7 +52,7 @@ bool writeRequest(const QString &path, const SceneObject &object, qsizetype face
     const auto &mesh = object.visual.model_vertices;
     const auto &transform = object.display_transform;
     const bool mirrored = transform.determinant() < 0.0f;
-    for (qsizetype face = 0; face < faces; ++face) {
+    for (qsizetype face = first; face < end; ++face) {
         for (int vertex = 0; vertex < 3; ++vertex) {
             const int order = mirrored && vertex > 0 ? 3 - vertex : vertex;
             const auto p = transform.map(point(mesh, face * floats_per_face + order * 6));
@@ -90,7 +88,7 @@ bool writeRequest(const QString &path, const SceneObject &object, qsizetype face
         stream << index;
     if (stream.status() == QDataStream::Ok && file.flush())
         return true;
-    error = "Could not write Workshop geometry request.";
+    error = "Could not write geometry request.";
     return false;
 }
 
@@ -106,7 +104,7 @@ bool readMesh(const QString &path, QVector<QVector3D> &mesh, QString &error) {
     stream >> vertex_count >> face_count;
     if (stream.status() != QDataStream::Ok || file.size() > max_exchange_bytes ||
         file.size() != 8 + 12 * (qint64(vertex_count) + face_count)) {
-        error = "Invalid mesh from Photon Workshop.";
+        error = "Invalid mesh from the geometry backend.";
         return false;
     }
     QVector<QVector3D> vertices(vertex_count);
@@ -115,16 +113,16 @@ bool readMesh(const QString &path, QVector<QVector3D> &mesh, QString &error) {
         stream >> x >> y >> z;
         vertex = {x, y, z};
         if (!finite(vertex)) {
-            error = "Invalid vertex from Photon Workshop.";
+            error = "Invalid vertex from the geometry backend.";
             return false;
         }
     }
-    mesh.reserve(qsizetype(face_count) * 3);
+    mesh.reserve(mesh.size() + qsizetype(face_count) * 3);
     for (qsizetype i = 0; i < qsizetype(face_count) * 3; ++i) {
         quint32 index = 0;
         stream >> index;
         if (index >= vertex_count || stream.status() != QDataStream::Ok) {
-            error = "Invalid triangle indices from Photon Workshop.";
+            error = "Invalid triangle indices from the geometry backend.";
             return false;
         }
         mesh.append(vertices.at(index));
@@ -135,7 +133,7 @@ bool readMesh(const QString &path, QVector<QVector3D> &mesh, QString &error) {
 bool cavityFlags(const QString &path, qsizetype faces, QVector<bool> &inner, QString &error) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size() % 4 != 0 || file.size() > faces * 4) {
-        error = "Invalid cavity face list from Photon Workshop.";
+        error = "Invalid cavity face list from the geometry backend.";
         return false;
     }
     inner.fill(false, faces);
@@ -145,7 +143,7 @@ bool cavityFlags(const QString &path, qsizetype faces, QVector<bool> &inner, QSt
         quint32 face = 0;
         stream >> face;
         if (face >= faces || stream.status() != QDataStream::Ok) {
-            error = "Invalid cavity face index from Photon Workshop.";
+            error = "Invalid cavity face index from the geometry backend.";
             return false;
         }
         inner[face] = true;
@@ -153,45 +151,38 @@ bool cavityFlags(const QString &path, qsizetype faces, QVector<bool> &inner, QSt
     return true;
 }
 
-bool installedDll(const QDir &directory, const QString &name, const QByteArray &md5) {
-    QFile file(directory.filePath(name));
-    QCryptographicHash hash(QCryptographicHash::Md5);
-    return file.open(QIODevice::ReadOnly) && hash.addData(&file) && hash.result().toHex() == md5;
+bool readUnchangedFaces(const QString &path, qsizetype faces, qsizetype original,
+                        QVector<qsizetype> &sources, QString &error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || file.size() % 8 != 0 || file.size() > faces * 8) {
+        error = "Invalid unchanged face list from the geometry backend.";
+        return false;
+    }
+    sources.fill(-1, faces);
+    QDataStream stream(&file);
+    configure(stream);
+    for (qint64 i = 0, count = file.size() / 8; i < count; ++i) {
+        quint32 face, source;
+        stream >> face >> source;
+        if (stream.status() != QDataStream::Ok || face >= faces || source >= original) {
+            error = "Invalid unchanged face index from the geometry backend.";
+            return false;
+        }
+        sources[face] = source;
+    }
+    return true;
 }
 
-GeometryEditResult run(QWidget *parent, const QTemporaryDir &directory, const QString &name,
-                       bool punching, QString &error) {
-    const auto wine = QStandardPaths::findExecutable("wine");
-    const auto exe = QDir(QCoreApplication::applicationDirPath()).filePath("workshop_geometry.exe");
-    if (wine.isEmpty() || !QFileInfo::exists(exe)) {
-        error = "Hollow/Punching requires Wine and the Workshop geometry helper built with Clang/LLVM.";
+GeometryEditResult run(QWidget *parent, const QString &executable, const QTemporaryDir &directory,
+                       const QString &name, bool punching, QString &error) {
+    if (executable.isEmpty()) {
+        error = "Could not locate the NCSlicer Rust backend.";
         return GeometryEditResult::Failed;
     }
-    const QDir installation(qEnvironmentVariable("ANYCUBIC_WORKSHOP_DIR",
-        "/mnt/C/Program Files/AnycubicPhotonWorkshop"));
-    const bool supported = punching
-        ? installedDll(installation, "AcPerforate.dll", "e5c4f37ea72f12c8f3978c88f9de980e")
-        : installedDll(installation, "VoxMeshData.dll", "32cb5deb04f7835143b445319eada5f1") &&
-          installedDll(installation, "VoxSDKTriangleHollow.dll", "5e91faef758548bca1e6e4459b13a794");
-    if (!supported) {
-        error = "Photon Workshop 4.1.8 geometry DLLs were not found in " + installation.absolutePath();
-        return GeometryEditResult::Failed;
-    }
-    auto environment = QProcessEnvironment::systemEnvironment();
-    environment.remove("DISPLAY");
-    environment.remove("WAYLAND_DISPLAY");
-    environment.insert("WINEDEBUG", "-all");
-    const auto overrides = environment.value("WINEDLLOVERRIDES");
-    // Wine's built-in OpenMP runtime leaves incomplete octree nodes in Hollow.
-    environment.insert("WINEDLLOVERRIDES", "vcomp140=n,b;winedbg.exe=d" +
-                       (overrides.isEmpty() ? QString{} : ";" + overrides));
-    environment.insert("ANYCUBIC_WORKSHOP_WINDOWS_DIR",
-                       "Z:" + QDir::cleanPath(installation.absolutePath()).replace('/', '\\'));
     QProcess process;
     process.setWorkingDirectory(directory.path());
-    process.setProcessEnvironment(environment);
     process.setStandardOutputFile(QProcess::nullDevice());
-    process.start(wine, {exe});
+    process.start(executable, {"geometry-edit", directory.filePath("request.bin"), directory.path()});
     QProgressDialog progress((punching ? "Punching " : "Hollowing ") + name, "Cancel", 0, 0, parent);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(0);
@@ -206,7 +197,7 @@ GeometryEditResult run(QWidget *parent, const QTemporaryDir &directory, const QS
             process.waitForFinished(3000);
             if (progress.wasCanceled())
                 return GeometryEditResult::Cancelled;
-            error = "Photon Workshop geometry calculation timed out.";
+            error = "Geometry calculation timed out.";
             return GeometryEditResult::Failed;
         }
     }
@@ -216,7 +207,7 @@ GeometryEditResult run(QWidget *parent, const QTemporaryDir &directory, const QS
         process.error() == QProcess::FailedToStart) {
         error = QString::fromLocal8Bit(process.readAllStandardError().left(2000)).trimmed();
         if (error.isEmpty())
-            error = "Photon Workshop geometry helper failed: " + process.errorString();
+            error = "Geometry backend failed: " + process.errorString();
         return GeometryEditResult::Failed;
     }
     return GeometryEditResult::Changed;
@@ -236,7 +227,8 @@ void appendResult(QVector<QVector3D> &target, const QVector<QVector3D> &mesh, qs
 }
 
 bool saveGeometry(SceneObject &object, const QVector<QVector3D> &mesh,
-                  const std::shared_ptr<QTemporaryDir> &directory, const QString &name, QString &error) {
+                  const std::shared_ptr<QTemporaryDir> &directory, const QString &name, QString &error,
+                  const QVector<qsizetype> &original_faces = {}) {
     if (mesh.isEmpty() || mesh.size() / 3 > 20'000'000) {
         error = "The resulting model is empty or too large to display.";
         return false;
@@ -261,10 +253,14 @@ bool saveGeometry(SceneObject &object, const QVector<QVector3D> &mesh,
         auto &block = visual.model_bounds_blocks.last();
         const auto normal = QVector3D::normal(mesh.at(i + 1) - mesh.at(i), mesh.at(i + 2) - mesh.at(i));
         output << normal.x() << normal.y() << normal.z();
+        const auto source = original_faces.value(i / 3, -1);
         for (int v = 0; v < 3; ++v) {
             const auto &p = mesh.at(i + v);
             output << p.x() << p.y() << p.z();
-            visual.model_vertices << p.x() << p.y() << p.z() << normal.x() << normal.y() << normal.z();
+            const auto shading_normal = source >= 0
+                ? point(object.visual.model_vertices, source * floats_per_face + v * 6 + 3) : normal;
+            visual.model_vertices << p.x() << p.y() << p.z()
+                                  << shading_normal.x() << shading_normal.y() << shading_normal.z();
             for (int axis = 0; axis < 3; ++axis) {
                 block.minimum[axis] = std::min(block.minimum[axis], p[axis]);
                 block.maximum[axis] = std::max(block.maximum[axis], p[axis]);
@@ -296,6 +292,8 @@ bool saveGeometry(SceneObject &object, const QVector<QVector3D> &mesh,
     object.updateModelTransform();
     object.live_key.reset();
     object.live_supports.clear();
+    object.live_automatic_contacts.clear();
+    object.supports.automatic_contacts.reset();
     object.live_valid = false;
     object.live_dirty = true;
     object.live_support_count = 0;
@@ -303,9 +301,20 @@ bool saveGeometry(SceneObject &object, const QVector<QVector3D> &mesh,
 }
 } // namespace
 
-GeometryEditResult editWorkshopGeometry(QWidget *parent, SceneObject &object,
-                                        const HollowSettings &hollow, const PunchSettings *punch,
-                                        SceneObject &plug, QString &error) {
+bool extractModelPart(SceneObject &object, const QVector<qsizetype> &faces,
+                      const std::shared_ptr<QTemporaryDir> &directory, qsizetype number, QString &error) {
+    // Use the full mesh, including its original per-corner normals. saveGeometry
+    // moves the pivot to the part while preserving its placement on the plate.
+    QVector<QVector3D> vertices;
+    vertices.reserve(faces.size() * 3);
+    for (const qsizetype face : faces)
+        appendLocal(vertices, object.visual.model_vertices, face, face + 1);
+    return saveGeometry(object, vertices, directory, QString("part-%1.stl").arg(number), error, faces);
+}
+
+GeometryEditResult editGeometry(QWidget *parent, const QString &executable, SceneObject &object,
+                                const HollowSettings &hollow, const PunchSettings *punch,
+                                SceneObject &plug, QString &error) {
     auto directory = std::make_shared<QTemporaryDir>();
     if (!directory->isValid()) {
         error = directory->errorString();
@@ -322,10 +331,13 @@ GeometryEditResult editWorkshopGeometry(QWidget *parent, SceneObject &object,
     const auto total_faces = source.size() / floats_per_face;
     const auto exterior_faces = object.cavity_first ? object.cavity_first : total_faces;
     const auto shell_faces = object.lattice_first ? object.lattice_first : total_faces;
-    if (!writeRequest(directory->filePath("request.bin"), object, punch ? shell_faces : exterior_faces,
-                      exterior_faces, hollow, punch, error))
+    if (!writeRequest(directory->filePath("request.bin"), object, 0, punch ? shell_faces : exterior_faces,
+                      exterior_faces, hollow, punch, error) ||
+        (punch && shell_faces < total_faces &&
+         !writeRequest(directory->filePath("lattice-input.bin"), object, shell_faces, total_faces,
+                       total_faces - shell_faces, hollow, punch, error)))
         return GeometryEditResult::Failed;
-    const auto status = run(parent, *directory, object.display_name, punch != nullptr, error);
+    const auto status = run(parent, executable, *directory, object.display_name, punch != nullptr, error);
     if (status != GeometryEditResult::Changed)
         return status;
     QVector<QVector3D> result, extra, combined;
@@ -340,19 +352,43 @@ GeometryEditResult editWorkshopGeometry(QWidget *parent, SceneObject &object,
     }
     qsizetype cavity_first = exterior_faces;
     qsizetype lattice_first = 0;
+    QVector<qsizetype> original_faces;
     if (punch) {
         QVector<bool> inner;
-        if (!cavityFlags(directory->filePath("inner.bin"), result.size() / 3, inner, error))
+        QVector<qsizetype> unchanged;
+        if (!cavityFlags(directory->filePath("inner.bin"), result.size() / 3, inner, error) ||
+            !readUnchangedFaces(directory->filePath("unchanged.bin"), result.size() / 3, shell_faces, unchanged, error))
             return GeometryEditResult::Failed;
+        const auto append_face = [&](qsizetype i) {
+            const qsizetype original = unchanged.at(i);
+            original_faces.append(original);
+            if (original >= 0)
+                appendLocal(combined, source, original, original + 1);
+            else
+                appendResult(combined, result, i * 3, inverse, mirrored);
+        };
         for (qsizetype i = 0; i < inner.size(); ++i)
             if (!inner.at(i))
-                appendResult(combined, result, i * 3, inverse, mirrored);
+                append_face(i);
         cavity_first = combined.size() / 3;
         for (qsizetype i = 0; i < inner.size(); ++i)
             if (inner.at(i))
-                appendResult(combined, result, i * 3, inverse, mirrored);
+                append_face(i);
         lattice_first = combined.size() / 3;
-        appendLocal(combined, source, shell_faces, total_faces);
+        const auto lattice_path = directory->filePath("lattice.bin");
+        const auto plug_shell_faces = extra.size() / 3;
+        if (QFileInfo::exists(lattice_path)) {
+            QVector<QVector3D> lattice;
+            if (!readMesh(lattice_path, lattice, error) ||
+                !readMesh(directory->filePath("plug-lattice.bin"), extra, error))
+                return GeometryEditResult::Failed;
+            for (qsizetype i = 0; i < lattice.size(); i += 3)
+                appendResult(combined, lattice, i, inverse, mirrored);
+        } else {
+            appendLocal(combined, source, shell_faces, total_faces);
+            for (auto face = shell_faces; face < total_faces; ++face)
+                original_faces.append(face);
+        }
         if (!extra.isEmpty()) {
             // The plug is an independent part at its original position in the plate.
             plug.path = object.path;
@@ -361,20 +397,30 @@ GeometryEditResult editWorkshopGeometry(QWidget *parent, SceneObject &object,
                 vertex.setZ(vertex.z() + float(object.live_lift));
             if (!saveGeometry(plug, extra, directory, "plug.stl", error))
                 return GeometryEditResult::Failed;
+            if (plug_shell_faces > 0 && plug_shell_faces < extra.size() / 3)
+                plug.cavity_first = plug.lattice_first = plug_shell_faces;
         }
     } else {
         appendLocal(combined, source, 0, exterior_faces);
+        for (qsizetype face = 0; face < exterior_faces; ++face)
+            original_faces.append(face);
         for (qsizetype i = 0; i < result.size(); i += 3)
             appendResult(combined, result, i, inverse, mirrored);
         lattice_first = combined.size() / 3;
         for (qsizetype i = 0; i < extra.size(); i += 3)
             appendResult(combined, extra, i, inverse, mirrored);
     }
-    if (!saveGeometry(object, combined, directory, "model.stl", error))
+    const bool automatic_z = std::abs(object.move.z()) <= 1.0e-6f;
+    if (!saveGeometry(object, combined, directory, "model.stl", error, original_faces))
         return GeometryEditResult::Failed;
+    if (automatic_z) {
+        object.move.setZ(0.0f);
+        object.updateModelTransform();
+    }
     object.cavity_first = cavity_first;
     object.lattice_first = lattice_first;
-    for (const auto *name : {"request.bin", "result.bin", "extra.bin", "inner.bin"})
+    for (const auto *name : {"request.bin", "result.bin", "extra.bin", "inner.bin", "unchanged.bin",
+                            "lattice-input.bin", "lattice.bin", "plug-lattice.bin"})
         QFile::remove(directory->filePath(name));
     return GeometryEditResult::Changed;
 }

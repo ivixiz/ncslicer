@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=NCSlicer
+GenericName=Resin 3D slicer
+Exec=@NCSLICER_EXECUTABLE@
+Icon=@NCSLICER_ICON@
+Terminal=false
+Categories=Graphics;3DGraphics;Qt;
+StartupWMClass=NCSlicer

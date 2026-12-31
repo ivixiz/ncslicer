@@ -34,7 +34,7 @@ The project supports two independent communication paths:
 | Standalone browser-based OAuth login | Implemented with Workshop's browser authorization-code flow; passwords are never accepted by this program |
 | STL and 3MF slicing                  | Core plus Production Extension/external `.model` parts used by Bambu Studio and OrcaSlicer |
 | STEP/STP/IGES slicing                | Native OpenCascade B-Rep healing/adaptive tessellation; Gmsh fallback; tested with `example.step` and `test/test.step` |
-| Automatic/manual supports            | Workshop 4.1.8 Light/Medium/Heavy values and five-page GUI; the remaining native topology engine is not yet an exact TreeSupportLib port. [Reconstruction status](docs/workshop-support-reconstruction.md) |
+| Automatic/manual supports            | Editable Light, Medium and Heavy profiles. Native generation still differs in placement and branching. [Windows layer comparison](docs/workshop-support-audit.md) |
 | Interactive supports                 | Background calculation with cancellation and per-object cache; focused mini-preview retained |
 | Workshop reference inspection        | Original factory parameters and PWSCENE support graphs/meshes readable locally; exact generator port is unfinished |
 | PWSZ rendered previews               | Three real software-rendered views: 224×168, 336×252, and 800×600                          |
@@ -88,15 +88,41 @@ cmake --build viewer/build --parallel
 target/release/anycubicstudio gui
 ```
 
-**Hollow/Punching** is under **Settings → Transform → Scale**. Apply creates an
+**Settings → Transform → Linear Pattern** sits below Scale. Select one 3D
+source and set **Instance number X** (columns) and **Instance number Y** (rows).
+Both start at 1. A 3 × 2 grid contains the source and five linked copies.
+Only complete rows and columns that fit on the plate are added. The fit check
+includes supports and rafts when their preview is available.
+
+* **Direction** rotates both grid axes counterclockwise. At 90° columns
+  advance along +Y and rows along −X. **Offset X** and **Offset Y** set
+  the two grid pitches and default to the source's width and depth.
+* **Angle** adds a rotation around Z per step along either axis. At 15°,
+  the copy one column and one row from the source turns 30°.
+* You can move each instance in XY and rotate it around Z independently.
+  Tilt, scaling, Z offset and support generation use the shared source.
+  Changing either count preserves manual placements of surviving copies.
+  Changing the direction, offsets or angle places the grid again.
+* **Break Copy Link** makes the selected copy independent. The grid total
+  excludes detached copies. A row or column drops from its counter when
+  empty. Copies pasted via Ctrl+V stay outside the pattern. NCSlicer saves
+  grid membership, settings and individual placements in PWSCENE and also
+  opens older single-row patterns.
+
+Check spacing between neighbouring parts and rafts before printing. The
+plate limit does not check for collisions with other objects.
+Run `QT_QPA_PLATFORM=offscreen target/release/NCSlicer --smoke-pattern test/test.stl`
+to check editing and undo/redo.
+
+**Hollow/Punching** is below Linear Pattern in **Settings → Transform**. Apply creates an
 inner shell with optional cavity filtering and BCC or FCC infill. In Punching
 mode, click a selected model to cut a round hole and press Esc to leave the
 mode. The edited mesh is used for slicing and saved inside the PWSCENE.
 
-On x86-64 Linux, these operations use Photon Workshop 4.1.8 geometry DLLs
-through Wine. CMake builds the helper when `clang`, `llvm-dlltool`, and
-`lld-link` are available. Set `ANYCUBIC_WORKSHOP_DIR` to the installation
-directory if it differs from `/mnt/C/Program Files/AnycubicPhotonWorkshop`.
+Hollow and Punching run in the native Rust backend. The geometry grid uses
+the requested accuracy and a bounded number of samples. Imported PWSCENE
+supports use the stored contact and routing graph when the saved placement
+and support settings still apply.
 
 Objects may also be supplied together at startup:
 
@@ -219,6 +245,14 @@ profile because one physical LCD layer cannot have two exposure durations.
    inputs appear in `Models on plate` and the same 3D scene. CAD uses native
    OpenCascade when available and Gmsh otherwise. `Open Recent` reopens the
    last 12 successfully imported paths. The list persists between sessions.
+   When a STEP/STP, IGES/IGS, STL or 3MF file contains disjoint parts, the
+   import dialog shows the part count. Choose `One object` (default) to keep
+   the model together or `Separate objects` to edit the numbered parts
+   independently. `Cancel` skips that file. Separate parts keep their relative
+   positions and heights, so check for elevated parts before printing.
+   Surfaces that touch or intersect stay together, as do the inner and outer
+   walls of a hollow body. Splitting uses the full tessellated mesh and leaves
+   the source file unchanged. Saving a PWSCENE embeds the individual meshes.
 2. Click an object in the list or directly on its actual triangles/artwork in
    the 3D view. Picking uses a camera ray/triangle test (and the real 2D artwork
    contours), not the object's coarse bounding box. Large meshes are indexed
@@ -258,8 +292,10 @@ profile because one physical LCD layer cannot have two exposure durations.
 5. Configure supports for selected 3D objects on the `Supports` tab. The
    visible editor follows Photon Workshop 4.1.8: one Support script selector
    and the `Anchors`, `Connection`, `Bar`, `Base`, and `Advance` pages. The
-   built-in Light script uses the factory values. Medium and Heavy use the
-   saved Workshop values shown in the reference screenshots. The former `Workshop-style`, `Prusa
+   built-in profiles use the print settings from `test/support_script.pwss`.
+   Heavy tapers from 2.2 to 1.6 mm and Medium from 2.2 to 1.5 mm.
+   The [Charger comparison](docs/workshop-charger.md) covers the original
+   Windows generator, native results and legacy scene handling. The former `Workshop-style`, `Prusa
    SLA-style`, structure/shape/distribution and load-analysis GUI controls are
    no longer exposed. Supports are object state: Slice generates them and
    returns the generated geometry to the 3D view. Focusing a support dimension opens a non-activating
@@ -355,15 +391,17 @@ Camera controls in 3D mode:
 | left drag selected object | active Move/Rotate/Scale gizmo |
 | left-to-right drag empty space | crossing box: select every object touching the rectangle |
 | right-to-left drag empty space | enclosed box: select only objects fully inside the rectangle |
-| middle-button drag (hold wheel) | orbit around the model surface or plate point under the initial cursor |
+| middle-button drag (hold wheel) | orbit around the point under the initial cursor, marked by a yellow dot and ring while held |
 | Shift + left drag | pan |
 | right drag | pan with a slower decrease in sensitivity at high zoom |
 | mouse wheel | zoom towards the point under the pointer, down to 0.2 mm from the camera |
 | `Fit view` | reset camera |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo scene and setting changes |
 
-Orbit uses a spherical camera and reaches a perpendicular top/bottom view of
-the XY plate. Move is ray-projected onto the plate plane, with a stable
+Orbit anchors to the nearest visible model, support or raft under the cursor.
+On empty space it uses the plate, then the plane through the camera target.
+The marker stays visible even when the model rotates in front of it.
+Move is ray-projected onto the plate plane, with a stable
 camera-relative fallback at an edge-on view. Rotate uses the cursor angle
 around the projected selection centre; Scale uses radial cursor distance.
 One complete mouse drag is one Undo step. Consecutive numeric `valueChanged`
@@ -893,15 +931,17 @@ Viewer selects a display mesh by screen size and skips models and supports
 outside the viewport. Close views request the original meshes when camera
 motion stops. A worker thread uploads them in a shared OpenGL context
 and finished buffers stay in a bounded GPU cache. Platforms without threaded
-OpenGL upload about 1 MiB at a time. The camera fits the near and far planes to
+OpenGL upload in 1 MiB blocks, one per frame during motion and in batches
+with a 2 ms time budget at rest. The camera fits the near and far planes to
 visible mesh bounds so closely spaced surfaces retain depth precision as the
 camera moves. Selection, transforms and slicing use the original geometry.
 Opaque models use one depth-tested pass.
 
 On `test/16.11.pwscene`, the 61 instances contain 12,463,972 original triangles.
 The navigation smoke test measures orbiting, panning and the zoom preview
-frame, including framebuffer readback. It also measures the camera settle
-callback and checks that uploaded detail buffers are reused.
+frame, including framebuffer readback. It checks the orbit marker in both
+projections, measures the camera settle callback and verifies reuse of
+uploaded detail buffers.
 Run it on an OpenGL-enabled desktop.
 
 ```bash
@@ -1498,9 +1538,13 @@ outputs for Light/Medium/Heavy and tree support.
 If `anycubicstudio viewer` cannot find NCSlicer, set `ANYCUBIC_VIEWER` to its
 absolute path. The default search checks the slicer binary's directory,
 `target/release/NCSlicer`, and `viewer/build/NCSlicer`. On Linux, the build
-also links the old `anycubic-viewer` launch path to NCSlicer. NCSlicer
-requires a graphical session and OpenGL 3.3; it is not intended for headless
-servers. PWSZ generation itself is headless and does not depend on Qt/OpenGL.
+also links the old `anycubic-viewer` launch path to NCSlicer. The GUI
+requires a graphical session and desktop OpenGL 3.3 or later. On Linux
+with X11, if the initial graphics check fails, NCSlicer retries with Mesa
+on the alternate GPU and then with Mesa software rendering. These settings
+apply only to the current launch. If all attempts fail, the application
+exits with code 8 before opening the scene. PWSZ generation itself is
+headless and does not depend on Qt/OpenGL.
 
 ### Rust API
 
@@ -2324,11 +2368,19 @@ the Viewer and exported PWSZ layers.
 
 Open or drop a `.pwscene` in Viewer. The importer reads the meshes embedded in
 the archive, places each instance at its saved position and orientation, and
-loads the recovered support settings per model. If several build plates contain
-models, select one in the import dialog. An empty Viewer also loads the saved
-basic resin and layer settings. Slice generates new Linux supports. For the
-actual original layer contours, open the corresponding Workshop `.pwsz` in
-another Viewer window.
+loads the recovered support settings per model. Import accepts either the 4.1
+or 4.2 model records and checks the archive signature independently of the
+version text. It reports skipped records in Rust API output. If several
+readable build plates contain models, select one in the import dialog. An empty
+Viewer also loads the available basic resin and layer settings. The Rust engine
+reconstructs saved support graphs locally. For the original layer contours,
+open the corresponding Workshop `.pwsz` in another Viewer window.
+
+New models use the editable Heavy profile with a 2.2 mm lower trunk diameter
+and a 1.6 mm upper diameter. Imported projects retain their saved values.
+Click or drag a visible support, brace or raft to select or move its model.
+Linked instances can be selected independently. Manual support placement and
+punching still target the model surface.
 
 Use **File → Save project** to save the active 3D plate as an editable PWSCENE.
 The archive embeds the meshes, part visibility and placement, printer settings,
@@ -2350,8 +2402,10 @@ stores the member index as `workshop_node`, so keep the PWSCENE reachable.
 `workshop-scene-graph` exports contacts, tree nodes, and braces in current
 plate coordinates, with their archived IDs, edge connectivity, and merge flags.
 Use the node's archive member index as the argument. The archived graph and
-regenerated geometry can differ. On `9.11.pwscene`, the archived graph has 604
-contacts and the current Linux regeneration produced 75 supports.
+regenerated geometry can differ. On `PROJ_PRINT/FINAL_PRINT/9.11.pwscene`,
+the archived graph has 604 contacts and Linux regeneration produced 510.
+The [support audit](docs/workshop-support-audit.md) compares both paths against
+the Windows print jobs. Check warnings about missing island contacts before printing.
 
 The rounded connector between a tip and a branch or direct trunk is structural.
 `Ball Contact` still controls the shape at the end that touches the model.

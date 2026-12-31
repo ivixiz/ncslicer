@@ -325,6 +325,18 @@ impl Mesh {
     /// multiplicity of distinct faces that become coincident after snapping:
     /// both still contribute to the parity of the welded shell's edges.
     pub fn repair_for_slicing(&mut self, tolerance_mm: f64) -> Result<()> {
+        self.weld_for_slicing(tolerance_mm, false)
+    }
+
+    pub(super) fn weld_for_slicing(&mut self, tolerance_mm: f64, preserve_multiplicity: bool) -> Result<()> {
+        self.weld_partitioned(tolerance_mm, preserve_multiplicity, None).map(|_| ())
+    }
+
+    /// The exterior precedes the cavity in a Workshop mesh. Welding can
+    /// remove faces on either side of the partition.
+    pub(super) fn weld_partitioned(
+        &mut self, tolerance_mm: f64, preserve_multiplicity: bool, cavity_start: Option<usize>,
+    ) -> Result<Option<usize>> {
         if !tolerance_mm.is_finite() || tolerance_mm <= 0.0 {
             return Err(Error::InvalidModel(
                 "mesh repair tolerance must be finite and positive".into(),
@@ -332,9 +344,15 @@ impl Mesh {
         }
         let original_count = self.triangles.len();
         let inverse = 1.0 / tolerance_mm;
-        let mut unique = HashSet::<[[u64; 3]; 3]>::with_capacity(original_count);
+        let mut unique = HashSet::<[[u64; 3]; 3]>::new();
+        if !preserve_multiplicity {
+            unique.reserve(original_count);
+        }
         let mut has_surface = false;
+        let mut face = 0;
+        let mut exterior = 0;
         self.triangles.retain_mut(|triangle| {
+            face += 1;
             let mut original = triangle.0.map(|point| {
                 [point.x, point.y, point.z]
                     .map(|value| if value == 0.0 { 0 } else { value.to_bits() })
@@ -348,11 +366,14 @@ impl Mesh {
                 return false;
             }
             original.sort_unstable();
-            if !unique.insert(original) {
+            if !preserve_multiplicity && !unique.insert(original) {
                 return false;
             }
             let first = triangle.0[1] - triangle.0[0];
             let second = triangle.0[2] - triangle.0[0];
+            if cavity_start.is_some_and(|first| face <= first) {
+                exterior += 1;
+            }
             has_surface |= first.cross(second).length_squared() > 0.0;
             true
         });
@@ -369,7 +390,7 @@ impl Mesh {
                 tolerance_mm
             );
         }
-        Ok(())
+        Ok(cavity_start.map(|_| exterior))
     }
 
     pub fn bounds(&self) -> (Vec3, Vec3) {

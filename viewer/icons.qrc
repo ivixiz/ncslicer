@@ -1,9 +1,17 @@
 <RCC>
     <qresource prefix="/icons">
         <file alias="abort.png">icons/abort_40.png</file>
+        <file alias="apply.png">icons/apply_40.png</file>
         <file alias="redo.png">icons/standartRedo_40.png</file>
         <file alias="undo.png">icons/standartUndo_40.png</file>
         <file alias="scale.png">icons/scale_40.png</file>
+        <file alias="linearPattern.png">icons/linearPattern_40.png</file>
+        <file>icons/linearPatternInstanceNumX_40.png</file>
+        <file>icons/linearPatternInstanceNumY_40.png</file>
+        <file>icons/linearPatternDir_40.png</file>
+        <file>icons/linearPatternDimY_40.png</file>
+        <file>icons/linearPatternDimX_40.png</file>
+        <file>icons/linearPatternAngle_40.png</file>
         <file alias="move.png">icons/move_40.png</file>
         <file alias="pause.png">icons/pause_40.png</file>
         <file alias="status.png">icons/printStatus_40.png</file>
@@ -17,6 +25,8 @@
         <file alias="recent.png">icons/recentFolder_40.png</file>
         <file alias="rotate.png">icons/rotate_40.png</file>
         <file alias="layout.png">icons/autoLayout_40.png</file>
+        <file alias="layoutSection.png">icons/layout_40.png</file>
+        <file alias="applogo.svg">icons/applogo.svg</file>
         <file alias="part.png">icons/part_40.png</file>
         <file alias="part2D.png">icons/part2D_40.png</file>
         <file alias="supports.png">icons/supports_40.png</file>
@@ -31,6 +41,14 @@
         <file>icons/dimAngleX_40.png</file>
         <file>icons/dimAngleY_40.png</file>
         <file>icons/dimAngleZ_40.png</file>
+        <file>icons/layout_40.png</file>
+        <file>icons/distBwt_40.png</file>
+        <file>icons/margins_40.png</file>
+        <file>icons/topRight_40.png</file>
+        <file>icons/topLeft_40.png</file>
+        <file>icons/bottomRight_40.png</file>
+        <file>icons/bottomLeft_40.png</file>
+        <file>icons/centerPoint_40.png</file>
         <file>icons/mirrorX_40.png</file>
         <file>icons/mirrorY_40.png</file>
         <file>icons/mirrorZ_40.png</file>
@@ -43,8 +61,18 @@
         <file>icons/wallThickness_40.png</file>
         <file>icons/accuracy_40.png</file>
         <file>icons/number_40.png</file>
-        <file>icons/shadedEdges_40.png</file>
+        <file>icons/viewShadedEdges_40.png</file>
+        <file>icons/viewShaded_40.png</file>
+        <file>icons/viewHLV_40.png</file>
+        <file>icons/viewWireframe_40.png</file>
+        <file>icons/viewIsometric_40.png</file>
+        <file>icons/viewDiametric_40.png</file>
+        <file>icons/viewTrimetric_40.png</file>
+        <file>icons/viewPerspective_40.png</file>
+        <file>icons/sectionView_40.png</file>
         <file>icons/none_40.png</file>
+        <file>icons/filter_40.png</file>
+        <file>icons/infill_40.png</file>
         <file>icons/bodyCenteredCubic_40.png</file>
         <file>icons/faceCenteredCubic_40.png</file>
     </qresource>

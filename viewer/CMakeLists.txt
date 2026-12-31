@@ -6,19 +6,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
+include(GNUInstallDirs)
+
 find_package(Qt6 REQUIRED COMPONENTS Widgets OpenGL OpenGLWidgets)
 
 qt_add_executable(NCSlicer
     main.cpp
     main_window.cpp
     main_window.hpp
+    linear_pattern.cpp
     print_view.cpp
     print_view.hpp
+    view_controls.cpp
+    view_contours.cpp
+    view_contours.hpp
     scene.cpp
     scene.hpp
     workshop_geometry.cpp
     workshop_geometry.hpp
     hollow_panel.cpp
+    manual_support_edit.cpp
+    platform_layout.cpp
+    platform_layout.hpp
     live_slicer.cpp
     live_slicer.hpp
     support_engine.hpp
@@ -38,33 +47,33 @@ endif()
 set_target_properties(NCSlicer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../target/release")
 
+set(NCSLICER_EXECUTABLE "${CMAKE_INSTALL_FULL_BINDIR}/NCSlicer")
+set(NCSLICER_ICON "ncslicer")
+configure_file(NCSlicer.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/NCSlicer.desktop" @ONLY)
+install(TARGETS NCSlicer RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/NCSlicer.desktop"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES icons/applogo.svg
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps" RENAME ncslicer.svg)
+
+get_filename_component(NCSLICER_LOCAL_EXECUTABLE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/NCSlicer" ABSOLUTE)
+get_filename_component(NCSLICER_LOCAL_ICON "${CMAKE_CURRENT_SOURCE_DIR}/icons/applogo.svg" ABSOLUTE)
+set(NCSLICER_EXECUTABLE "${NCSLICER_LOCAL_EXECUTABLE}")
+set(NCSLICER_ICON "${NCSLICER_LOCAL_ICON}")
+configure_file(NCSlicer.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/NCSlicer-local.desktop" @ONLY)
+file(CHMOD "${CMAKE_CURRENT_BINARY_DIR}/NCSlicer-local.desktop"
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
 if(UNIX)
-    find_program(WORKSHOP_CLANG clang)
-    find_program(WORKSHOP_DLLTOOL llvm-dlltool)
-    find_program(WORKSHOP_LINK lld-link)
-    if(WORKSHOP_CLANG AND WORKSHOP_DLLTOOL AND WORKSHOP_LINK AND
-       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-        set(geometry_dir "${CMAKE_CURRENT_BINARY_DIR}/workshop_geometry")
-        file(MAKE_DIRECTORY "${geometry_dir}")
-        file(WRITE "${geometry_dir}/kernel32.def" "LIBRARY kernel32.dll\nEXPORTS\nGetStdHandle\nWriteFile\nReadFile\nCreateFileW\nCloseHandle\nGetFileSize\nGetEnvironmentVariableW\nSetDllDirectoryW\nLoadLibraryW\nGetProcAddress\nExitProcess\n")
-        set(geometry_runner "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/workshop_geometry.exe")
-        set(geometry_source "${CMAKE_CURRENT_SOURCE_DIR}/../native/workshop_geometry.c")
-        add_custom_command(OUTPUT "${geometry_runner}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/../target/release"
-            COMMAND "${WORKSHOP_DLLTOOL}" -m i386:x86-64 -d kernel32.def -l kernel32.lib
-            COMMAND "${WORKSHOP_CLANG}" --target=x86_64-windows-msvc -O2 -fno-stack-protector
-                -fno-builtin -Wall -Wextra -c "${geometry_source}" -o geometry.obj
-            COMMAND "${WORKSHOP_LINK}" /entry:start /subsystem:console /nodefaultlib
-                "/out:${geometry_runner}" geometry.obj kernel32.lib
-            DEPENDS "${geometry_source}" CMakeLists.txt
-            WORKING_DIRECTORY "${geometry_dir}"
-            VERBATIM)
-        add_custom_target(WorkshopGeometry DEPENDS "${geometry_runner}")
-        add_dependencies(NCSlicer WorkshopGeometry)
-    endif()
     # Existing launch shortcuts should open the current GUI too.
     add_custom_command(TARGET NCSlicer POST_BUILD
-        BYPRODUCTS "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/anycubic-viewer"
+        BYPRODUCTS
+            "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/anycubic-viewer"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/NCSlicer.desktop"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/NCSlicer-local.desktop"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/NCSlicer.desktop"
         COMMAND "${CMAKE_COMMAND}" -E create_symlink
             "$<TARGET_FILE_NAME:NCSlicer>" "$<TARGET_FILE_DIR:NCSlicer>/anycubic-viewer.new"
         COMMAND "${CMAKE_COMMAND}" -E rename

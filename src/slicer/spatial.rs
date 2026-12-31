@@ -32,6 +32,13 @@ impl Bounds {
             max: std::array::from_fn(|a| self.max[a].max(other.max[a])),
         }
     }
+
+    fn distance_squared(self, point: Vec3) -> f64 {
+        [point.x, point.y, point.z].into_iter().enumerate().map(|(axis, value)| {
+            let offset = (self.min[axis] - value).max(value - self.max[axis]).max(0.0);
+            offset * offset
+        }).sum()
+    }
 }
 
 struct Node {
@@ -172,6 +179,18 @@ impl<'a> TriangleIndex<'a> {
         radius: f64,
         mut exact_hit: impl FnMut(Triangle) -> bool,
     ) -> bool {
+        self.any_hit_indexed(start, end, radius, |_, triangle| exact_hit(triangle))
+    }
+
+    /// The index identifies the original face even when the BVH visits
+    /// leaves in a different order after a rotation or a translation.
+    pub(super) fn any_hit_indexed(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        radius: f64,
+        mut exact_hit: impl FnMut(usize, Triangle) -> bool,
+    ) -> bool {
         if self.data.nodes.is_empty() {
             return false;
         }
@@ -179,11 +198,50 @@ impl<'a> TriangleIndex<'a> {
         self.visit(0, &query, &mut exact_hit)
     }
 
+    pub(super) fn visit_segment(&self, start: Vec3, end: Vec3, mut visit: impl FnMut(Triangle)) {
+        self.any_hit(start, end, 0.0, |triangle| {
+            visit(triangle);
+            false
+        });
+    }
+
+    pub(super) fn nearest_triangle(&self, point: Vec3, limit: f64) -> (f64, Option<usize>) {
+        let mut best = (limit * limit, None);
+        if !self.data.nodes.is_empty() {
+            self.nearest(0, point, &mut best);
+        }
+        (best.0.sqrt(), best.1)
+    }
+
+    fn nearest(&self, id: usize, point: Vec3, best: &mut (f64, Option<usize>)) {
+        let distance = |id: usize| self.data.nodes[id].bounds.distance_squared(point);
+        let node = &self.data.nodes[id];
+        if distance(id) > best.0 {
+            return;
+        }
+        if node.leaf {
+            for &index in &self.data.indices[node.first..node.first + node.second] {
+                let value = super::support::point_triangle_distance_squared(point, self.triangles[index]);
+                if value < best.0 {
+                    *best = (value, Some(index));
+                }
+            }
+        } else {
+            let [first, second] = if distance(node.first) <= distance(node.second) {
+                [node.first, node.second]
+            } else {
+                [node.second, node.first]
+            };
+            self.nearest(first, point, best);
+            self.nearest(second, point, best);
+        }
+    }
+
     fn visit(
         &self,
         id: usize,
         query: &SegmentQuery,
-        exact_hit: &mut impl FnMut(Triangle) -> bool,
+        exact_hit: &mut impl FnMut(usize, Triangle) -> bool,
     ) -> bool {
         let node = &self.data.nodes[id];
         if !query.intersects(node.bounds) {
@@ -192,7 +250,7 @@ impl<'a> TriangleIndex<'a> {
         if node.leaf {
             self.data.indices[node.first..node.first + node.second]
                 .iter()
-                .any(|i| exact_hit(self.triangles[*i]))
+                .any(|i| exact_hit(*i, self.triangles[*i]))
         } else {
             self.visit(node.first, query, exact_hit) || self.visit(node.second, query, exact_hit)
         }

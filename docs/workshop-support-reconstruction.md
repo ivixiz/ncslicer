@@ -1,14 +1,15 @@
 # Photon Workshop 4.1.8: реконструкция поддержек
 
+Результаты сверки с текущей установленной версией вынесены в отдельный отчёт.
+[Сравнение с Photon Workshop 4.2.1](workshop-4.2.1-comparison.md)
+
 ## Статус и границы
 
-Linux Viewer сохраняет параметры пяти вкладок Photon Workshop 4.1.8 в
-`supports.workshop`. Рабочие Medium и Heavy сверены с PWSS и пользовательским
-`support_config.json`. При наличии Wine и проверенной `TreeSupportLib.dll`
-Linux вызывает исходную генерацию и тесселяцию Workshop в отдельном процессе.
-Для `16.11.pwscene` при открытии восстанавливается сохранённый граф из 1567
-контактов. Самостоятельный Rust-генератор остаётся запасным путём с частично
-воспроизведённой топологией.
+Linux Viewer сохраняет параметры Photon Workshop в `supports.workshop`.
+Нативный Rust-бэкенд строит опоры и восстанавливает сохранённые контакты,
+рёбра, перемычки и рафт из `TreeGroup`. Новая автогенерация использует
+восстановленные правила выбора контактов и ветвления. Её топология может
+отличаться от Workshop.
 
 `src/slicer/workshop.rs` читает заводские параметры и топологию из PWSCENE,
 проверяет ссылки и содержит восстановленную арифметику локального слияния.
@@ -20,9 +21,7 @@ Linux вызывает исходную генерацию и тесселяци
 `test/test1.pwscene` и три сцены из `/mnt/C/Users/amper/Desktop/Final_Print/`.
 Пользовательский профиль прочитан из
 `/mnt/C/Users/amper/AppData/Local/ANYCUBIC/AnycubicPhotonWorkshop_V4.1.8/support_type/support_config.json`.
-Установленные в `/mnt/C/Program Files/AnycubicPhotonWorkshop/`
-`plugins/mainwindow.dll` и
-`TreeSupportLib.dll` побайтово совпадают с экземплярами рядом с декомпиляцией.
+Декомпиляция относится к сборке 4.1.8. Сцена `test_hollow_ref.pwscene` экспортирована версией 4.2.0.
 
 | Артефакт | SHA-256 |
 | --- | --- |
@@ -223,12 +222,12 @@ DLL импортирует Embree для геометрических запро
 | Anchors — `reinforceLowestPts`, `lowestAnchorDistance`, `reinforceHeight`, `sptInsideHollowed` | Первые три управляют поиском островов и дополнительными контактами у нижней точки. Для Enable Support in Shell остаётся перенести классификацию внутренней поверхности. |
 | Connection — `topDistanceInPart`, `topTopWidth`, `supportUpLinkUpWidth`, `topLength`, `topConnectTipType`, `topBallContact`, `topBallDiameter` | Заглубление, отдельные ширины, длина и ось наконечника, включая шаровой контакт. |
 | Connection — `btmDistanceInPart`, `btmTopWidth`, `supportDownLinkDownWidth`, `btmLength`, `btmBallContact`, `btmBallDiameter`, `downLinkToFaceMinAngle`, `downLinkMaxDegrees` | Нижнее соединение с моделью при недоступном пути к платформе. Применяются его углы, длины, ширины, заглубление и шар. Rust использует собственные локальные пробы для выбора нижней точки. |
-| Connection — `smallPillarHeight`, `smallPillarWidth`, `barFilterShort`, `barFilterShortSupportLength` | Размер малой опоры между поверхностями и отсев коротких опор. Пороговые ветвления оригинала требуют сравнительных тестов. |
+| Connection — `smallPillarHeight`, `smallPillarWidth`, `barFilterShort`, `barFilterShortSupportLength` | Конечный диаметр малой опоры и отсев коротких опор. В 4.2.1 фильтр пропускает контакты нижних граней, линий и вершин. [Сверка подтипов и ограничений](workshop-support-audit.md). |
 | Connection — `pltEnabled`, `pltHeight`, `pltRadius`, `pltSlotAngle` | Отдельная пятка под стволом. |
 | Bar — `shpPolygonEdgeNumber`, `shpBrunchMaxNum`, `shpBrunchTopWidth`, `shpBrunchBottomWidth`, `shpTrunkTopWidth`, `shpTrunkBottWidth`, `shpTrunkMaxBranchAngle`, `mergePosDropDis` | Многоугольное сечение, предел числа ветвей, отдельные размеры ствола и ветвей, угол от XY и ограничение высоты слияния. |
 | Bar — `crsEnabled`, `crsStartHeight`, `crsWidth`, `crsAngle`, `crsInterval` | Крестообразные перемычки. Из `13.11.pwscene` восстановлены высота первого стыка (3.8 мм = 0.8 + 3), перепад по углу (1.096758 мм для пролёта 1.096758 мм и 45°) и шаг (9.896758 мм = 4.896758 + 5). Выбор пар стволов остаётся приближённым. |
-| Base — `baseEnabled`, `baseOffset`, `baseHeight`, `baseSlotAngle`, `basePlateType`, `baseEnableHoles`, `baseHoleRadius`, `baseHoleInterval`, `baseHoleEdgeNum` | Rectangle и Convex Hull строятся по корням. Minimum Area строит площадки под корнями и соединяет полосами. Project Area пока использует выпуклый контур проекции. Перфорация видна в 3D и вычитается из слоёв PWSZ. |
-| Advance — `noSupportOffset`, `stickMaxHorizontalLength`, `treeShrinkScale`, `minSupportUpLinkUpWidth`, `upEmbDistanceScaleInDepth`, `minUpEmbDistanceInDepth` | Зазор до модели, предел обхода и уменьшение контакта на тонкой стенке. Измерение идёт по оси наконечника до обратной стороны стенки. |
+| Base — `baseEnabled`, `baseOffset`, `baseHeight`, `baseSlotAngle`, `basePlateType`, `baseEnableHoles`, `baseHoleRadius`, `baseHoleInterval`, `baseHoleEdgeNum` | Rectangle и Convex Hull строятся по корням. Minimum Area строит площадки под корнями и соединяет полосами. Project Area учитывает невыпуклую проекцию и раздельные компоненты. Перфорация видна в 3D и вычитается из слоёв PWSZ. |
+| Advance — `noSupportOffset`, `stickMaxHorizontalLength`, `treeShrinkScale`, `minSupportUpLinkUpWidth`, `upEmbDistanceScaleInDepth`, `minUpEmbDistanceInDepth` | Зазор до модели, предел обхода и уменьшение контакта на тонкой стенке. У нижних контактов есть повторный поиск с зазором 0,1 мм. Измерение идёт по оси наконечника до обратной стороны стенки. |
 | Advance — `supportFaceExpandOffset`, `lowestFaceExpandOffset`, `minLineLength`, `supportFacesMinArea`, `supportLowestFacesMinArea` | Поля сохраняются раздельно. Порог площади используется при анализе островов. Полигоны самоопоры и точные фильтры минимальных линий и площадей ещё требуют переноса. |
 | Advance — `isReinforceSingleTreeEnable`, `reinforceSingleTreeHeight`, `reinforceSingleTreeMaxHorizontalDis` | Дополнительный ствол с проверенной на коллизии перемычкой к высокой изолированной опоре. Такая геометрия подтверждена сохранённой сценой. |
 
@@ -339,13 +338,13 @@ Parser сохраняет их, дополнительные поля, configOld
 ширину. Для режима Perpendicular To Surface наклон ограничен 75° от
 вертикали по `FUN_18010ea80` и `DAT_1801de074`.
 
-В Linux перенесены угловые границы сферического пояса, его ориентация и
-замыкание торцов. Шаг широты сверён с `0x1801aaad4`, шаг азимута с
-`0x1801aaadc`. Кольца стержней строятся начиная с локальной оси +X и
-поворачиваются от +Z к оси стержня. `FUN_18004b630` строит перемычки тем
-же эмиттером с диаметром `crsWidth` и числом граней профиля. Ранее Linux
-использовал для перемычек квадратное сечение. Порядок вычислений с `float`
-в DLL и разбиение шва пояса в Rust различаются.
+При сравнении с Windows PWSZ выяснилось, что этот пояс отличается от
+печатного сечения. NCSlicer строит полные шары по сетке из `mainwindow.dll`
+и `wrapper_slicer_engine_r.dll` версии 4.2.1. Для стержней используется
+проекция локальной оси X на поперечную плоскость с переходом к Y при
+почти параллельных направлениях. Диаметр раскосов задаётся `crsWidth`.
+[Сечения и адреса функций 4.2.1](workshop-support-audit.md) сверены с
+печатными заданиями Windows.
 
 ## Сверка с `16.11.pwscene` и импорт PWSS
 
@@ -399,38 +398,15 @@ Medium как 1.0 мм.
 Для `node_0` число кандидатов Rust выросло с 8 до 15. В PWSZ попали
 5 поддержек, в том числе 4 из 7 обязательных контактов по оценке Linux.
 
-## Вызов TreeSupportLib из Linux
+## Восстановление сохранённых опор
 
-Для сохранённых опор адаптер передаёт библиотеке исходную индексированную
-сетку в системе координат, где создавался граф, и открывает `TreeGroup`
-через слот `0x1b8`. `getSupportScene` (слот `0x1d8`) привязывает граф к
-модели. `FUN_1800c7f50` с флагом генерации меша строит наконечники, ветви,
-узлы, перемычки и основание из этого графа. Библиотека читает собственную
-запись конфигурации через `FUN_1800cb390`. В координаты текущей плиты меш
-переводится через `MainNode.matrix × TreeGroup.invert_matrix`. Пять исходных
-графов переиспользуются для всех 61 экземпляра.
-
-Qt Live Supports после открытия показал 1567 контактов на 61 экземпляре.
-Количество совпало по каждому экземпляру. На всех пяти уникальных графах
-совпали координаты 128 контактов, концы 471 ребра и 24 перемычек. Экспорт
-всей плиты выдал 1567 контактов и 628 слоёв. При импорте меша удаляются
-вырожденные и повторные грани в
-продольном шве сферических узлов. Основание с отверстиями слайсится с
-ориентацией вложенных контуров.
-
-**Regenerate Supports** вызывает слот `0x150` для генерации заново.
-Та же DLL с сохранённым Heavy на `node_0` при новом запуске дала 28
-контактов при 30 в его архиве. Поэтому количество 1567 относится к
-сохранённой плите. Для нового STL в Viewer и отредактированного профиля
-адаптер передаёт оригиналу восстановленные группы `configOld` и
-`configNew`. Для ручных точек и расширения с сотовыми отверстиями
-используется Rust-генератор.
-
-Адаптер собирается для Linux x86-64 при наличии `clang`, `llvm-dlltool`
-и `lld-link`. При запуске нужен Wine. По умолчанию DLL ищется в
-`/mnt/C/Program Files/AnycubicPhotonWorkshop`. Другой каталог с той же
-сборкой можно указать в `ANYCUBIC_WORKSHOP_DIR`. Версия проверяется по
-контрольной сумме, так как адреса и раскладка структур относятся к этой DLL.
+Граф в `TreeGroup` содержит координаты контактов, вершины и рёбра стволов
+и ветвей, а также концы перемычек. Rust переводит его в координаты плиты
+преобразованием `MainNode.matrix × TreeGroup.invert_matrix` и использует
+местные построители стержней, стыков и рафта. При изменении параметров или
+позы, влияющей на маршруты, опоры строятся заново. Сохранённый граф служит
+источником координат и топологии, а разбиение поверхности на треугольники
+зависит от нативных построителей.
 
 ## Команды и проверки
 

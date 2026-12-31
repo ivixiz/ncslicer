@@ -7,7 +7,7 @@ use std::{
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const EDITOR_MEMBER: &str = "anycubicstudio/scene.json";
-const IDENTITY: [f64; 16] = [
+pub(super) const IDENTITY: [f64; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
 ];
 
@@ -19,6 +19,10 @@ pub struct SceneSaveRequest {
     pub names: Vec<String>,
     #[serde(default)]
     pub geometry_partitions: BTreeMap<u32, [u32; 2]>,
+    /// Optional editor controls keyed by source node. Geometry and support
+    /// reuse always come from the standard linked copies, even without this.
+    #[serde(default)]
+    pub linear_patterns: BTreeMap<u32, serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -31,9 +35,12 @@ pub struct SceneSaveReport {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct EditorState {
-    version: u32,
+    #[serde(default)]
+    pub(super) version: u32,
     pub(super) machine: slicer::MachineConfig,
     pub(super) parts: BTreeMap<u32, PartState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) linear_patterns: BTreeMap<u32, serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +49,10 @@ pub(super) struct PartState {
     pub(super) supports: SupportConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) geometry_partitions: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) copy_source_node: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) copy_rotation_z_deg: Option<f64>,
 }
 
 pub(super) fn read_editor_state(zip: &mut ZipArchive<File>) -> Result<Option<EditorState>> {
@@ -49,13 +60,7 @@ pub(super) fn read_editor_state(zip: &mut ZipArchive<File>) -> Result<Option<Edi
         return Ok(None);
     }
     let data = read_member(zip, EDITOR_MEMBER, MAX_NODE_BYTES)?;
-    let state: EditorState = serde_json::from_slice(&data)?;
-    if state.version != 1 {
-        return Err(invalid(
-            "unsupported Anycubic Studio scene metadata version",
-        ));
-    }
-    Ok(Some(state))
+    Ok(Some(serde_json::from_slice(&data)?))
 }
 
 struct SourceArchive {
@@ -68,9 +73,13 @@ impl SourceArchive {
         let mut triangles = Vec::new();
         for &id in &node.mesh_ids {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.meshes.entry(id) {
-                entry.insert((scene_mesh(&mut self.zip, id)?, None));
+                let Ok(mesh) = scene_mesh(&mut self.zip, id) else { continue };
+                entry.insert((mesh, None));
             }
             node.append_mesh(&self.meshes[&id].0, &mut triangles);
+        }
+        if triangles.is_empty() {
+            return Err(invalid(format!("mainnode {} has no readable meshes", node.id)));
         }
         Ok(Mesh { triangles })
     }
@@ -82,6 +91,14 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+struct SavedCopySource {
+    mesh_ids: Vec<u32>,
+    matrix: [f64; 16],
+    rotation: [f32; 4],
+    graph: NativeGraph,
+    support_placement: [f64; 16],
 }
 
 /// Write the indexed meshes, transforms and TreeGroups used by Photon Workshop
@@ -113,9 +130,12 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
         .open(&temporary.0)?;
     let mut zip = ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     let mut editor = EditorState {
-        version: 1,
+        // v2 preserves an explicitly chosen straight trunk even if every
+        // field coincides with the former built-in defaults.
+        version: 2,
         machine: project.config.machine.clone(),
         parts: BTreeMap::new(),
+        linear_patterns: request.linear_patterns.clone(),
     };
     let mut archives = BTreeMap::<PathBuf, SourceArchive>::new();
     let mut next_mesh = 0_u32;
@@ -123,8 +143,22 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
     let mut contacts = 0;
     let mut warnings = Vec::new();
 
+    let mut sources = BTreeMap::<usize, SavedCopySource>::new();
+    let mut linked_copies = BTreeMap::<usize, Vec<usize>>::new();
+    let mut placements = BTreeMap::new();
     for (index, object) in project.objects.iter().enumerate() {
+        if let Some(source) = object.copy_source {
+            linked_copies.entry(source).or_default().push(index);
+        }
+    }
+    let indices = 0..project.objects.len();
+    for index in indices
+        .clone()
+        .filter(|&i| project.objects[i].copy_source.is_none())
+        .chain(indices.filter(|&i| project.objects[i].copy_source.is_some()))
+    {
         slicer::live::check_cancelled()?;
+        let object = &project.objects[index];
         let id = index as u32;
         let source = object
             .input
@@ -136,6 +170,51 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
             .get(index)
             .filter(|name| !name.is_empty())
             .map_or(source, String::as_str);
+        if let Some(source_index) = object.copy_source {
+            let saved = sources
+                .get(&source_index)
+                .ok_or_else(|| invalid(format!("{name}: invalid linked model source")))?;
+            let placement: slicer::CopyPlacement = placements[&index];
+            let pose = placement.matrix();
+            let matrix = multiply(&pose, &saved.matrix);
+            let support_placement = multiply(&pose, &saved.support_placement);
+            let [x, y, z, w] = saved.rotation;
+            let (sin, cos) = (placement.yaw_deg.to_radians() as f32 * 0.5).sin_cos();
+            let rotation = [
+                cos * x - sin * y,
+                cos * y + sin * x,
+                cos * z + sin * w,
+                cos * w - sin * z,
+            ];
+            let inverse = multiply(&invert_affine(&matrix)?, &support_placement);
+            let graph_json = saved.graph.encode(inverse)?;
+            let node = encode_node(
+                id,
+                object.visible,
+                source,
+                name,
+                &saved.mesh_ids,
+                &matrix,
+                rotation,
+                &inverse,
+                &graph_json,
+                saved.graph.contacts > 0,
+            )?;
+            member(&mut zip, &format!("mainnodes/node_{id}.nd"), &node)?;
+            let source_state = &editor.parts[&(source_index as u32)];
+            editor.parts.insert(
+                id,
+                PartState {
+                    visible: object.visible,
+                    supports: source_state.supports.clone(),
+                    geometry_partitions: source_state.geometry_partitions,
+                    copy_source_node: Some(source_index as u32),
+                    copy_rotation_z_deg: (placement.yaw_deg != 0.0).then_some(placement.yaw_deg),
+                },
+            );
+            contacts += saved.graph.contacts;
+            continue;
+        }
         let config = slicer::instance_config(&project.config, object)?;
         let mut archived = None;
         let mut archive = None;
@@ -149,9 +228,12 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             });
             let bytes = mainnode_bytes(&mut archive.zip, node_id)?;
-            let node = MainNode::parse(node_id, &bytes)?;
+            let mut node = MainNode::parse(node_id, &bytes)?;
             let model = archive.load_meshes(&node)?;
-            archived = Some((node, tree_group_from_node(&bytes)?));
+            let complete_mesh = node.mesh_ids.iter().all(|id| archive.meshes.contains_key(id));
+            node.mesh_ids.retain(|id| archive.meshes.contains_key(id));
+            let group = complete_mesh.then(|| tree_group_from_node(&bytes).ok()).flatten();
+            archived = Some((node, group));
             model
         } else {
             object.load_model(&config.gmsh_path, slicer::tessellation_error_mm(&config))?
@@ -170,6 +252,16 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
             .all(|v| v.is_finite())
         {
             return Err(invalid(format!("{name}: invalid model placement")));
+        }
+        if let Some(copies) = linked_copies.get(&index) {
+            for &copy in copies {
+                let placement = slicer::CopyPlacement::between(
+                    &object.transform,
+                    &project.objects[copy].transform,
+                    &model,
+                )?;
+                placements.insert(copy, placement);
+            }
         }
 
         let (graph, lift, support_placement) = prepare_graph(
@@ -229,7 +321,7 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
                 point.y -= matrix[13];
                 point.z -= matrix[14];
             }
-            let (vertices, faces) = indexed_triangles(&model);
+            let (vertices, faces) = indexed_triangles(&model.triangles);
             let mesh = write_mesh(&mut zip, &mut next_mesh, &mut mesh_bytes, &vertices, &faces)?;
             (vec![mesh], matrix, [0., 0., 0., 1.])
         };
@@ -251,9 +343,12 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
         member(&mut zip, &format!("mainnodes/node_{id}.nd"), &node)?;
 
         let mut supports = object.supports.clone();
-        let yaw = object.support_rotation_z_deg.unwrap_or(config.transform.rotation_deg[2]);
-        if !supports.manual_points.is_empty()
-            && (yaw != config.transform.rotation_deg[2] || object.support_source_xy_mm.is_some()) {
+        let yaw = object
+            .support_rotation_z_deg
+            .unwrap_or(config.transform.rotation_deg[2]);
+        if (!supports.manual_points.is_empty() || supports.automatic_points.is_some())
+            && (yaw != config.transform.rotation_deg[2] || object.support_source_xy_mm.is_some())
+        {
             let mut reference =
                 object.load_model(&config.gmsh_path, slicer::tessellation_error_mm(&config))?;
             let mut pose = config.transform.clone();
@@ -263,8 +358,9 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
             }
             let reference = reference.apply_transform_matrix(&pose)?;
             let delta = multiply(&placement, &invert_affine(&reference)?);
-            for point in &mut supports.manual_points {
+            for point in supports.manual_points.iter_mut().chain(supports.automatic_points.iter_mut().flatten()) {
                 point.contact_mm = affine_point(&delta, point.contact_mm);
+                point.surface_normal = point.surface_normal.and_then(|normal| affine_normal(&delta, normal));
                 if let Some(z) = &mut point.base_z_mm {
                     *z += delta[14];
                 }
@@ -276,8 +372,22 @@ pub fn save_scene(request: &SceneSaveRequest, output: impl AsRef<Path>) -> Resul
                 visible: object.visible,
                 supports,
                 geometry_partitions,
+                copy_source_node: None,
+                copy_rotation_z_deg: None,
             },
         );
+        if linked_copies.contains_key(&index) {
+            sources.insert(
+                index,
+                SavedCopySource {
+                    mesh_ids,
+                    matrix,
+                    rotation,
+                    graph,
+                    support_placement,
+                },
+            );
+        }
     }
 
     let profile = slicer::writer::machine_profile(&project.config, false)?;
@@ -342,12 +452,11 @@ impl NativeGraph {
 fn prepare_graph(
     object: &SceneObjectConfig,
     config: &SlicerConfig,
-    archived: Option<&(MainNode, TreeGroup)>,
+    archived: Option<&(MainNode, Option<TreeGroup>)>,
     placement: &[f64; 16],
     source_min: Vec3,
     minimum: Vec3,
 ) -> Result<(NativeGraph, f64, [f64; 16])> {
-    use slicer::workshop_runner as engine;
     let empty = |warning| {
         (
             NativeGraph {
@@ -360,17 +469,18 @@ fn prepare_graph(
         )
     };
     let supports = &config.supports;
-    if !supports.enabled || (!supports.auto_generate && supports.manual_points.is_empty()) {
+    if !supports.wants_supports() {
         return Ok(empty(None));
     }
-    if let Some((node, group)) = archived
+    if let Some((node, Some(group))) = archived
         && object.workshop_supports == Some(WorkshopSupportSource::Saved)
         && !group.support_tip_map.is_empty()
         && config.transform.scale == [1.; 3]
         && config.transform.rotation_deg[..2] == [0.; 2]
         && (source_min.z - minimum.z).abs() < 1.0e-4
         && supports.manual_points.is_empty()
-        && group.support_settings()?.workshop == supports.workshop
+        && supports.automatic_points.is_none()
+        && group.support_settings().is_ok_and(|settings| settings.workshop == supports.workshop)
     {
         let world = multiply(&multiply(placement, &node.matrix), &group.invert_matrix);
         return Ok((
@@ -383,54 +493,12 @@ fn prepare_graph(
             world,
         ));
     }
-    let (Some(workshop), Some(installation)) = (supports.workshop.as_ref(), engine::installation())
-    else {
-        return Ok(empty(Some(
-            "stored support settings without a native support graph".into(),
-        )));
-    };
-    if !supports.auto_generate
-        || !supports.manual_points.is_empty()
-        || workshop.honeycomb_perforation
-    {
-        return Ok(empty(Some(
-            "stored custom supports for Anycubic Studio only".into(),
-        )));
-    }
-
-    let support_config = object.support_geometry_config(config);
-    let mut model = object.load_model(&config.gmsh_path, slicer::tessellation_error_mm(config))?;
-    let mut generation = model.apply_transform_matrix(&support_config.transform)?;
-    let lift = slicer::support_model_lift(
-        supports,
-        config.print.layer_height_mm,
-        &support_config.transform,
-        model.bounds().0.z,
-    );
-    slicer::translate_mesh_z(&mut model, lift);
-    generation[14] += lift;
-    let (vertices, faces) = indexed_triangles(&model);
-    let profile = serde_json::to_vec(&engine_profile_document(workshop))?;
-    let output = engine::calculate(installation, &vertices, &faces, &profile, 0, false)?;
-    let contacts = output.graph.support_tip_map.len();
-    if contacts == 0 {
-        return Ok(empty(None));
-    }
-    let mut placed = *placement;
-    placed[14] += lift;
-    let world = multiply(&placed, &invert_affine(&generation)?);
-    Ok((
-        NativeGraph {
-            group: Some(output.graph.clone()),
-            contacts,
-            warning: None,
-        },
-        lift,
-        world,
-    ))
+    Ok(empty(Some(
+        "stored support settings for NCSlicer regeneration".into(),
+    )))
 }
 
-fn multiply(left: &[f64; 16], right: &[f64; 16]) -> [f64; 16] {
+pub(super) fn multiply(left: &[f64; 16], right: &[f64; 16]) -> [f64; 16] {
     std::array::from_fn(|i| {
         (0..4)
             .map(|j| left[i % 4 + 4 * j] * right[i / 4 * 4 + j])
@@ -569,9 +637,12 @@ mod tests {
         let object = SceneObjectConfig {
             input,
             workshop_node: None,
+            cavity_start: None,
+            lattice_start: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
             support_source_xy_mm: None,
+            copy_source: None,
             source_type: SceneObjectType::Model,
             visible: false,
             transform: Transform {
@@ -599,6 +670,7 @@ mod tests {
             },
             names: vec!["Деталь".into()],
             geometry_partitions: BTreeMap::from([(0, [12, 24])]),
+            linear_patterns: BTreeMap::new(),
         };
         let output = std::env::temp_dir().join(format!(
             "anycubic-save-test-{}.pwscene",

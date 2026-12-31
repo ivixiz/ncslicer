@@ -104,10 +104,10 @@ QWidget *MainWindow::buildHollowPanel(QWidget *parent) {
     m_hollow_filter = new QComboBox(panel);
     m_hollow_filter->setObjectName("hollowFilterType");
     m_hollow_filter->addItem(hollowIcon("number"), "Number");
-    m_hollow_filter->addItem(hollowIcon("shadedEdges"), "Volume");
+    m_hollow_filter->addItem(hollowIcon("viewShadedEdges"), "Volume");
     m_hollow_filter->addItem(hollowIcon("none"), "None");
     rememberCombo(m_hollow_filter, "hollow/filter");
-    form->addRow("Filter Type", m_hollow_filter);
+    addIconField("filter", "Filter Type", m_hollow_filter);
     m_hollow_cavities = new QSpinBox(panel);
     m_hollow_cavities->setRange(1, 9999);
     m_hollow_cavities->setValue(QSettings().value("hollow/maxCavities", 1).toInt());
@@ -126,8 +126,15 @@ QWidget *MainWindow::buildHollowPanel(QWidget *parent) {
     connect(m_hollow_filter, &QComboBox::currentIndexChanged, panel, filterRows);
     filterRows(m_hollow_filter->currentIndex());
 
-    auto *infill = new QLabel("Infill", panel);
-    infill->setStyleSheet("font-weight: 600;");
+    auto *infill = new QWidget(panel);
+    auto *infill_heading = new QHBoxLayout(infill);
+    infill_heading->setContentsMargins(0, 0, 0, 0);
+    infill_heading->setSpacing(4);
+    infill_heading->addWidget(iconLabel("infill", "Infill", infill));
+    auto *infill_title = new QLabel("Infill", infill);
+    infill_title->setStyleSheet("font-weight: 600;");
+    infill_heading->addWidget(infill_title);
+    infill_heading->addStretch();
     form->addRow(infill);
     m_hollow_lattice = new QComboBox(panel);
     m_hollow_lattice->setObjectName("hollowInfillStructure");
@@ -176,6 +183,8 @@ QWidget *MainWindow::buildHollowPanel(QWidget *parent) {
         QSettings().setValue("punch/keepPlug", keep);
     });
     punch_rows->addRow(m_punch_keep);
+    for (auto *field : {m_punch_outer, m_punch_inner, m_punch_extension, m_punch_depth})
+        connect(field, &QDoubleSpinBox::valueChanged, this, [this] { m_view->setPunchSettings(punchSettings()); });
     layout->addWidget(punch_panel);
     punch_panel->hide();
     connect(m_punch_mode, &QPushButton::toggled, this, [this, punch_panel, apply](bool enabled) {
@@ -187,8 +196,14 @@ QWidget *MainWindow::buildHollowPanel(QWidget *parent) {
                 exitSliceOverlay();
             m_view->setPunchHandler([this](int index, const QVector3D &point, const QVector3D &normal) {
                 punchAt(index, point, normal);
+            }, [this](int index) {
+                if (m_busy_depth || size_t(index) >= m_objects.size())
+                    return false;
+                const auto &object = m_objects[index];
+                return object->selected && eligibleModel(object.get());
             });
-            statusBar()->showMessage("Click a selected model to punch a hole. Press Esc to exit.");
+            m_view->setPunchSettings(punchSettings());
+            statusBar()->showMessage("Hover over a selected model to preview the hole. Click to punch. Esc exits.");
         } else {
             m_view->setPunchHandler({});
             statusBar()->clearMessage();
@@ -229,13 +244,13 @@ void MainWindow::applyHollow() {
     const auto busy = qScopeGuard([this] { --m_busy_depth; updateActions(); });
     std::vector<std::pair<SceneObject *, SceneObject>> edited;
     QStringList issues;
-    for (auto *object : selection) {
-        if (!eligibleModel(object))
+    for (auto *object : selectedModelEditTargets()) {
+        if (object->visual.model_vertices.isEmpty())
             continue;
         SceneObject result = *object;
         SceneObject unused_plug;
         QString error;
-        switch (editWorkshopGeometry(this, result, options, nullptr, unused_plug, error)) {
+        switch (editGeometry(this, rustCli(), result, options, nullptr, unused_plug, error)) {
         case GeometryEditResult::Cancelled:
             return;
         case GeometryEditResult::Changed:
@@ -251,8 +266,11 @@ void MainWindow::applyHollow() {
     }
     if (!edited.empty()) {
         recordHistory(false);
-        for (auto &edit : edited)
+        for (auto &edit : edited) {
             *edit.first = std::move(edit.second);
+            syncLinkedCopies(*edit.first, QVector2D{});
+        }
+        refreshObjectList();
         invalidateSlice(false);
         refreshView();
         loadTransformControls();
@@ -262,27 +280,34 @@ void MainWindow::applyHollow() {
         QMessageBox::warning(this, "Hollow/Punching", issues.join('\n'));
 }
 
-void MainWindow::punchAt(int index, const QVector3D &contact, const QVector3D &normal) {
-    if (m_busy_depth || m_slice_running || m_slice_overlay_active || index < 0 ||
-        size_t(index) >= m_objects.size() || !canEditGeometry(selectedObjects()))
-        return;
-    auto &object = *m_objects[index];
-    if (!object.selected || !eligibleModel(&object))
-        return;
+PunchSettings MainWindow::punchSettings() const {
     PunchSettings options;
-    options.contact = contact - QVector3D(0, 0, float(object.live_lift));
-    options.inward = -normal;
     options.inner_radius = float(m_punch_inner->value() * 0.5);
     options.outer_radius = float(m_punch_outer->value() * 0.5);
     options.depth = float(m_punch_depth->value());
     options.extension = float(m_punch_extension->value());
     options.keep_plug = m_punch_keep->isChecked();
+    return options;
+}
+
+void MainWindow::punchAt(int index, const QVector3D &contact, const QVector3D &normal) {
+    if (m_busy_depth || m_slice_running || m_slice_overlay_active || index < 0 ||
+        size_t(index) >= m_objects.size() || !canEditGeometry(selectedObjects()))
+        return;
+    auto &representative = *m_objects[index];
+    if (!representative.selected || !eligibleModel(&representative))
+        return;
+    auto &object = *linkedSource(representative);
+    const auto to_source = object.placementFrom(representative);
+    auto options = punchSettings();
+    options.contact = to_source.map(contact - QVector3D(0, 0, float(representative.live_lift)));
+    options.inward = to_source.mapVector(-normal).normalized();
     ++m_busy_depth;
     updateActions();
     const auto busy = qScopeGuard([this] { --m_busy_depth; updateActions(); });
     SceneObject result = object, plug;
     QString error;
-    const auto status = editWorkshopGeometry(this, result, {}, &options, plug, error);
+    const auto status = editGeometry(this, rustCli(), result, {}, &options, plug, error);
     if (status == GeometryEditResult::Cancelled)
         return;
     if (status != GeometryEditResult::Changed) {
@@ -291,11 +316,31 @@ void MainWindow::punchAt(int index, const QVector3D &contact, const QVector3D &n
     }
     recordHistory(false);
     object = std::move(result);
+    syncLinkedCopies(object, QVector2D{});
     if (!plug.edited_mesh_path.isEmpty()) {
         plug.id = m_next_object_id++;
+        plug.visible = object.visible;
+        const auto origin = plug.display_transform.column(3).toVector3D();
+        std::vector<std::unique_ptr<SceneObject>> copies;
+        for (const auto &member : m_objects) {
+            if (member->copy_source_id != object.id)
+                continue;
+            auto copy = std::make_unique<SceneObject>(plug);
+            copy->id = m_next_object_id++;
+            copy->copy_yaw_offset = member->copy_yaw_offset;
+            copy->display_name = member->display_name + " (plug)";
+            copy->visible = member->visible;
+            syncLinkedCopy(*copy, plug);
+            const auto target = member->placementFrom(object).map(origin);
+            copy->move += QVector3D(target.toVector2D() - copy->display_transform.column(3).toVector2D());
+            copy->updateModelTransform();
+            copies.push_back(std::move(copy));
+        }
         m_objects.push_back(std::make_unique<SceneObject>(std::move(plug)));
-        refreshObjectList();
+        for (auto &copy : copies)
+            m_objects.push_back(std::move(copy));
     }
+    refreshObjectList();
     invalidateSlice(false);
     refreshView();
     loadTransformControls();

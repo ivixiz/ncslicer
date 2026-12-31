@@ -142,10 +142,12 @@ impl CachedSupports {
             return true;
         }
         // Manual supports use caller-supplied plate coordinates.
-        if !config.supports.manual_points.is_empty() {
+        if !config.supports.manual_points.is_empty() || config.supports.automatic_points.is_some() {
             return false;
         }
-        self.bounds.is_none_or(|[min_x, min_y, max_x, max_y]| {
+        // An empty result can depend on the old placement (no valid roots
+        // reached the plate). Re-evaluate it when the model moves.
+        self.bounds.is_some_and(|[min_x, min_y, max_x, max_y]| {
             let [width, depth, _] = config.machine.build_volume_mm;
             min_x + offset[0] >= -width * 0.5
                 && max_x + offset[0] <= width * 0.5
@@ -159,6 +161,13 @@ impl CachedSupports {
         let [dx, dy] = xy_delta(self.xy, target);
         if dx != 0.0 || dy != 0.0 {
             move_mesh_xy(&mut result.mesh, [dx, dy]);
+            if let Some(plan) = &mut result.raft_plan {
+                plan.transform(|x, y| [x + dx, y + dy]);
+            }
+            for point in &mut result.automatic_points {
+                point.contact_mm[0] += dx;
+                point.contact_mm[1] += dy;
+            }
             for point in result
                 .raft_holes
                 .iter_mut()
@@ -172,8 +181,14 @@ impl CachedSupports {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct GeometryKey {
+    shape: Value,
+    support_source_xy: Option<[f64; 2]>,
+}
+
 struct Entry {
-    geometry_key: Value,
+    geometry_key: GeometryKey,
     geometry: Option<ModelGeometry>,
     result: Option<CachedSupports>,
     last_used: u64,
@@ -187,6 +202,8 @@ impl Entry {
             + self.result.as_ref().map_or(0, |cached| {
                 let r = &cached.generated;
                 r.mesh.triangles.capacity() * size_of::<Triangle>()
+                    + r.raft_plan.as_ref().map_or(0, |p| p.bytes())
+                    + r.automatic_points.capacity() * size_of::<super::SupportPoint>()
                     + r.raft_holes
                         .iter()
                         .map(|hole| {
@@ -213,7 +230,8 @@ impl Entry {
             geometry.xy = target;
             geometry.analysis = SupportCache::default();
         }
-        let generated = match super::workshop::original_scene_supports(instance, config, &geometry.model.mesh)? {
+        geometry.analysis.cavity_start = geometry.model.cavity_start;
+        let generated = match super::workshop::restore_scene_supports(instance, config, &geometry.model.mesh)? {
             Some(generated) => generated,
             None => generate_supports_cached(
                 &geometry.model.mesh,
@@ -296,11 +314,22 @@ pub(super) fn rotate_supports_xy(
         let [x, y] = [x - origin[0], y - origin[1]];
         [target[0] + cos * x - sin * y, target[1] + sin * x + cos * y]
     };
+    if let Some(plan) = &mut supports.raft_plan {
+        plan.transform(rotate);
+    }
     for point in supports.mesh.triangles.iter_mut().flat_map(|triangle| &mut triangle.0) {
         [point.x, point.y] = rotate(point.x, point.y);
     }
     for point in supports.raft_holes.iter_mut().flat_map(|hole| &mut hole.contour) {
         [point.x, point.y] = rotate(point.x, point.y);
+    }
+    for point in &mut supports.automatic_points {
+        let [x, y, z] = point.contact_mm;
+        let [x, y] = rotate(x, y);
+        point.contact_mm = [x, y, z];
+        if let Some([x, y, z]) = point.surface_normal {
+            point.surface_normal = Some([cos * x - sin * y, sin * x + cos * y, z]);
+        }
     }
 }
 
@@ -315,7 +344,7 @@ impl Engine {
         self.entries.retain(|id, _| ids.contains(id));
     }
 
-    fn entry(&mut self, id: u64, key: Value) -> (&mut Entry, bool) {
+    fn entry(&mut self, id: u64, key: GeometryKey) -> (&mut Entry, bool) {
         self.clock += 1;
         let entry = self.entries.entry(id).or_insert_with(|| Entry {
             geometry_key: key.clone(),
@@ -334,6 +363,28 @@ impl Engine {
         entry.last_used = self.clock;
         let geometry_hit = entry.geometry.is_some();
         (entry, geometry_hit)
+    }
+
+    fn placed_entry(
+        &mut self,
+        id: u64,
+        key: GeometryKey,
+        support_key: &Value,
+        config: &SlicerConfig,
+    ) -> (&mut Entry, bool) {
+        // A detached copy keeps its support-generation pose even when its
+        // plate position or displayed Z rotation changes.
+        if key.support_source_xy.is_some() {
+            if let Some((&cached_id, entry)) = self.entries.iter()
+                .filter(|(_, entry)| entry.geometry_key.shape == key.shape
+                    && entry.result.as_ref().is_some_and(|result| result.matches(support_key, config)))
+                .max_by_key(|(candidate, entry)| (**candidate == id, entry.last_used))
+            {
+                let cached_key = entry.geometry_key.clone();
+                return self.entry(cached_id, cached_key);
+            }
+        }
+        self.entry(id, key)
     }
 
     fn bytes(&self) -> usize {
@@ -379,7 +430,7 @@ impl Engine {
     }
 }
 
-fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<Value> {
+fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<GeometryKey> {
     let source = std::fs::canonicalize(&instance.input)?;
     let metadata = std::fs::metadata(&source)?;
     let modified = metadata
@@ -388,8 +439,7 @@ fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<V
         .unwrap_or_default()
         .as_nanos()
         .to_string();
-    let lift_floor = if config.supports.enabled
-        && (config.supports.auto_generate || !config.supports.manual_points.is_empty())
+    let lift_floor = if config.supports.wants_supports()
         && config.transform.translation_mm[2].abs() <= 1e-9
     {
         super::required_support_model_minimum_z(&config.supports, config.print.layer_height_mm)
@@ -399,12 +449,13 @@ fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<V
     let mut shape = config.transform.clone();
     shape.translation_mm[0] = 0.0;
     shape.translation_mm[1] = 0.0;
-    Ok(json!([
+    Ok(GeometryKey { support_source_xy: instance.support_source_xy_mm, shape: json!([
         source,
         instance.input.extension().and_then(|ext| ext.to_str()),
         instance.workshop_node,
         instance.workshop_supports,
-        instance.support_source_xy_mm,
+        instance.cavity_start,
+        instance.lattice_start,
         metadata.len(),
         modified,
         shape,
@@ -414,7 +465,7 @@ fn geometry_key(instance: &SceneObjectConfig, config: &SlicerConfig) -> Result<V
         config.xy_offset_mm,
         config.hollow,
         lift_floor
-    ]))
+    ]) })
 }
 
 fn validated_ids(project: &SceneProject, ids: &[u64]) -> Result<HashSet<u64>> {
@@ -512,8 +563,8 @@ impl LiveSession {
                 }
                 let support_config = object.support_geometry_config(&config);
                 let key = geometry_key(object, &support_config)?;
-                let (entry, geometry_hit) = engine.entry(id, key);
                 let support_key = serde_json::to_value(&config.supports).expect("support JSON");
+                let (entry, geometry_hit) = engine.placed_entry(id, key, &support_key, &support_config);
                 let result_hit = entry
                     .result
                     .as_ref()
@@ -526,7 +577,7 @@ impl LiveSession {
                 let translated = cached.xy != position;
                 let yaw = config.transform.rotation_deg[2] - support_config.transform.rotation_deg[2];
                 let mut origin = cached.origin_at(position);
-                let placed = if yaw != 0.0 && cached.generated.count > 0 {
+                let mut placed = if yaw != 0.0 && cached.generated.count > 0 {
                     let (model, _, _) = prepare_model_geometry(object, &config)?;
                     let mut placed = cached.at(position);
                     rotate_supports_xy(&mut placed, origin, model.planar_origin, yaw);
@@ -535,6 +586,9 @@ impl LiveSession {
                 } else {
                     translated.then(|| cached.at(position))
                 };
+                if let Some(copy) = &mut placed {
+                    copy.fit_raft(&config)?;
+                }
                 let result = placed.as_ref().unwrap_or(&cached.generated);
                 let output = request
                     .output_dir
@@ -552,12 +606,21 @@ impl LiveSession {
                     &[],
                 )?;
                 let analysis = entry.geometry.as_ref().map(|geometry| &geometry.analysis);
+                // The editor stores contact positions before applying Auto lift.
+                let automatic_points = result.automatic_points.iter().cloned().map(|mut point| {
+                    point.contact_mm[2] -= cached.lift;
+                    if let Some(z) = point.base_z_mm.as_mut() && *z > 1.0e-6 {
+                        *z -= cached.lift;
+                    }
+                    point
+                }).collect::<Vec<_>>();
                 Ok(
                     json!({"id":id,"path":output,"lift_mm":if result.count > 0 { cached.lift } else { 0.0 },
                     "translated":translated,"planar_origin_mm":origin,"support_source_xy_mm":cached.xy,
                     "entry_bytes":entry.bytes(),"count":result.count,
                     "triangles":result.mesh.triangles.len() + raft_walls.len(),
                     "layers":cached.layer_count,
+                    "automatic_points":automatic_points,
                     "warnings":result.warnings,"geometry_hit":geometry_hit,"result_hit":result_hit,
                     "analysis_hit":result_hit || analysis.is_some_and(|cache| cache.analysis_hit),
                     "core_hit":result_hit || analysis.is_some_and(|cache| cache.core_hit),
@@ -598,8 +661,9 @@ impl LiveSession {
             super::prepare_project_using(&request.project, None, |index, instance, config| {
                 let support_config = instance.support_geometry_config(config);
                 let key = geometry_key(instance, &support_config)?;
-                let (entry, geometry_hit) = engine.entry(request.object_ids[index], key);
                 let support_key = serde_json::to_value(&config.supports).expect("support JSON");
+                let id = request.object_ids[index];
+                let (entry, geometry_hit) = engine.placed_entry(id, key, &support_key, &support_config);
                 let result_hit = entry
                     .result
                     .as_ref()
@@ -685,9 +749,12 @@ mod tests {
                     objects: vec![SceneObjectConfig {
                         input: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test/test.stl"),
                         workshop_node: None,
+                        cavity_start: None,
+                        lattice_start: None,
                         workshop_supports: None,
                         support_rotation_z_deg: None,
                         support_source_xy_mm: None,
+                        copy_source: None,
                         source_type: SceneObjectType::Model,
                         visible: true,
                         transform: Transform {
@@ -722,6 +789,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
+    }
+
+    fn preview_support_positions(bytes: &[u8]) -> impl Iterator<Item = [f64; 3]> {
+        let header = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let version = header(8);
+        let model_stride = if version == 2 { 72 } else { 36 };
+        let support_stride = if version == 3 { 24 } else { 12 };
+        let start = 36 + header(24) as usize * model_stride;
+        let length = header(28) as usize * 3 * support_stride;
+        bytes[start..start + length].chunks_exact(support_stride).map(|point| {
+            std::array::from_fn(|axis| {
+                let at = axis * 4;
+                f64::from(f32::from_le_bytes(point[at..at + 4].try_into().unwrap()))
+            })
+        })
     }
 
     #[test]
@@ -772,6 +854,16 @@ mod tests {
         let lowest = f.run(&session, 8);
         assert_eq!(lowest["objects"][0]["geometry_hit"], true);
         assert_eq!(lowest["objects"][0]["analysis_hit"], false);
+
+        // Projecting an opposing lip depends on the upper contact direction.
+        let w = f.project.objects[0].supports.workshop.as_mut().unwrap();
+        w.top_tip_type = if w.top_tip_type == 0 { 1 } else { 0 };
+        let direction = f.run(&session, 9);
+        assert_eq!(direction["objects"][0]["samples_hit"], false);
+        let w = f.project.objects[0].supports.workshop.as_mut().unwrap();
+        w.only_ground_supports = !w.only_ground_supports;
+        let ground = f.run(&session, 10);
+        assert_eq!(ground["objects"][0]["samples_hit"], false);
     }
 
     #[test]
@@ -845,14 +937,10 @@ mod tests {
         assert_eq!(objects[0]["translated"], true);
         let after = Fixture::bytes(&changed);
         assert_eq!(before[..36], after[..36]);
-        for (i, (old, new)) in before[36..]
-            .chunks_exact(4)
-            .zip(after[36..].chunks_exact(4))
-            .enumerate()
-        {
-            let old = f32::from_le_bytes(old.try_into().unwrap());
-            let new = f32::from_le_bytes(new.try_into().unwrap());
-            assert!((new - old - [1.0, -2.0, 0.0][i % 3]).abs() < 1.0e-4);
+        for (old, new) in preview_support_positions(&before).zip(preview_support_positions(&after)) {
+            for axis in 0..3 {
+                assert!((new[axis] - old[axis] - [1.0, -2.0, 0.0][axis]).abs() < 1.0e-4);
+            }
         }
 
         f.project.objects[0].transform.rotation_deg[2] = 15.0;
@@ -915,20 +1003,16 @@ mod tests {
         assert_eq!(before["objects"][0]["count"], after["objects"][0]["count"]);
         let placed = Fixture::bytes(&after);
         assert_eq!(original[..36], placed[..36]);
-        let point = |p: &[u8]| -> [f64; 3] {
-            std::array::from_fn(|i| f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()) as f64)
-        };
         let origin = |report: &Value| -> [f64; 2] {
             std::array::from_fn(|i| report["objects"][0]["planar_origin_mm"][i].as_f64().unwrap())
         };
         let [ox, oy] = origin(&before);
         let [tx, ty] = origin(&after);
         let (sin, cos) = 37.0_f64.to_radians().sin_cos();
-        for (original, placed) in original[36..].chunks_exact(12).zip(placed[36..].chunks_exact(12)) {
-            let [x, y, z] = point(original);
+        for ([x, y, z], placed) in preview_support_positions(&original).zip(preview_support_positions(&placed)) {
             let [x, y] = [x - ox, y - oy];
             let expected = [tx + cos * x - sin * y, ty + sin * x + cos * y, z];
-            for (got, expected) in point(placed).into_iter().zip(expected) {
+            for (got, expected) in placed.into_iter().zip(expected) {
                 assert!((got - expected).abs() < 1.0e-4);
             }
         }
@@ -971,14 +1055,12 @@ mod tests {
         let placed = f.run(&live, 2);
         assert_eq!(placed["objects"][0]["count"], 1);
         let check_geometry = |bytes: &[u8]| {
-            let points = &bytes[36..original.len()];
-            for (source, target) in original[36..].chunks_exact(12).zip(points.chunks_exact(12)) {
+            let source = preview_support_positions(&original).collect::<Vec<_>>();
+            let target = preview_support_positions(bytes).collect::<Vec<_>>();
+            assert_eq!(source.len(), target.len());
+            for (source, target) in source.into_iter().zip(target) {
                 for (axis, shift) in offset.iter().enumerate() {
-                    let read = |point: &[u8]| {
-                        let start = axis * 4;
-                        f64::from(f32::from_le_bytes(point[start..start + 4].try_into().unwrap()))
-                    };
-                    assert!((read(target) - read(source) - shift).abs() < 1.0e-5);
+                    assert!((target[axis] - source[axis] - shift).abs() < 1.0e-5);
                 }
             }
         };
@@ -1016,12 +1098,14 @@ mod tests {
     fn xy_reuse_is_rejected_when_shifted_supports_leave_the_plate() {
         let mut config = SlicerConfig::default();
         let half_width = config.machine.build_volume_mm[0] * 0.5;
-        let cached = CachedSupports {
+        let mut cached = CachedSupports {
             key: Value::Null,
             generated: GeneratedSupports {
+                automatic_points: Vec::new(),
                 mesh: Mesh { triangles: vec![] },
                 base_triangle_count: 0,
                 raft_holes: vec![],
+                raft_plan: None,
                 count: 1,
                 warnings: vec![],
             },
@@ -1035,6 +1119,12 @@ mod tests {
         assert!(cached.matches(&Value::Null, &config));
         config.transform.translation_mm[0] = 1.0;
         assert!(!cached.matches(&Value::Null, &config));
+
+        cached.generated.count = 0;
+        cached.bounds = None;
+        assert!(!cached.matches(&Value::Null, &config));
+        config.transform.translation_mm[0] = 0.0;
+        assert!(cached.matches(&Value::Null, &config));
     }
 
     #[test]

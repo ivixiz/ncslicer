@@ -13,9 +13,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         objects: vec![SceneObjectConfig {
             input: input.into(),
             workshop_node: None,
+            cavity_start: None,
+            lattice_start: None,
             workshop_supports: None,
             support_rotation_z_deg: None,
             support_source_xy_mm: None,
+            copy_source: None,
             source_type: SceneObjectType::Model,
             visible: true,
             transform: Transform::default(),
