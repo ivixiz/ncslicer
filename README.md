@@ -32,8 +32,8 @@ Qt 6 Widgets, OpenGL and OpenGLWidgets, the Qt SVG plugin and a desktop
 OpenGL 3.3 driver.
 
 ```bash
-git clone https://github.com/ivixiz/anycubicstudio.git
-cd anycubicstudio
+git clone https://github.com/ivixiz/ncslicer.git
+cd ncslicer
 cargo build --release --locked
 cmake -S viewer -B viewer/build -DCMAKE_BUILD_TYPE=Release
 cmake --build viewer/build --parallel
